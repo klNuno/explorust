@@ -368,6 +368,7 @@ impl Volume {
         }))?;
         let pruned = t.settle();
         t.shrink();
+        seqs.shrink_to_fit();
         let files: Vec<u64> = t.take_pruned_files().into_iter().filter_map(|r| seqs.get(r as usize).map(|&seq| full_reference(r, seq))).collect();
         log::line(&format!("{}: {pruned} names inside WinSxS left out ({} files)", self.letter, files.len()));
         Ok(Mft { names: t, sequences: seqs, pruned: files })

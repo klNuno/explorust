@@ -34,6 +34,15 @@ fn seven_million_names() {
         snapshot::reconcile_names(table, count, known, needle);
         return;
     }
+    if let Some(path) = std::env::var_os("EXPLORUST_ARENA_BENCH") {
+        let clock = Instant::now();
+        table.back_arenas(std::path::Path::new(&path)).unwrap();
+        eprintln!(
+            "map_ms={:.3} mapped_bytes={}",
+            clock.elapsed().as_secs_f64() * 1000.0,
+            table.mapped_bytes()
+        );
+    }
     benchmark_queries(table, begin, built, count, known, needle);
 }
 
@@ -78,17 +87,26 @@ fn synthetic_name(i: u32) -> (u32, u32, String, bool) {
     (rec, parent, name, dir)
 }
 
-fn benchmark_queries(mut table: Table, begin: Instant, built: std::time::Duration, count: u32, known: u32, needle: &str) {
+fn benchmark_queries(
+    mut table: Table,
+    begin: Instant,
+    built: std::time::Duration,
+    count: u32,
+    known: u32,
+    needle: &str,
+) {
     table.journal_current = true;
     table.finish_initial_links();
     assert_eq!(table.len(), count as usize);
     eprintln!(
-        "build_ms={:.3} ready_ms={:.3} names={} arena_bytes={:?} private_kib={:?}",
+        "build_ms={:.3} ready_ms={:.3} names={} arena_bytes={:?} private_kib={:?} anon_kib={:?} file_pss_kib={:?}",
         built.as_secs_f64() * 1000.0,
         begin.elapsed().as_secs_f64() * 1000.0,
         table.len(),
         table.arena_bytes(),
-        private_kib()
+        private_kib(),
+        smaps_kib(&["Anonymous:"]),
+        smaps_kib(&["Pss_File:"]),
     );
 
     let scope = table.path(16 + 3_521 + 3_521 / 27, "C:\\").unwrap();
@@ -154,6 +172,17 @@ fn benchmark_queries(mut table: Table, begin: Instant, built: std::time::Duratio
         );
     }
 
+    eprintln!(
+        "after_queries private_kib={:?} anon_kib={:?} file_pss_kib={:?}",
+        private_kib(),
+        smaps_kib(&["Anonymous:"]),
+        smaps_kib(&["Pss_File:"])
+    );
+    #[cfg(windows)]
+    if let Some((ws, private_ws, _)) = windows_memory() {
+        eprintln!("after_queries working_set_kib={ws} private_working_set_kib={private_ws}");
+    }
+
     #[cfg(target_os = "linux")]
     if let Some(path) = std::env::var_os("EXPLORUST_SNAPSHOT_BENCH") {
         table.journal_current = false;
@@ -161,13 +190,54 @@ fn benchmark_queries(mut table: Table, begin: Instant, built: std::time::Duratio
     }
 }
 
+#[cfg(not(windows))]
 fn private_kib() -> Option<usize> {
+    smaps_kib(&["Private_Clean:", "Private_Dirty:"])
+}
+
+#[cfg(windows)]
+fn private_kib() -> Option<usize> {
+    windows_memory().map(|(_, _, private)| private)
+}
+
+#[cfg(windows)]
+fn windows_memory() -> Option<(usize, usize, usize)> {
+    use windows::Win32::System::ProcessStatus::{
+        GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX2,
+    };
+    use windows::Win32::System::Threading::GetCurrentProcess;
+    let cb = size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32;
+    let mut counters = PROCESS_MEMORY_COUNTERS_EX2 {
+        cb,
+        ..Default::default()
+    };
+    // SAFETY: the output structure is writable and `cb` is its actual size.
+    unsafe {
+        GetProcessMemoryInfo(
+            GetCurrentProcess(),
+            (&mut counters as *mut PROCESS_MEMORY_COUNTERS_EX2).cast(),
+            cb,
+        )
+    }
+    .ok()?;
+    Some((
+        counters.WorkingSetSize / 1024,
+        counters.PrivateWorkingSetSize / 1024,
+        counters.PrivateUsage / 1024,
+    ))
+}
+
+fn smaps_kib(keys: &[&str]) -> Option<usize> {
     let smaps = std::fs::read_to_string("/proc/self/smaps_rollup").ok()?;
-    Some(
-        smaps
-            .lines()
-            .filter(|line| line.starts_with("Private_Clean:") || line.starts_with("Private_Dirty:"))
-            .filter_map(|line| line.split_whitespace().nth(1)?.parse::<usize>().ok())
-            .sum(),
-    )
+    keys.iter()
+        .map(|key| {
+            smaps.lines().find_map(|line| {
+                line.strip_prefix(key)?
+                    .split_whitespace()
+                    .next()?
+                    .parse::<usize>()
+                    .ok()
+            })
+        })
+        .sum()
 }

@@ -6,10 +6,17 @@
 //! folded arena; an offset maps back to its name through `starts` (sorted, binary search).
 
 use crate::fold;
-use memchr::memmem;
+use memchr::{memmem, memrchr_iter};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashSet};
 use std::ops::Range;
+use std::path::Path;
+
+mod arena;
+use arena::Arena;
+mod halves;
+use halves::{Halves, HalvesRef};
+type Offsets = Halves<false>;
 
 mod case;
 mod meta;
@@ -56,10 +63,12 @@ struct Compaction {
 pub struct Table {
     slots: Slots,
     case: case::Case,
-    fold: Vec<u8>,
+    fold: Arena<u8>,
     /// Prefixes ever inserted; keeping deleted ones only allows an unnecessary scan.
     prefixes: Vec<u64>,
-    starts: Vec<u32>,
+    starts: Offsets,
+    /// First folded byte of each name, so common prefixes don't fault in the full arena.
+    initials: Arena<u8>,
     recs: Records,
     meta: Metadata,
     live: usize,
@@ -149,7 +158,7 @@ fn reserve_append<T>(vec: &mut Vec<T>, count: usize, compact: bool) {
 
 impl Table {
     pub fn new() -> Table {
-        Table { fold: vec![SEP], id: TABLES.fetch_add(1, std::sync::atomic::Ordering::Relaxed), ..Default::default() }
+        Table { fold: vec![SEP].into(), id: TABLES.fetch_add(1, std::sync::atomic::Ordering::Relaxed), ..Default::default() }
     }
 
     pub fn id(&self) -> u64 {
@@ -254,18 +263,36 @@ impl Table {
         self.live == 0
     }
 
-    /// Heap bytes for the table's main arenas, including overflow payloads.
+    /// Allocated bytes for the table's main arenas, including overflow payloads.
     pub fn bytes(&self) -> usize {
         self.arena_bytes().into_iter().map(|(_, bytes)| bytes).sum()
     }
 
-    fn arena_bytes(&self) -> [(&'static str, usize); 7] {
+    /// Put the large columns in private scratch files, leaving any failed column on the heap.
+    pub fn back_arenas(&mut self, directory: &Path) -> std::io::Result<()> {
+        self.fold.back(directory)?;
+        self.slots.back(directory)?;
+        self.starts.back(directory)?;
+        self.meta.words.back(directory)?;
+        self.recs.back(directory)?;
+        self.case.marks.back(directory)?;
+        self.initials.back(directory)
+    }
+
+    pub fn mapped_bytes(&self) -> usize {
+        self.fold.mapped_bytes() + self.slots.mapped_bytes() + self.starts.mapped_bytes()
+            + self.meta.words.mapped_bytes() + self.recs.mapped_bytes() + self.case.marks.mapped_bytes()
+            + self.initials.mapped_bytes()
+    }
+
+    fn arena_bytes(&self) -> [(&'static str, usize); 8] {
         [
             ("slots", self.slots.bytes()),
             ("case", self.case.bytes()),
             ("fold", self.fold.capacity()),
             ("prefixes", self.prefixes.capacity() * size_of::<u64>()),
-            ("starts", self.starts.capacity() * size_of::<u32>()),
+            ("starts", self.starts.bytes()),
+            ("initials", self.initials.capacity()),
             ("recs", self.recs.bytes()),
             ("meta", self.meta.bytes()),
         ]
@@ -277,15 +304,17 @@ impl Table {
         self.case.marks.shrink_to_fit();
         self.fold.shrink_to_fit();
         self.starts.shrink_to_fit();
+        self.initials.shrink_to_fit();
         self.recs.shrink_to_fit();
         self.meta.words.shrink_to_fit();
     }
 
     fn name_range(&self, i: usize) -> (usize, usize) {
-        let s = self.starts[i] as usize;
+        let s = self.starts.at(i);
         let end = match &self.compaction {
             Some(cursor) if i + 1 == cursor.kept => cursor.bytes,
-            _ => self.starts.get(i + 1).map_or(self.fold.len(), |&n| n as usize),
+            _ if i + 1 < self.starts.len() => self.starts.at(i + 1),
+            _ => self.fold.len(),
         };
         (s, end - 1)
     }
@@ -392,15 +421,17 @@ impl Table {
             self.live -= 1;
         }
         let idx = self.starts.len() as u32;
-        reserve_append(&mut self.starts, 1, self.compact_growth);
         let start = self.fold.len();
-        self.starts.push(start as u32);
+        self.starts.push(start, self.compact_growth);
         self.recs.push(rec, self.compact_growth);
         self.meta.push(time, under, self.compact_growth);
-        reserve_append(&mut self.fold, name.len() + 1, self.compact_growth);
-        reserve_append(&mut self.case.marks, 1, self.compact_growth);
+        self.fold.reserve_append(name.len() + 1, self.compact_growth);
+        self.case.marks.reserve_append(1, self.compact_growth);
         self.case.marks.push(0);
-        fold::push_folded(name, &mut self.fold, |at| self.case.mark(idx as usize, name.len(), at));
+        self.fold.resize(start + name.len(), 0);
+        fold::fold_into(name, &mut self.fold[start..], |at| self.case.mark(idx as usize, name.len(), at));
+        self.initials.reserve_append(1, self.compact_growth);
+        self.initials.push(self.fold[start]);
         if let [a, b, ..] = self.fold[start..] {
             let (word, bit) = prefix_bit(a, b);
             if self.prefixes.is_empty() {
@@ -468,12 +499,15 @@ impl Table {
             }
             let slot = self.slots.at(rec as usize);
             self.slots.set(rec as usize, Slot { name: (slot.name & !IDX) | cursor.kept as u32, ..slot });
-            self.starts[cursor.kept] = base as u32;
+            self.starts.set(cursor.kept, base, self.compact_growth);
+            self.initials[cursor.kept] = self.initials[i];
             self.recs.set(cursor.kept, rec);
             self.meta.compact(i, cursor.kept);
             self.case.compact(i, cursor.kept);
             cursor.bytes += b + 1 - a;
             cursor.kept += 1;
+            self.starts.finish_full_group(cursor.kept);
+            self.meta.words.finish_full_group(cursor.kept);
         }
         if end < self.starts.len() {
             cursor.next = end;
@@ -486,8 +520,11 @@ impl Table {
         self.fold.truncate(base);
         self.case.marks.truncate(kept);
         self.starts.truncate(kept);
+        self.starts.finish_group(kept);
+        self.initials.truncate(kept);
         self.recs.truncate(kept);
         self.meta.words.truncate(kept);
+        self.meta.words.finish_group(kept);
         false
     }
 
@@ -591,29 +628,10 @@ impl Table {
         None
     }
 
-    /// The index of the name holding offset `pos`, searching forward from name `from` (matches
-    /// come in order, mostly close together): gallop, then binary search.
-    fn seek(&self, from: usize, end: usize, pos: usize) -> usize {
-        let (mut lo, mut step) = (from, 1usize);
-        let hi = loop {
-            if step >= end - lo {
-                break end;
-            }
-            let hi = lo + step;
-            if self.starts[hi] as usize > pos {
-                break hi;
-            }
-            lo = hi;
-            step *= 2;
-        };
-        lo + self.starts[lo + 1..hi].partition_point(|&s| s as usize <= pos)
-    }
-
     /// The best `max` matches of the folded query `q`, sorted.
     pub fn query(&self, q: &str, max: usize) -> Vec<Found> {
         self.query_where(q, max, None)
     }
-
     /// Query only the descendants of a known scope. A prune root or any ancestor of one has
     /// incomplete coverage. Resolve folder names to record IDs before ranking any matches.
     pub fn query_scope(&self, q: &str, max: usize, root: &str, path: &str) -> Option<Vec<Found>> {
@@ -656,11 +674,12 @@ impl Table {
     }
 
     fn descends_from(&self, mut rec: u32, ancestor: u32) -> bool {
+        let slot_at = self.slots.reader();
         for _ in 0..256 {
             if rec == ROOT {
                 return false;
             }
-            let Some(slot) = self.slots.get(rec as usize).filter(|s| s.name != NONE) else { return false };
+            let Some(slot) = slot_at(rec as usize).filter(|s| s.name != NONE) else { return false };
             rec = slot.parent;
             if rec == ancestor {
                 return true;
@@ -675,6 +694,10 @@ impl Table {
             return Vec::new();
         }
         let mut top = Top::new(max);
+        let fold: &[u8] = &self.fold;
+        let starts = self.starts.reader();
+        let records = self.recs.reader();
+        let meta = self.meta.reader();
         // Name prefixes: one pass over the name starts, cheaper than memmem when most names match.
         let (q0, tail) = (q[0], &q[1..]);
         let indices = self.name_indices();
@@ -684,13 +707,20 @@ impl Table {
         });
         if prefix_possible {
             for names in &indices {
-                for (i, &st) in (names.start..).zip(&self.starts[names.clone()]) {
-                    let st = st as usize;
-                    if self.fold[st] == q0
-                        && (tail.is_empty() || self.fold.get(st + 1..st + 1 + tail.len()) == Some(tail)) {
-                        let rec = self.recs.get(i);
+                // Inserts tend to be recent. Walk backwards so a good cutoff is found early.
+                for offset in memrchr_iter(q0, &self.initials[names.clone()]) {
+                    let i = names.start + offset;
+                    if tail.is_empty() || {
+                        let next = starts.at(i) + 1;
+                        fold.get(next..next + tail.len()) == Some(tail)
+                    } {
+                        let key = meta_key(meta(i), 0);
+                        if !top.can_offer(key) {
+                            continue;
+                        }
+                        let rec = records(i);
                         if rec != NONE && scope.is_none_or(|ancestor| self.descends_from(rec, ancestor)) {
-                            top.offer(meta_key(self.meta.get(i), 0), rec);
+                            top.offer(key, rec);
                         }
                     }
                 }
@@ -703,19 +733,19 @@ impl Table {
             let mut seen = 0usize;
             'arenas: for names in indices.into_iter().filter(|range| !range.is_empty()) {
                 let mut i = names.start;
-                let mut at = self.starts[i] as usize;
+                let mut at = starts.at(i);
                 let end = self.name_range(names.end - 1).1 + 1;
-                while let Some(p) = finder.find(&self.fold[at..end]) {
+                while let Some(p) = finder.find(&fold[at..end]) {
                     let m = at + p;
-                    i = self.seek(i, names.end, m);
-                    let (s, e) = self.name_range(i);
-                    at = e + 1;
-                    let rec = self.recs.get(i);
+                    i = seek(starts, i, names.end, m);
+                    let s = starts.at(i);
+                    at = if i + 1 < names.end { starts.at(i + 1) } else { end };
+                    let rec = records(i);
                     if m == s || rec == NONE || scope.is_some_and(|ancestor| !self.descends_from(rec, ancestor)) {
                         continue;
                     }
-                    let rank = if word_start(self.fold[m - 1]) { 1 } else { 2 };
-                    top.offer(meta_key(self.meta.get(i), rank), rec);
+                    let rank = if word_start(fold[m - 1]) { 1 } else { 2 };
+                    top.offer(meta_key(meta(i), rank), rec);
                     seen += 1;
                     if scope.is_none() && seen >= INNER_CAP {
                         break 'arenas;
@@ -800,6 +830,32 @@ mod scope_tests {
 /// Inner matches looked at, at most, per query.
 const INNER_CAP: usize = 60_000;
 
+/// Find which name contains `pos` by galloping forward from the last match, then binary searching.
+fn seek(starts: HalvesRef<'_, false>, from: usize, end: usize, pos: usize) -> usize {
+    let (mut lo, mut step) = (from, 1usize);
+    let hi = loop {
+        if step >= end - lo {
+            break end;
+        }
+        let hi = lo + step;
+        if starts.at(hi) > pos {
+            break hi;
+        }
+        lo = hi;
+        step *= 2;
+    };
+    let mut end = hi;
+    while lo + 1 < end {
+        let mid = lo + (end - lo) / 2;
+        if starts.at(mid) <= pos {
+            lo = mid;
+        } else {
+            end = mid;
+        }
+    }
+    lo
+}
+
 fn prefix_bit(a: u8, b: u8) -> (usize, u64) {
     let prefix = usize::from(u16::from_be_bytes([a, b]));
     (prefix / 64, 1 << (prefix % 64))
@@ -818,6 +874,10 @@ struct Top {
 impl Top {
     fn new(max: usize) -> Top {
         Top { heap: std::collections::BinaryHeap::with_capacity(max + 1), max }
+    }
+
+    fn can_offer(&self, k: SortKey) -> bool {
+        self.heap.len() < self.max || self.heap.peek().is_some_and(|&(worst, _)| k <= worst)
     }
 
     fn offer(&mut self, k: SortKey, rec: u32) {

@@ -1,7 +1,7 @@
 //! Files streams bounded batches. If compaction moves names between batches, resume by NTFS
 //! record number so the service can release the table lock before sending each page.
 
-use super::{IDX, NONE, ROOT, SEP, Table, fold, meta_key, word_start};
+use super::{IDX, NONE, ROOT, SEP, Table, fold, meta_key, seek, word_start};
 use crate::proto::Hit;
 use memchr::memmem;
 use std::ops::Range;
@@ -99,20 +99,23 @@ impl Table {
         let finder = memmem::Finder::new(&needle);
         let lower = path.to_lowercase();
         let mut scope = None;
+        let bytes: &[u8] = &self.fold;
+        let starts = self.starts.reader();
+        let record = self.recs.reader();
         for names in self
             .name_indices()
             .into_iter()
             .filter(|names| !names.is_empty())
         {
-            let mut at = self.starts[names.start] as usize;
+            let mut at = starts.at(names.start);
             let end = self.name_range(names.end - 1).1 + 1;
             let mut i = names.start;
-            while let Some(pos) = finder.find(&self.fold[at..end]) {
+            while let Some(pos) = finder.find(&bytes[at..end]) {
                 let matched = at + pos;
-                i = self.seek(i, names.end, matched);
+                i = seek(starts, i, names.end, matched);
                 at = matched + needle.len();
-                let rec = self.recs.get(i);
-                if matched == self.starts[i] as usize
+                let rec = record(i);
+                if matched == starts.at(i)
                     && rec != NONE
                     && self.is_dir(rec)
                     && self
@@ -255,15 +258,18 @@ impl ScopedScan {
         let first = arena.next.max(names.start);
         let end = arena.end.min(names.end).min(first + SLICE);
         let byte_end = table.name_range(end - 1).1 + 1;
-        let mut at = table.starts[first] as usize;
+        let bytes: &[u8] = &table.fold;
+        let starts = table.starts.reader();
+        let record = table.recs.reader();
+        let mut at = starts.at(first);
         let mut i = first;
-        while let Some(offset) = finder.find(&table.fold[at..byte_end]) {
+        while let Some(offset) = finder.find(&bytes[at..byte_end]) {
             let matched = at + offset;
-            i = table.seek(i, end, matched);
-            let (a, b) = table.name_range(i);
-            at = b + 1;
-            let rec = table.recs.get(i);
-            if let Some(hit) = self.primary_hit(table, root, rec, i, rank(&table.fold, a, matched)) {
+            i = seek(starts, i, end, matched);
+            let start = starts.at(i);
+            at = if i + 1 < end { starts.at(i + 1) } else { byte_end };
+            let rec = record(i);
+            if let Some(hit) = self.primary_hit(table, root, rec, i, rank(bytes, start, matched)) {
                 let rec = rec as usize;
                 if self.seen.len() <= rec / 64 {
                     self.seen.resize(rec / 64 + 1, 0);
