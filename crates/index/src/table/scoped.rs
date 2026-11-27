@@ -175,6 +175,7 @@ impl ScopedScan {
         // If a compaction moved the name arena between slices, resume by record number.
         // The bitmap prevents emitting records the fast scan already returned.
         let end = self.records.end.min(self.records.start + SLICE);
+        let descends = table.ancestry(self.scope);
         while self.records.start < end && hits.len() < limit {
             let rec = self.records.next().unwrap();
             let slot = table.slots.at(rec);
@@ -189,7 +190,7 @@ impl ScopedScan {
             let i = (slot.name & IDX) as usize;
             let (a, b) = table.name_range(i);
             if let Some(at) = finder.find(&table.fold[a..b])
-                && let Some(hit) = self.primary_hit(table, root, rec as u32, i, rank(&table.fold, a, a + at))
+                && let Some(hit) = self.primary_hit(table, root, rec as u32, i, || rank(&table.fold, a, a + at), &descends)
             {
                 hits.push(hit);
             }
@@ -261,15 +262,15 @@ impl ScopedScan {
         let bytes: &[u8] = &table.fold;
         let starts = table.starts.reader();
         let record = table.recs.reader();
+        let descends = table.ancestry(self.scope);
         let mut at = starts.at(first);
         let mut i = first;
         while let Some(offset) = finder.find(&bytes[at..byte_end]) {
             let matched = at + offset;
             i = seek(starts, i, end, matched);
-            let start = starts.at(i);
             at = if i + 1 < end { starts.at(i + 1) } else { byte_end };
             let rec = record(i);
-            if let Some(hit) = self.primary_hit(table, root, rec, i, rank(bytes, start, matched)) {
+            if let Some(hit) = self.primary_hit(table, root, rec, i, || rank(bytes, starts.at(i), matched), &descends) {
                 let rec = rec as usize;
                 if self.seen.len() <= rec / 64 {
                     self.seen.resize(rec / 64 + 1, 0);
@@ -281,15 +282,16 @@ impl ScopedScan {
                     return false;
                 }
             }
+            i += 1;
         }
         arena.next = end;
         arena.next == arena.end
     }
 
-    fn primary_hit(&self, table: &Table, root: &str, rec: u32, i: usize, rank: u8) -> Option<Hit> {
+    fn primary_hit(&self, table: &Table, root: &str, rec: u32, i: usize, rank: impl FnOnce() -> u8, descends: impl Fn(u32) -> bool) -> Option<Hit> {
         if rec == NONE
             || rec == self.scope
-            || (self.scope != ROOT && !table.descends_from(rec, self.scope))
+            || (self.scope != ROOT && !descends(rec))
             // The link list owns every retained name of a known multi-name record, including
             // whichever name the journal currently puts in the primary arena slot.
             || table.aliases.contains_key(&rec)
@@ -297,6 +299,7 @@ impl ScopedScan {
             return None;
         }
         let path = table.path(rec, root)?;
+        let rank = rank();
         let (key, modified) = meta_key(table.meta.get(i), rank);
         Some(Hit {
             path,

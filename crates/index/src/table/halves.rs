@@ -24,6 +24,7 @@ pub(super) struct HalvesRef<'a, const MISSING: bool> {
 }
 
 impl<const MISSING: bool> HalvesRef<'_, MISSING> {
+    #[inline]
     pub fn at(self, i: usize) -> usize {
         let head = self.heads[i / GROUP];
         let low = self.lows[i];

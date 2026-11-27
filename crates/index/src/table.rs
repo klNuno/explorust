@@ -673,19 +673,25 @@ impl Table {
         Some(self.query_where(q, max, Some(scope)))
     }
 
-    fn descends_from(&self, mut rec: u32, ancestor: u32) -> bool {
+    fn descends_from(&self, rec: u32, ancestor: u32) -> bool {
+        self.ancestry(ancestor)(rec)
+    }
+
+    fn ancestry(&self, ancestor: u32) -> impl Fn(u32) -> bool + '_ {
         let slot_at = self.slots.reader();
-        for _ in 0..256 {
-            if rec == ROOT {
-                return false;
+        move |mut rec| {
+            for _ in 0..256 {
+                if rec == ROOT {
+                    return false;
+                }
+                let Some(slot) = slot_at(rec as usize).filter(|s| s.name != NONE) else { return false };
+                rec = slot.parent;
+                if rec == ancestor {
+                    return true;
+                }
             }
-            let Some(slot) = slot_at(rec as usize).filter(|s| s.name != NONE) else { return false };
-            rec = slot.parent;
-            if rec == ancestor {
-                return true;
-            }
+            false
         }
-        false
     }
 
     fn query_where(&self, q: &str, max: usize, scope: Option<u32>) -> Vec<Found> {
@@ -831,6 +837,7 @@ mod scope_tests {
 const INNER_CAP: usize = 60_000;
 
 /// Find which name contains `pos` by galloping forward from the last match, then binary searching.
+#[inline]
 fn seek(starts: HalvesRef<'_, false>, from: usize, end: usize, pos: usize) -> usize {
     let (mut lo, mut step) = (from, 1usize);
     let hi = loop {
