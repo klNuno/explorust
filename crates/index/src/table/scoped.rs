@@ -29,6 +29,25 @@ struct ArenaScan {
 }
 
 #[derive(Default)]
+pub(super) struct RecordOrder {
+    pub end: usize,
+    next_record: u32,
+}
+
+impl RecordOrder {
+    pub fn push(&mut self, row: usize, record: u32) -> bool {
+        if row != self.end || record != NONE && record < self.next_record {
+            return false;
+        }
+        if record != NONE {
+            self.next_record = record + 1;
+        }
+        self.end += 1;
+        true
+    }
+}
+
+#[derive(Default)]
 struct ScopedParents {
     revision: u64,
     status: Vec<u8>,
@@ -36,22 +55,33 @@ struct ScopedParents {
 
 impl ScopedParents {
     fn track(&mut self, table: &Table) {
-        if self.revision != table.tree_revision || self.status.len() != table.slots.len() {
-            self.revision = table.tree_revision;
-            self.status.clear();
+        if self.status.is_empty() {
             self.status.resize(table.slots.len(), 0);
+        } else if self.revision != table.tree_revision {
+            self.status.resize(table.slots.len(), 0);
+            self.status.fill(0);
         }
+        self.revision = table.tree_revision;
     }
 
-    fn contains(&mut self, parent: u32, scope: u32, descends: &impl Fn(u32) -> bool) -> bool {
+    fn contains(
+        &mut self,
+        parent: u32,
+        scope: u32,
+        descends: &impl Fn(u32) -> (bool, bool),
+    ) -> bool {
         if parent == scope {
             return true;
         }
         let Some(status) = self.status.get_mut(parent as usize) else {
-            return false;
+            return descends(parent).0;
         };
         if *status == 0 {
-            *status = 1 + u8::from(descends(parent));
+            let (inside, cacheable) = descends(parent);
+            if cacheable {
+                *status = 1 + u8::from(inside);
+            }
+            return inside;
         }
         *status == 2
     }
@@ -112,7 +142,7 @@ impl Table {
             table: self.id(),
             scope,
             records: 0..self.slots.len(),
-            arena: (!use_parents).then_some(ArenaScan {
+            arena: Some(ArenaScan {
                 revision: self.arena_revision,
                 next: 0,
                 end: self.starts.len(),
@@ -267,7 +297,7 @@ impl ScopedScan {
         hits: &mut Vec<Hit>,
     ) {
         let end = self.records.end.min(self.records.start + SLICE);
-        let descends = table.ancestry_with_limit(self.scope, 255);
+        let descends = table.scoped_ancestry(self.scope);
         let slot_at = table.slots.reader();
         let mut decoder = Decoder::default();
         if let Some(parents) = &mut self.parents {
@@ -287,7 +317,7 @@ impl ScopedScan {
             }
             if self.scope != ROOT
                 && !self.parents.as_mut().map_or_else(
-                    || slot.parent == self.scope || descends(slot.parent),
+                    || slot.parent == self.scope || descends(slot.parent).0,
                     |parents| parents.contains(slot.parent, self.scope, &descends),
                 )
             {
@@ -324,7 +354,15 @@ impl ScopedScan {
             return true;
         };
         let first = arena.next.max(names.start);
-        let end = arena.end.min(names.end).min(first + SLICE);
+        let mut end = arena.end.min(names.end).min(first + SLICE);
+        if self.parents.is_some() {
+            let ordered = table.compaction.is_none() && first < table.ordered_names;
+            if ordered {
+                end = end.min(table.ordered_names);
+            }
+            arena.next = self.packed_step(table, root, finder, limit, hits, first..end);
+            return hits.len() < limit && arena.next == arena.end;
+        }
         let starts = table.starts.reader();
         let record = table.recs.reader();
         let descends = table.ancestry(self.scope);
@@ -359,11 +397,7 @@ impl ScopedScan {
                     || rank(bytes, starts.at(i) - base, matched),
                     &descends,
                 ) {
-                    let rec = rec as usize;
-                    if self.seen.len() <= rec / 64 {
-                        self.seen.resize(rec / 64 + 1, 0);
-                    }
-                    self.seen[rec / 64] |= 1 << (rec % 64);
+                    self.mark_seen(rec);
                     hits.push(hit);
                     if hits.len() == limit {
                         arena.next = i + 1;
@@ -375,6 +409,98 @@ impl ScopedScan {
         }
         arena.next = end;
         arena.next == arena.end
+    }
+
+    fn packed_step(
+        &mut self,
+        table: &Table,
+        root: &str,
+        finder: &memmem::Finder<'_>,
+        limit: usize,
+        hits: &mut Vec<Hit>,
+        rows: Range<usize>,
+    ) -> usize {
+        let record = table.recs.reader();
+        let end = rows.end;
+        if table.compaction.is_none() && end <= table.ordered_names {
+            let Some(first) = rows.clone().map(&record).find(|&rec| rec != NONE) else {
+                return end;
+            };
+            let last = rows
+                .clone()
+                .rev()
+                .map(&record)
+                .find(|&rec| rec != NONE)
+                .unwrap();
+            // Sparse MFT numbers could otherwise make the work per slice unbounded.
+            if (last - first) as usize <= SLICE * 2 {
+                let slot = table.slots.reader();
+                let candidates = (first as usize..last as usize + 1).filter_map(|rec| {
+                    let slot = slot(rec)?;
+                    let i = (slot.name & IDX) as usize;
+                    (slot.name != NONE).then_some((i, rec as u32, slot.parent))
+                });
+                return self.packed_hits(table, root, finder, limit, hits, rows, candidates);
+            }
+        }
+        let parent_at = table.slots.parent_reader();
+        let candidates = rows.clone().filter_map(|i| {
+            let rec = record(i);
+            Some((i, rec, parent_at(rec as usize)?))
+        });
+        self.packed_hits(table, root, finder, limit, hits, rows, candidates)
+    }
+
+    fn packed_hits(
+        &mut self,
+        table: &Table,
+        root: &str,
+        finder: &memmem::Finder<'_>,
+        limit: usize,
+        hits: &mut Vec<Hit>,
+        rows: Range<usize>,
+        candidates: impl Iterator<Item = (usize, u32, u32)>,
+    ) -> usize {
+        let descends = table.scoped_ancestry(self.scope);
+        let mut decoder = Decoder::default();
+        self.parents.as_mut().unwrap().track(table);
+        for (i, rec, parent) in candidates {
+            if rec == self.scope || rec == ROOT {
+                continue;
+            }
+            if !self
+                .parents
+                .as_mut()
+                .unwrap()
+                .contains(parent, self.scope, &descends)
+            {
+                continue;
+            }
+            // A USN rename can leave this MFT record pointing to an appended row.
+            if !rows.contains(&i) {
+                continue;
+            }
+            let name = table.folded_at(i, &mut decoder);
+            if let Some(at) = finder.find(name)
+                && let Some(hit) =
+                    self.primary_hit(table, root, rec, i, || rank(name, 0, at), |_| true)
+            {
+                self.mark_seen(rec);
+                hits.push(hit);
+                if hits.len() == limit {
+                    return i + 1;
+                }
+            }
+        }
+        rows.end
+    }
+
+    fn mark_seen(&mut self, rec: u32) {
+        let rec = rec as usize;
+        if self.seen.len() <= rec / 64 {
+            self.seen.resize(rec / 64 + 1, 0);
+        }
+        self.seen[rec / 64] |= 1 << (rec % 64);
     }
 
     fn primary_hit(
@@ -579,6 +705,98 @@ mod tests {
                 .into_iter()
                 .collect()
         );
+    }
+
+    #[test]
+    fn packed_pages_visit_names_in_the_same_order_after_a_folder_moves() {
+        fn next_page_after_move(packed: bool) -> BTreeSet<String> {
+            let mut table = ready_table();
+            table.upsert(16, ROOT, "Scope", true, false, 0);
+            table.upsert(18, ROOT, "Moved", true, false, 0);
+            // USN inserts and renames need not arrive in MFT record order.
+            table.upsert(100, 16, "Report first.txt", false, false, 0);
+            table.upsert(17, 18, "Report second.txt", false, false, 0);
+            for rec in 101..400 {
+                table.upsert(
+                    rec,
+                    ROOT,
+                    &format!("unrelated-document-{rec}.txt"),
+                    false,
+                    false,
+                    0,
+                );
+            }
+            if packed {
+                table.compress_names();
+                assert!(table.fold.packed);
+            }
+            let mut scan = table.begin_scoped_scan("C:\\", r"C:\Scope").unwrap();
+            let mut hits = Vec::new();
+            let finder = memmem::Finder::new("report");
+            assert_eq!(
+                scan.step(&table, "C:\\", &finder, 1, &mut hits),
+                Some(false)
+            );
+            assert_eq!(hits[0].path, r"C:\Scope\Report first.txt");
+            table.upsert(18, 16, "Moved", true, false, 0);
+            drain(&mut scan, &table, "report", 1)
+        }
+        let raw = next_page_after_move(false);
+        assert_eq!(
+            raw,
+            [String::from(r"C:\Scope\Moved\Report second.txt")].into()
+        );
+        assert_eq!(next_page_after_move(true), raw);
+    }
+
+    #[test]
+    fn ordered_scan_excludes_renames_appended_after_it_started() {
+        let mut table = ready_table();
+        table.upsert(16, ROOT, "Scope", true, false, 0);
+        for rec in 17..400 {
+            table.upsert(rec, 16, &format!("doc-{rec}.txt"), false, false, 0);
+        }
+        table.compress_names();
+        assert_eq!(table.ordered_names, table.starts.len());
+        let mut scan = table.begin_scoped_scan("C:\\", r"C:\Scope").unwrap();
+        let mut hits = Vec::new();
+        let finder = memmem::Finder::new("doc-");
+        assert_eq!(
+            scan.step(&table, "C:\\", &finder, 1, &mut hits),
+            Some(false)
+        );
+        assert_eq!(hits[0].path, r"C:\Scope\doc-17.txt");
+
+        table.upsert(19, 16, "doc-renamed.txt", false, false, 0);
+        let rest = drain(&mut scan, &table, "doc-", 100);
+        assert_eq!(rest.len(), 381);
+        assert!(rest.contains(r"C:\Scope\doc-18.txt"));
+        assert!(!rest.contains(r"C:\Scope\doc-19.txt"));
+        assert!(!rest.contains(r"C:\Scope\doc-renamed.txt"));
+    }
+
+    #[test]
+    fn ancestry_cache_survives_file_changes_and_tracks_directory_changes() {
+        let mut table = ready_table();
+        table.upsert(16, ROOT, "Scope", true, false, 0);
+        table.upsert(17, 16, "Child", true, false, 0);
+        let mut parents = ScopedParents::default();
+        parents.track(&table);
+        assert!(parents.contains(17, 16, &table.scoped_ancestry(16)));
+        let cached = parents.status.len();
+
+        table.upsert(100, ROOT, "Unrelated.txt", false, false, 0);
+        table.upsert(100, ROOT, "Other.txt", false, false, 0);
+        table.remove(100);
+        table.set_modified(17, 42);
+        parents.track(&table);
+        assert_eq!(parents.status.len(), cached);
+        assert_eq!(parents.status[17], 2);
+
+        table.upsert(17, ROOT, "Child", true, false, 0);
+        parents.track(&table);
+        assert_eq!(parents.status[17], 0);
+        assert!(!parents.contains(17, 16, &table.scoped_ancestry(16)));
     }
 
     #[test]

@@ -60,6 +60,13 @@ struct Compaction {
     next: usize,
     bytes: usize,
     packed: Option<Names>,
+    order: scoped::RecordOrder,
+}
+
+#[must_use = "keep the step alive until after releasing the volume write lock"]
+pub struct CompactionStep {
+    pub more: bool,
+    _retired: Option<Names>,
 }
 
 #[derive(Default)]
@@ -92,6 +99,8 @@ pub struct Table {
     initial_link_changes: HashSet<u32>,
     arena_revision: u64,
     tree_revision: u64,
+    /// Prefix that can be visited in MFT order without changing the order of name rows.
+    ordered_names: usize,
     /// A journal change may have introduced a name in any directory until its links are read.
     pending_links: HashSet<u32>,
     /// Files pruned since the last `take_pruned_files`: a hard link of theirs may sit outside
@@ -295,8 +304,19 @@ impl Table {
     }
 
     pub fn compress_names(&mut self) {
+        let was_packed = self.fold.packed;
         if self.compaction.is_none() && let Some(substrings) = self.fold.pack(&self.starts) {
             self.substrings = Some(substrings);
+        }
+        if self.fold.packed && !was_packed {
+            let record = self.recs.reader();
+            let mut order = scoped::RecordOrder::default();
+            for row in 0..self.starts.len() {
+                if !order.push(row, record(row)) {
+                    break;
+                }
+            }
+            self.ordered_names = order.end;
         }
     }
 
@@ -448,6 +468,9 @@ impl Table {
             if old.parent == parent && self.name(rec).as_deref() == Some(name) {
                 self.slots.set(r, Slot { name: (old.name & IDX) | flags, ..old });
                 self.meta.set(oi, time, under);
+                if (old.name ^ flags) & DIR != 0 {
+                    self.tree_revision = self.tree_revision.wrapping_add(1);
+                }
                 return;
             }
             self.recs.set(oi, NONE);
@@ -457,7 +480,7 @@ impl Table {
             self.live -= 1;
         }
         let idx = self.starts.len() as u32;
-        self.fold.before_append(idx as usize, &mut Vec::new(), true);
+        self.fold.before_append(idx as usize, &mut Vec::new());
         let start = self.fold.len();
         self.starts.push(start, self.compact_growth);
         self.recs.push(rec, self.compact_growth);
@@ -483,7 +506,9 @@ impl Table {
         }
         tail.push(SEP);
         self.slots.set(r, Slot { parent, name: idx | flags });
-        self.tree_revision = self.tree_revision.wrapping_add(1);
+        if dir || old.name != NONE && old.name & DIR != 0 {
+            self.tree_revision = self.tree_revision.wrapping_add(1);
+        }
         self.live += 1;
     }
 
@@ -496,7 +521,9 @@ impl Table {
             // A deleted file inside a pruned tree is free, not pruned (a lookup then sees the change).
             return;
         }
-        self.tree_revision = self.tree_revision.wrapping_add(1);
+        if s.name & DIR != 0 {
+            self.tree_revision = self.tree_revision.wrapping_add(1);
+        }
         self.recs.set((s.name & IDX) as usize, NONE);
         self.case.remove((s.name & IDX) as usize);
         self.meta.clear((s.name & IDX) as usize);
@@ -504,12 +531,12 @@ impl Table {
         self.live -= 1;
     }
 
-    /// Move one batch of names under the journal's write lock. Returns whether work remains.
-    pub fn compact_pending_slice(&mut self) -> bool {
+    /// Move one batch of names. Drop the returned step after releasing the write lock.
+    pub fn compact_pending_slice(&mut self) -> CompactionStep {
         // A busy journal can rename files indefinitely without issuing any deletes. Reclaim
         // the old names in either case, after enough edits to amortize scanning the arena.
         if self.compaction.is_none() && (self.dead < 200_000 || self.dead <= self.live / 8) {
-            return false;
+            return CompactionStep { more: false, _retired: None };
         }
         self.compact_slice(COMPACTION_SLICE)
     }
@@ -521,18 +548,19 @@ impl Table {
         }
         // A journal edit can have left a dead row in an already compacted prefix.
         while self.dead != 0 || self.compaction.is_some() {
-            self.compact_slice(usize::MAX);
+            drop(self.compact_slice(usize::MAX));
         }
         self.shrink();
     }
 
-    fn compact_slice(&mut self, names: usize) -> bool {
+    fn compact_slice(&mut self, names: usize) -> CompactionStep {
         self.arena_revision = self.arena_revision.wrapping_add(1);
-        let mut cursor = self.compaction.take().unwrap_or(Compaction {
+        let mut cursor = self.compaction.take().unwrap_or_else(|| Compaction {
             kept: 0,
             next: 0,
             bytes: usize::from(self.fold.packed || self.fold.tail.first() == Some(&SEP)),
-            packed: self.fold.packed.then(|| Names::with_separator(true)),
+            packed: self.fold.packed.then(|| self.fold.compaction_destination()),
+            order: scoped::RecordOrder::default(),
         });
         let mut decoder = Decoder::default();
         let mut scratch = Vec::new();
@@ -546,7 +574,8 @@ impl Table {
             let (a, b) = self.name_range(i);
             let base = cursor.bytes;
             if let Some(packed) = &mut cursor.packed {
-                packed.before_append(cursor.kept, &mut scratch, false);
+                cursor.order.push(cursor.kept, rec);
+                packed.before_append(cursor.kept, &mut scratch);
                 let name = self.fold.read(i, a..b + 1, &mut decoder);
                 let end = packed.tail.len();
                 packed.tail.resize(end + name.len(), 0);
@@ -569,17 +598,18 @@ impl Table {
         if end < self.starts.len() {
             cursor.next = end;
             self.compaction = Some(cursor);
-            return true;
+            return CompactionStep { more: true, _retired: None };
         }
         // Keep capacity for future churn. Reallocating live arrays can move an entire arena
         // under the volume lock, even when shrinking.
-        let Compaction { kept, bytes: base, packed, .. } = cursor;
-        if let Some(mut packed) = packed {
-            packed.reuse_backing(&mut self.fold);
-            self.fold = packed;
+        let Compaction { kept, bytes: base, packed, order, .. } = cursor;
+        let retired = if let Some(packed) = packed {
+            self.ordered_names = order.end;
+            Some(std::mem::replace(&mut self.fold, packed))
         } else {
             self.fold.tail.truncate(base);
-        }
+            None
+        };
         self.case.marks.truncate(kept);
         self.starts.truncate(kept);
         self.starts.finish_group(kept);
@@ -587,7 +617,7 @@ impl Table {
         self.recs.truncate(kept);
         self.meta.words.truncate(kept);
         self.meta.words.finish_group(kept);
-        false
+        CompactionStep { more: false, _retired: retired }
     }
 
     /// Sets the inherited noisy bit of every record from its folders and drops the names inside
@@ -600,6 +630,8 @@ impl Table {
                 if slot.name != NONE && self.walk_pruned(r) {
                     if slot.name & DIR == 0 {
                         self.pruned_files.push(r);
+                    } else {
+                        self.tree_revision = self.tree_revision.wrapping_add(1);
                     }
                     let i = (slot.name & IDX) as usize;
                     self.recs.set(i, NONE);
@@ -612,7 +644,6 @@ impl Table {
                 }
             }
             if pruned > 0 {
-                self.tree_revision = self.tree_revision.wrapping_add(1);
                 self.compact();
             }
         }
@@ -724,13 +755,9 @@ impl Table {
     }
 
     fn ancestry(&self, ancestor: u32) -> impl Fn(u32) -> bool + '_ {
-        self.ancestry_with_limit(ancestor, 256)
-    }
-
-    fn ancestry_with_limit(&self, ancestor: u32, limit: usize) -> impl Fn(u32) -> bool + '_ {
         let slot_at = self.slots.reader();
         move |mut rec| {
-            for _ in 0..limit {
+            for _ in 0..256 {
                 if rec == ROOT {
                     return false;
                 }
@@ -741,6 +768,30 @@ impl Table {
                 }
             }
             false
+        }
+    }
+
+    fn scoped_ancestry(&self, ancestor: u32) -> impl Fn(u32) -> (bool, bool) + '_ {
+        let slot_at = self.slots.reader();
+        move |mut parent| {
+            let mut directories_only = true;
+            // The caller already consumed the file's first parent link.
+            for _ in 0..255 {
+                if parent == ROOT {
+                    break;
+                }
+                let Some(slot) = slot_at(parent as usize).filter(|s| s.name != NONE) else {
+                    // A path observed during catch-up can have a missing or non-directory link.
+                    // Do not cache a result that a later file update could change.
+                    return (false, false);
+                };
+                directories_only &= slot.name & DIR != 0;
+                parent = slot.parent;
+                if parent == ancestor {
+                    return (true, directories_only);
+                }
+            }
+            (false, directories_only)
         }
     }
 
@@ -1227,15 +1278,15 @@ mod tests {
             let name = if i % 2 == 0 { "renamed.txt" } else { "original.txt" };
             t.upsert(16, ROOT, name, false, false, i64::from(i));
         }
-        assert!(t.compact_pending_slice(), "the journal must release the lock before finishing the pass");
-        while t.compact_pending_slice() {}
+        assert!(t.compact_pending_slice().more, "the journal must release the lock before finishing the pass");
+        while t.compact_pending_slice().more {}
         assert_eq!(t.starts.len(), 1);
         let retained_bytes = t.bytes();
         for i in 0..200_010 {
             let name = if i % 2 == 0 { "renamed.txt" } else { "original.txt" };
             t.upsert(16, ROOT, name, false, false, i64::from(i));
         }
-        while t.compact_pending_slice() {}
+        while t.compact_pending_slice().more {}
         assert_eq!(t.starts.len(), 1);
         assert_eq!(t.bytes(), retained_bytes);
         assert_eq!(t.name(16).as_deref(), Some("original.txt"));
@@ -1257,7 +1308,7 @@ mod tests {
         t.remove(30);
         t.remove(33);
         let expected = t.query("final", 10);
-        assert!(t.compact_slice(4));
+        assert!(t.compact_slice(4).more);
         assert_eq!(t.query("final", 10), expected);
         assert_eq!(t.query_scope("final", 10, "D:\\", "D:\\Projects").unwrap(), expected);
         assert!(t.query("stale", 10).is_empty());
@@ -1267,7 +1318,7 @@ mod tests {
         t.remove(35);
         let expected = t.query("final", 10);
         assert_eq!(expected.iter().map(|f| (f.rec, f.modified())).collect::<Vec<_>>(), [(34, 20), (32, 10)]);
-        assert!(!t.compact_slice(3));
+        assert!(!t.compact_slice(3).more);
         assert_eq!(t.query("final", 10), expected);
         assert_eq!(t.dead, 1, "the rename left a dead name in the compacted prefix");
         t.compact();

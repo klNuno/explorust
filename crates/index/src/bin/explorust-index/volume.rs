@@ -614,10 +614,10 @@ impl Volume {
             if got > 8 || had_retries {
                 loop {
                     let mut names = table.write();
-                    let more = names.compact_pending_slice();
+                    let step = names.compact_pending_slice();
                     // Pass the lock to any waiting reader before this writer can reacquire it.
                     RwLockWriteGuard::unlock_fair(names);
-                    if !more {
+                    if !step.more {
                         break;
                     }
                 }

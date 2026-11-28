@@ -2,12 +2,13 @@
 //! stay unchanged, so a block can be searched with the same byte scan as the raw tail.
 
 use super::{Arena, Offsets, SEP};
-use bytemuck::{Pod, Zeroable};
 use lz4_flex::block::{compress_into, decompress_into, get_maximum_output_size};
 use std::io;
 use std::ops::Range;
 use std::path::Path;
 
+mod columns;
+use columns::{Block, Columns};
 mod filter;
 use filter::Filter;
 pub(super) use filter::{Needle, Substrings};
@@ -18,19 +19,10 @@ const SUBSTRING_MIN_BYTES: usize = 8 << 20;
 
 #[derive(Default)]
 pub(super) struct Names {
-    data: Arena<u8>,
-    blocks: Arena<Block>,
+    columns: Columns,
     pub(super) tail: Arena<u8>,
     tail_start: usize,
     pub(super) packed: bool,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
-struct Block {
-    raw: usize,
-    data: usize,
-    filter: Filter,
 }
 
 #[derive(Default)]
@@ -66,33 +58,32 @@ impl Names {
     }
 
     pub(super) fn bytes(&self) -> usize {
-        self.data.capacity() + self.tail.capacity()
+        self.columns.data_bytes() + self.tail.capacity()
     }
 
     pub(super) fn block_bytes(&self) -> usize {
-        self.blocks.capacity() * size_of::<Block>()
+        self.columns.block_bytes()
     }
 
     pub(super) fn mapped_bytes(&self) -> usize {
-        self.data.mapped_bytes() + self.tail.mapped_bytes() + self.blocks.mapped_bytes()
+        self.columns.mapped_bytes() + self.tail.mapped_bytes()
     }
 
     pub(super) fn back(&mut self, directory: &Path) -> io::Result<()> {
-        self.data.back(directory)?;
-        self.blocks.back(directory)?;
+        self.columns.back(directory)?;
         self.tail.back(directory)
     }
 
-    pub(super) fn reuse_backing(&mut self, source: &mut Self) {
-        self.shrink();
-        self.data.reuse_backing(&mut source.data);
-        self.blocks.reuse_backing(&mut source.blocks);
+    pub(super) fn compaction_destination(&self) -> Self {
+        Self {
+            columns: self.columns.empty_with_same_backing(),
+            ..Self::with_separator(true)
+        }
     }
 
     pub(super) fn shrink(&mut self) {
-        self.data.shrink_to_fit();
+        self.columns.shrink();
         self.tail.shrink_to_fit();
-        self.blocks.shrink_to_fit();
     }
 
     pub(super) fn pack(&mut self, starts: &Offsets) -> Option<Substrings> {
@@ -102,7 +93,6 @@ impl Names {
         let mut packed = Self::default();
         let mut scratch = Vec::new();
         let mut substrings = (self.len() >= SUBSTRING_MIN_BYTES).then(Substrings::new);
-        packed.blocks.reserve_append(starts.len() / ROWS, false);
         let reader = starts.reader();
         for next in (ROWS..=starts.len()).step_by(ROWS) {
             let end = if next == starts.len() {
@@ -113,7 +103,6 @@ impl Names {
             packed.seal(
                 &self.tail[packed.tail_start..end],
                 &mut scratch,
-                false,
                 substrings.as_mut(),
             );
         }
@@ -132,13 +121,7 @@ impl Names {
         substrings
     }
 
-    fn seal(
-        &mut self,
-        raw: &[u8],
-        scratch: &mut Vec<u8>,
-        compact_growth: bool,
-        substrings: Option<&mut Substrings>,
-    ) {
+    fn seal(&mut self, raw: &[u8], scratch: &mut Vec<u8>, substrings: Option<&mut Substrings>) {
         scratch.resize(get_maximum_output_size(raw.len()), 0);
         let size = compress_into(raw, scratch).expect("LZ4 maximum output size");
         let bytes = if size < raw.len() {
@@ -146,28 +129,19 @@ impl Names {
         } else {
             raw
         };
-        self.blocks.reserve_append(1, compact_growth);
-        self.blocks.push(Block {
-            raw: self.tail_start,
-            data: self.data.len(),
-            filter: Filter::new(raw, substrings),
-        });
+        self.columns.push(
+            self.tail_start,
+            raw.len(),
+            bytes,
+            Filter::new(raw, substrings),
+        );
         self.tail_start += raw.len();
-        let start = self.data.len();
-        self.data.reserve_append(bytes.len(), compact_growth);
-        self.data.resize(start + bytes.len(), 0);
-        self.data[start..].copy_from_slice(bytes);
     }
 
-    pub(super) fn before_append(
-        &mut self,
-        row: usize,
-        scratch: &mut Vec<u8>,
-        compact_growth: bool,
-    ) {
-        if self.packed && row == (self.blocks.len() + 1) * ROWS {
+    pub(super) fn before_append(&mut self, row: usize, scratch: &mut Vec<u8>) {
+        if self.packed && row == (self.columns.count() + 1) * ROWS {
             let mut tail = std::mem::take(&mut self.tail);
-            self.seal(&tail, scratch, compact_growth, None);
+            self.seal(&tail, scratch, None);
             tail.truncate(0);
             self.tail = tail;
         }
@@ -175,7 +149,7 @@ impl Names {
 
     pub(super) fn chunk(&self, row: usize, rows: Range<usize>) -> Chunk<'_> {
         let index = row / ROWS;
-        if let Some(block) = self.blocks.get(index) {
+        if let Some(block) = self.columns.get(index) {
             let first = rows.start.max(index * ROWS);
             let end = rows.end.min((index + 1) * ROWS);
             Chunk {
@@ -187,7 +161,7 @@ impl Names {
             Chunk {
                 block: None,
                 names: self,
-                rows: rows.start.max(self.blocks.len() * ROWS)..rows.end,
+                rows: rows.start.max(self.columns.count() * ROWS)..rows.end,
             }
         }
     }
@@ -203,17 +177,12 @@ impl Names {
 
     pub(super) fn write(&self, mut write: impl FnMut(&[u8]) -> io::Result<()>) -> io::Result<()> {
         let mut decoder = Decoder::default();
-        for index in 0..self.blocks.len() {
-            let range = self.blocks[index].raw..self.block_end(index);
+        for index in 0..self.columns.count() {
+            let block = self.columns.get(index).unwrap();
+            let range = block.raw..block.raw + block.raw_len as usize;
             write(self.read(index * ROWS, range, &mut decoder))?;
         }
         write(&self.tail)
-    }
-
-    fn block_end(&self, index: usize) -> usize {
-        self.blocks
-            .get(index + 1)
-            .map_or(self.tail_start, |next| next.raw)
     }
 }
 
@@ -228,10 +197,8 @@ impl<'a> Chunk<'a> {
             let start = self.names.tail_start;
             return &self.names.tail[range.start - start..range.end - start];
         };
-        let next = self.names.blocks.get(index + 1);
-        let end = next.map_or(self.names.data.len(), |next| next.data);
-        let raw_len = self.names.block_end(index) - block.raw;
-        let bytes = &self.names.data[block.data..end];
+        let raw_len = block.raw_len as usize;
+        let bytes = self.names.columns.bytes_for(block);
         let range = range.start - block.raw..range.end - block.raw;
         if bytes.len() == raw_len {
             return &bytes[range];

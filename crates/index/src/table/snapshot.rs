@@ -333,6 +333,7 @@ mod tests {
     use super::*;
     use crate::table::ROOT;
 
+    #[cfg(any(windows, target_os = "linux"))]
     #[test]
     fn live_mapped_edits_and_compaction_can_be_saved_and_replayed() {
         let root = "C:\\";
@@ -371,7 +372,7 @@ mod tests {
             116_444_736_400_000_000,
         );
         names.remove(18);
-        assert!(names.compact_slice(17));
+        assert!(names.compact_slice(17).more);
         assert_eq!(names.query("été", 2).len(), 1);
         names.compact();
         assert_eq!(names.len(), 16_384);

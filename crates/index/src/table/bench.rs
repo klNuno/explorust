@@ -202,9 +202,16 @@ fn benchmark_queries(
         smaps_kib(&["Anonymous:"]),
         smaps_kib(&["Pss_File:"])
     );
+    #[cfg(target_os = "linux")]
+    eprintln!("after_queries resident_kib={:?}", smaps_kib(&["Rss:"]));
     #[cfg(windows)]
     if let Some((ws, private_ws, _)) = windows_memory() {
         eprintln!("after_queries working_set_kib={ws} private_working_set_kib={private_ws}");
+    }
+
+    if std::env::var_os("EXPLORUST_COMPACTION_BENCH").is_some() {
+        benchmark_compaction(table);
+        return;
     }
 
     #[cfg(target_os = "linux")]
@@ -212,6 +219,60 @@ fn benchmark_queries(
         table.journal_current = false;
         snapshot::reload(table, std::path::Path::new(&path), needle, known);
     }
+}
+
+fn benchmark_compaction(mut table: Table) {
+    use parking_lot::{RwLock, RwLockWriteGuard};
+
+    const DELETES: u32 = 800_000;
+    const RENAMES: u32 = 400_000;
+    const RENAMED: &str = "Journal edit ÉTÉ.txt";
+    let deleted = || (0..DELETES).map(|n| 140_000 + n * 8);
+    let renamed = || (0..RENAMES).map(|n| 140_001 + n * 16);
+    let record = |i| 16 + i + i / 27;
+    let names = table.len();
+    for i in deleted() {
+        table.remove(record(i));
+    }
+    for i in renamed() {
+        table.upsert(record(i), ROOT, RENAMED, false, false, 0);
+    }
+    assert_eq!(table.dead, (DELETES + RENAMES) as usize);
+
+    let table = RwLock::new(table);
+    let mut slices = 0;
+    let mut peak = 0.0f64;
+    let mut peak_slice = 0;
+    let mut total = 0.0;
+    let (last, retired) = loop {
+        let mut names = table.write();
+        let start = Instant::now();
+        let step = names.compact_pending_slice();
+        RwLockWriteGuard::unlock_fair(names);
+        let elapsed = start.elapsed().as_secs_f64() * 1000.0;
+        slices += 1;
+        total += elapsed;
+        if elapsed > peak {
+            peak = elapsed;
+            peak_slice = slices;
+        }
+        if !step.more {
+            let start = Instant::now();
+            drop(step);
+            break (elapsed, start.elapsed().as_secs_f64() * 1000.0);
+        }
+    };
+
+    let table = table.into_inner();
+    assert_eq!(table.len(), names - DELETES as usize);
+    assert_eq!(table.dead, 0);
+    assert_eq!(table.starts.len(), table.len());
+    assert!(deleted().all(|i| table.name(record(i)).is_none()));
+    assert!(renamed().all(|i| table.name(record(i)).as_deref() == Some(RENAMED)));
+    eprintln!(
+        "compaction names={names} deletes={DELETES} renames={RENAMES} slices={slices} peak_slice={peak_slice} peak_lock_ms={peak:.3} last_lock_ms={last:.3} total_lock_ms={total:.3} retired_after_unlock_ms={retired:.3} verified_live={}",
+        table.len()
+    );
 }
 
 fn digest<T: Hash>(value: &T) -> u64 {

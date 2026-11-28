@@ -6,7 +6,7 @@ fn every_match_survives_the_block_filter_at_each_byte_alignment() {
     let raw = "é winter-uniquenarrowneedle report_windows x0123456789\n".as_bytes();
     let mut names = Names::default();
     let mut substrings = Substrings::new();
-    names.seal(raw, &mut Vec::new(), false, Some(&mut substrings));
+    names.seal(raw, &mut Vec::new(), Some(&mut substrings));
     let chunk = names.chunk(0, 0..1);
     for start in 0..raw.len() {
         for end in start + 1..=raw.len() {
@@ -66,7 +66,7 @@ fn compressed_names_match_raw_names_through_journal_slices_and_snapshot_reload()
     for table in [&mut packed, &mut raw] {
         table.remove(17);
         table.upsert(272, ROOT, "Uniquenarrowneedle-ÉTÉ.txt", false, false, 0);
-        assert!(table.compact_slice(ROWS + 3));
+        assert!(table.compact_slice(ROWS + 3).more);
         table.upsert(1040, 16, "Report on the new YEAR.txt", false, false, 11);
         table.upsert(
             18,

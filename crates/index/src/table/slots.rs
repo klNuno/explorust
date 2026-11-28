@@ -78,6 +78,22 @@ impl Slots {
         }
     }
 
+    pub fn parent_reader(&self) -> impl Fn(usize) -> Option<u32> + '_ {
+        let (packed, wide): (&[[u8; 6]], &[Slot]) = match self {
+            Self::Packed(slots) => (slots, &[]),
+            Self::Wide(slots) => (&[], slots),
+        };
+        move |record| {
+            if wide.is_empty() {
+                let &[a, b, c, ..] = packed.get(record)?;
+                let parent = u32::from_le_bytes([a, b, c, 0]) & MASK;
+                Some(if parent == MASK { NONE } else { parent })
+            } else {
+                wide.get(record).map(|slot| slot.parent)
+            }
+        }
+    }
+
     pub fn len(&self) -> usize {
         match self {
             Self::Packed(slots) => slots.len(),

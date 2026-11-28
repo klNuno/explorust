@@ -2,11 +2,10 @@
 
 use bytemuck::{Pod, cast_slice, cast_slice_mut};
 use memmap2::{MmapMut, MmapOptions};
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{self, Write};
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 pub(super) enum Arena<T> {
     Heap(Vec<T>),
@@ -38,7 +37,7 @@ impl Mapped {
             file.write_all(&zero[..write])?;
             remaining -= write;
         }
-        // SAFETY: this handle owns a newly created, unlinked or exclusively opened file.
+        // SAFETY: this handle owns a file created unnamed or opened exclusively at creation.
         // Its length never changes while mapped and the view is only accessed via Arena.
         let view = unsafe { MmapOptions::new().map_mut(&file)? };
         Ok(Self {
@@ -54,36 +53,47 @@ impl Mapped {
     }
 }
 
+#[cfg(windows)]
 fn scratch(directory: &Path) -> io::Result<File> {
+    use std::fs::OpenOptions;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use windows::Win32::Storage::FileSystem::FILE_FLAG_DELETE_ON_CLOSE;
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let mut options = OpenOptions::new();
-    options.read(true).write(true).create_new(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows::Win32::Storage::FileSystem::FILE_FLAG_DELETE_ON_CLOSE;
-        options
-            .share_mode(0)
-            .custom_flags(FILE_FLAG_DELETE_ON_CLOSE.0);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
+    options
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE.0);
     loop {
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let path = directory.join(format!("arena-{}-{id}.tmp", std::process::id()));
         match options.open(&path) {
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(err) => return Err(err),
-            Ok(file) => {
-                #[cfg(unix)]
-                std::fs::remove_file(path)?;
-                return Ok(file);
-            }
+            Ok(file) => return Ok(file),
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn scratch(directory: &Path) -> io::Result<File> {
+    use std::fs::OpenOptions;
+    use std::os::unix::fs::OpenOptionsExt;
+    // O_EXCL with O_TMPFILE also prevents linking the unnamed inode into the directory.
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_TMPFILE | libc::O_EXCL)
+        .open(directory)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn scratch(_: &Path) -> io::Result<File> {
+    Err(io::Error::from(io::ErrorKind::Unsupported))
 }
 
 impl<T> Default for Arena<T> {
@@ -151,13 +161,14 @@ impl<T: Pod> Arena<T> {
         arena
     }
 
-    /// The compaction source is no longer read. Reuse its mapping for the replacement.
-    pub fn reuse_backing(&mut self, source: &mut Self) {
-        if matches!(source, Self::File(_)) {
-            source.resize(self.len(), T::zeroed());
-            source.copy_from_slice(self);
-            std::mem::swap(self, source);
+    /// Sealed segments never grow. Their maps need neither slack nor a minimum size.
+    pub fn back_sealed(&mut self, directory: &Path) -> io::Result<()> {
+        if let Self::Heap(vec) = self
+            && !vec.is_empty()
+        {
+            *self = Self::File(Mapped::new(directory, vec, vec.len())?);
         }
+        Ok(())
     }
 
     pub fn reserve_append(&mut self, count: usize, compact: bool) {
@@ -215,7 +226,7 @@ impl<T: Pod> Arena<T> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(windows, target_os = "linux")))]
 mod tests {
     use super::*;
 
