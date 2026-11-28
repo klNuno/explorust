@@ -151,6 +151,15 @@ impl<T: Pod> Arena<T> {
         arena
     }
 
+    /// The compaction source is no longer read. Reuse its mapping for the replacement.
+    pub fn reuse_backing(&mut self, source: &mut Self) {
+        if matches!(source, Self::File(_)) {
+            source.resize(self.len(), T::zeroed());
+            source.copy_from_slice(self);
+            std::mem::swap(self, source);
+        }
+    }
+
     pub fn reserve_append(&mut self, count: usize, compact: bool) {
         let capacity = self.capacity();
         let len = self.len();

@@ -1,7 +1,7 @@
 //! Files streams bounded batches. If compaction moves names between batches, resume by NTFS
 //! record number so the service can release the table lock before sending each page.
 
-use super::{IDX, NONE, ROOT, SEP, Table, fold, meta_key, seek, word_start};
+use super::{Decoder, IDX, NONE, Needle, ROOT, SEP, Table, fold, meta_key, seek, word_start};
 use crate::proto::Hit;
 use memchr::memmem;
 use std::ops::Range;
@@ -17,6 +17,7 @@ pub struct ScopedScan {
     scope: u32,
     records: Range<usize>,
     arena: Option<ArenaScan>,
+    parents: Option<ScopedParents>,
     seen: Vec<u64>,
     alias: (u32, usize),
 }
@@ -25,6 +26,35 @@ struct ArenaScan {
     revision: u64,
     next: usize,
     end: usize,
+}
+
+#[derive(Default)]
+struct ScopedParents {
+    revision: u64,
+    status: Vec<u8>,
+}
+
+impl ScopedParents {
+    fn track(&mut self, table: &Table) {
+        if self.revision != table.tree_revision || self.status.len() != table.slots.len() {
+            self.revision = table.tree_revision;
+            self.status.clear();
+            self.status.resize(table.slots.len(), 0);
+        }
+    }
+
+    fn contains(&mut self, parent: u32, scope: u32, descends: &impl Fn(u32) -> bool) -> bool {
+        if parent == scope {
+            return true;
+        }
+        let Some(status) = self.status.get_mut(parent as usize) else {
+            return false;
+        };
+        if *status == 0 {
+            *status = 1 + u8::from(descends(parent));
+        }
+        *status == 2
+    }
 }
 
 const SLICE: usize = 32_768;
@@ -76,54 +106,65 @@ impl Table {
         } else {
             self.scoped_record(root, path)?
         };
+        // A small subtree can visit its files without inflating blocks full of unrelated names.
+        let use_parents = self.fold.packed && scope != ROOT;
         Some(ScopedScan {
             table: self.id(),
             scope,
             records: 0..self.slots.len(),
-            arena: Some(ArenaScan {
+            arena: (!use_parents).then_some(ArenaScan {
                 revision: self.arena_revision,
                 next: 0,
                 end: self.starts.len(),
             }),
+            parents: use_parents.then(ScopedParents::default),
             seen: Vec::new(),
             alias: (0, 0),
         })
     }
 
-    fn scoped_record(&self, root: &str, path: &str) -> Option<u32> {
+    pub(super) fn scoped_record(&self, root: &str, path: &str) -> Option<u32> {
         let leaf = fold::fold(path.rsplit_once('\\')?.1);
         if leaf.is_empty() || leaf.as_bytes().contains(&SEP) {
             return None;
         }
         let needle = [leaf.as_bytes(), &[SEP]].concat();
         let finder = memmem::Finder::new(&needle);
+        let needle = Needle::new(&needle);
         let lower = path.to_lowercase();
         let mut scope = None;
-        let bytes: &[u8] = &self.fold;
         let starts = self.starts.reader();
         let record = self.recs.reader();
-        for names in self
-            .name_indices()
-            .into_iter()
-            .filter(|names| !names.is_empty())
-        {
-            let mut at = starts.at(names.start);
-            let end = self.name_range(names.end - 1).1 + 1;
-            let mut i = names.start;
-            while let Some(pos) = finder.find(&bytes[at..end]) {
-                let matched = at + pos;
-                i = seek(starts, i, names.end, matched);
-                at = matched + needle.len();
-                let rec = record(i);
-                if matched == starts.at(i)
-                    && rec != NONE
-                    && self.is_dir(rec)
-                    && self
-                        .path(rec, root)
-                        .is_some_and(|p| p.to_lowercase() == lower)
-                    && scope.replace(rec).is_some()
-                {
-                    return None;
+        let mut decoder = Decoder::default();
+        for names in self.name_indices() {
+            let mut next = names.start;
+            while next < names.end {
+                let chunk = self.name_chunk(next, next..names.end);
+                next = chunk.rows.end;
+                if !chunk.might_match(&needle) {
+                    continue;
+                }
+                let mut i = chunk.rows.start;
+                let base = starts.at(i);
+                let end = self.name_range(next - 1).1 + 1;
+                let bytes = chunk.read(base..end, &mut decoder);
+                let mut at = 0;
+                while let Some(pos) = finder.find(&bytes[at..]) {
+                    let matched = at + pos;
+                    i = seek(starts, i, next, base + matched);
+                    at = matched + finder.needle().len();
+                    let rec = record(i);
+                    if base + matched == starts.at(i)
+                        && rec != NONE
+                        && self.is_dir(rec)
+                        && self
+                            .path(rec, root)
+                            .is_some_and(|p| p.to_lowercase() == lower)
+                        && scope.replace(rec).is_some()
+                    {
+                        // A case-sensitive folder can contain both spellings.
+                        return None;
+                    }
                 }
             }
         }
@@ -174,27 +215,7 @@ impl ScopedScan {
         }
         // If a compaction moved the name arena between slices, resume by record number.
         // The bitmap prevents emitting records the fast scan already returned.
-        let end = self.records.end.min(self.records.start + SLICE);
-        let descends = table.ancestry(self.scope);
-        while self.records.start < end && hits.len() < limit {
-            let rec = self.records.next().unwrap();
-            let slot = table.slots.at(rec);
-            if slot.name == NONE
-                || self
-                    .seen
-                    .get(rec / 64)
-                    .is_some_and(|word| word & (1 << (rec % 64)) != 0)
-            {
-                continue;
-            }
-            let i = (slot.name & IDX) as usize;
-            let (a, b) = table.name_range(i);
-            if let Some(at) = finder.find(&table.fold[a..b])
-                && let Some(hit) = self.primary_hit(table, root, rec as u32, i, || rank(&table.fold, a, a + at), &descends)
-            {
-                hits.push(hit);
-            }
-        }
+        self.record_step(table, root, finder, limit, hits);
         if !self.records.is_empty() || hits.len() == limit {
             return Some(false);
         }
@@ -237,6 +258,52 @@ impl ScopedScan {
         Some(true)
     }
 
+    fn record_step(
+        &mut self,
+        table: &Table,
+        root: &str,
+        finder: &memmem::Finder<'_>,
+        limit: usize,
+        hits: &mut Vec<Hit>,
+    ) {
+        let end = self.records.end.min(self.records.start + SLICE);
+        let descends = table.ancestry_with_limit(self.scope, 255);
+        let slot_at = table.slots.reader();
+        let mut decoder = Decoder::default();
+        if let Some(parents) = &mut self.parents {
+            parents.track(table);
+        }
+        while self.records.start < end && hits.len() < limit {
+            let rec = self.records.next().unwrap();
+            let slot = slot_at(rec).unwrap();
+            if slot.name == NONE
+                || rec as u32 == self.scope
+                || self
+                    .seen
+                    .get(rec / 64)
+                    .is_some_and(|word| word & (1 << (rec % 64)) != 0)
+            {
+                continue;
+            }
+            if self.scope != ROOT
+                && !self.parents.as_mut().map_or_else(
+                    || slot.parent == self.scope || descends(slot.parent),
+                    |parents| parents.contains(slot.parent, self.scope, &descends),
+                )
+            {
+                continue;
+            }
+            let i = (slot.name & IDX) as usize;
+            let name = table.folded_at(i, &mut decoder);
+            if let Some(at) = finder.find(name)
+                && let Some(hit) =
+                    self.primary_hit(table, root, rec as u32, i, || rank(name, 0, at), |_| true)
+            {
+                hits.push(hit);
+            }
+        }
+    }
+
     fn arena_step(
         &mut self,
         arena: &mut ArenaScan,
@@ -258,37 +325,67 @@ impl ScopedScan {
         };
         let first = arena.next.max(names.start);
         let end = arena.end.min(names.end).min(first + SLICE);
-        let byte_end = table.name_range(end - 1).1 + 1;
-        let bytes: &[u8] = &table.fold;
         let starts = table.starts.reader();
         let record = table.recs.reader();
         let descends = table.ancestry(self.scope);
-        let mut at = starts.at(first);
-        let mut i = first;
-        while let Some(offset) = finder.find(&bytes[at..byte_end]) {
-            let matched = at + offset;
-            i = seek(starts, i, end, matched);
-            at = if i + 1 < end { starts.at(i + 1) } else { byte_end };
-            let rec = record(i);
-            if let Some(hit) = self.primary_hit(table, root, rec, i, || rank(bytes, starts.at(i), matched), &descends) {
-                let rec = rec as usize;
-                if self.seen.len() <= rec / 64 {
-                    self.seen.resize(rec / 64 + 1, 0);
-                }
-                self.seen[rec / 64] |= 1 << (rec % 64);
-                hits.push(hit);
-                if hits.len() == limit {
-                    arena.next = i + 1;
-                    return false;
-                }
+        let needle = Needle::new(finder.needle());
+        let mut decoder = Decoder::default();
+        let mut next = first;
+        while next < end {
+            let chunk = table.name_chunk(next, next..end);
+            next = chunk.rows.end;
+            if !chunk.might_match(&needle) {
+                continue;
             }
-            i += 1;
+            let mut i = chunk.rows.start;
+            let base = starts.at(i);
+            let byte_end = table.name_range(next - 1).1 + 1;
+            let bytes = chunk.read(base..byte_end, &mut decoder);
+            let mut at = 0;
+            while let Some(offset) = finder.find(&bytes[at..]) {
+                let matched = at + offset;
+                i = seek(starts, i, next, base + matched);
+                at = if i + 1 < next {
+                    starts.at(i + 1) - base
+                } else {
+                    bytes.len()
+                };
+                let rec = record(i);
+                if let Some(hit) = self.primary_hit(
+                    table,
+                    root,
+                    rec,
+                    i,
+                    || rank(bytes, starts.at(i) - base, matched),
+                    &descends,
+                ) {
+                    let rec = rec as usize;
+                    if self.seen.len() <= rec / 64 {
+                        self.seen.resize(rec / 64 + 1, 0);
+                    }
+                    self.seen[rec / 64] |= 1 << (rec % 64);
+                    hits.push(hit);
+                    if hits.len() == limit {
+                        arena.next = i + 1;
+                        return false;
+                    }
+                }
+                i += 1;
+            }
         }
         arena.next = end;
         arena.next == arena.end
     }
 
-    fn primary_hit(&self, table: &Table, root: &str, rec: u32, i: usize, rank: impl FnOnce() -> u8, descends: impl Fn(u32) -> bool) -> Option<Hit> {
+    fn primary_hit(
+        &self,
+        table: &Table,
+        root: &str,
+        rec: u32,
+        i: usize,
+        rank: impl FnOnce() -> u8,
+        descends: impl Fn(u32) -> bool,
+    ) -> Option<Hit> {
         if rec == NONE
             || rec == self.scope
             || (self.scope != ROOT && !descends(rec))
@@ -398,12 +495,18 @@ mod tests {
             let mut table = ready_table();
             table.upsert(16, ROOT, "match-first.txt", false, false, 0);
             table.upsert(17, ROOT, "match-a.txt", false, false, 0);
-            table.set_aliases(17, vec![(ROOT, "match-a.txt".into()), (ROOT, "match-b.txt".into())]);
+            table.set_aliases(
+                17,
+                vec![(ROOT, "match-a.txt".into()), (ROOT, "match-b.txt".into())],
+            );
             let mut scan = table.begin_scoped_scan("C:\\", "C:\\").unwrap();
             let finder = memmem::Finder::new("match-");
             let mut hits = Vec::new();
             while hits.len() < first_page_size {
-                assert_eq!(scan.step(&table, "C:\\", &finder, first_page_size, &mut hits), Some(false));
+                assert_eq!(
+                    scan.step(&table, "C:\\", &finder, first_page_size, &mut hits),
+                    Some(false)
+                );
             }
 
             table.upsert(17, ROOT, "match-b.txt", false, false, 0);
@@ -411,8 +514,13 @@ mod tests {
             for hit in hits {
                 assert!(paths.insert(hit.path), "repeated name after primary switch");
             }
-            assert_eq!(paths, [r"C:\match-first.txt", r"C:\match-a.txt", r"C:\match-b.txt"]
-                .map(String::from).into_iter().collect());
+            assert_eq!(
+                paths,
+                [r"C:\match-first.txt", r"C:\match-a.txt", r"C:\match-b.txt"]
+                    .map(String::from)
+                    .into_iter()
+                    .collect()
+            );
         }
     }
 
@@ -424,6 +532,7 @@ mod tests {
         for i in 20..451 {
             table.upsert(i, 16, &format!("Report-{i}.txt"), false, false, 0);
         }
+        table.compress_names();
         let mut scan = table.begin_scoped_scan("C:\\", r"C:\Folder").unwrap();
         let mut first = Vec::new();
         assert_eq!(
@@ -442,6 +551,34 @@ mod tests {
         let rest = drain(&mut scan, &table, "report", 200);
         assert_eq!(rest.len(), 231);
         assert!(first.iter().all(|hit| !rest.contains(&hit.path)));
+    }
+
+    #[test]
+    fn a_moved_ancestor_invalidates_cached_scope_membership_between_pages() {
+        let mut table = ready_table();
+        table.upsert(16, ROOT, "Folder", true, false, 0);
+        table.upsert(17, ROOT, "Movable", true, false, 0);
+        table.upsert(18, 17, "Report-old.txt", false, false, 0);
+        table.upsert(19, 16, "Report-first.txt", false, false, 0);
+        for rec in 20..350 {
+            table.upsert(rec, 17, &format!("document-{rec}.txt"), false, false, 0);
+        }
+        table.upsert(350, 17, "Report-moved.txt", false, false, 0);
+        table.compress_names();
+        let mut scan = table.begin_scoped_scan("C:\\", r"C:\Folder").unwrap();
+        let mut hits = Vec::new();
+        assert_eq!(
+            scan.step(&table, "C:\\", &memmem::Finder::new("report"), 1, &mut hits),
+            Some(false)
+        );
+        assert_eq!(hits[0].path, r"C:\Folder\Report-first.txt");
+        table.upsert(17, 16, "Movable", true, false, 0);
+        assert_eq!(
+            drain(&mut scan, &table, "report", 1),
+            [String::from(r"C:\Folder\Movable\Report-moved.txt")]
+                .into_iter()
+                .collect()
+        );
     }
 
     #[test]

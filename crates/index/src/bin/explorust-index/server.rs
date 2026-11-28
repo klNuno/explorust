@@ -76,6 +76,7 @@ fn keep(letter: char, vol: Arc<Vol>, loaded: std::sync::mpsc::Sender<()>) {
             let v = volume::Volume::open(letter)?;
             let cache = Cache::for_volume(&v.device_path(), letter);
             let Loaded { mft: volume::Mft { mut names, mut sequences, mut pruned }, mut position, mut cursor, fresh } = load(&v, cache.as_ref())?;
+            names.compress_names();
             if let Some(cache) = &cache {
                 if let Err(e) = cache.back_arenas(&mut names) {
                     log::line(&format!("{letter}: could not map all name columns: {e}"));

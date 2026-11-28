@@ -1,7 +1,7 @@
 //! Versioned copy of the settled MFT, before journal updates and background metadata work.
 //! Only the volume worker's private cache uses this format.
 
-use super::{Halves, PREFIX_WORDS, Records, SEP, Slots, Table};
+use super::{Halves, Names, PREFIX_WORDS, Records, SEP, Slots, Table};
 use bytemuck::{Pod, cast_slice, cast_slice_mut};
 use crc32fast::Hasher;
 use std::io::{self, Read, Write};
@@ -178,7 +178,8 @@ impl Snapshot {
             }
         }
         out.arena(&names.case.marks)?;
-        out.arena(&names.fold)?;
+        out.count(names.fold.len())?;
+        names.fold.write(|bytes| out.bytes(bytes))?;
         out.arena(&names.prefixes)?;
         out.words(&names.starts, |offset| offset)?;
         match &names.recs {
@@ -243,7 +244,7 @@ impl Snapshot {
             _ => return Err(invalid()),
         };
         names.case.marks = input.arena()?.into();
-        names.fold = input.arena()?.into();
+        names.fold = Names::raw(input.arena()?);
         names.prefixes = input.arena()?;
         if !names.prefixes.is_empty() && names.prefixes.len() != PREFIX_WORDS {
             return Err(invalid());
@@ -289,8 +290,8 @@ impl Snapshot {
         if names.starts.len() != count
             || names.case.marks.len() != count
             || names.meta.words.len() != count
-            || names.fold.first() != Some(&SEP)
-            || names.fold.last() != Some(&SEP)
+            || names.fold.tail.first() != Some(&SEP)
+            || names.fold.tail.last() != Some(&SEP)
         {
             return Err(invalid());
         }
@@ -300,13 +301,20 @@ impl Snapshot {
             .try_reserve_exact(count)
             .map_err(io::Error::other)?;
         let offsets = names.starts.reader();
+        let mut previous = 0;
         for i in 0..count {
+            let offset = offsets.at(i);
+            if offset <= previous || names.fold.tail.get(offset - 1) != Some(&SEP) {
+                return Err(invalid());
+            }
             let first = names
                 .fold
-                .get(offsets.at(i))
+                .tail
+                .get(offset)
                 .filter(|&&b| b != SEP)
                 .ok_or_else(invalid)?;
             initials.push(*first);
+            previous = offset;
         }
         names.initials = initials.into();
         names.live = count;
@@ -330,17 +338,27 @@ mod tests {
         let root = "C:\\";
         let mut names = Table::new();
         names.upsert(16, ROOT, "Work", true, false, 0);
+        let mut seed = 0x4a92_a167u32;
         for rec in 17..16_401 {
+            let suffix: String = (0..90)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 17;
+                    seed ^= seed << 5;
+                    char::from(b'a' + (seed % 26) as u8)
+                })
+                .collect();
             names.upsert(
                 rec,
                 16,
-                &format!("Report {rec} {}.txt", "a".repeat(64)),
+                &format!("Report {rec} {suffix}.txt"),
                 false,
                 false,
                 0,
             );
         }
         names.shrink();
+        names.compress_names();
         names.back_arenas(&std::env::temp_dir()).unwrap();
         assert_ne!(names.fold.mapped_bytes(), 0);
 
@@ -357,6 +375,7 @@ mod tests {
         assert_eq!(names.query("été", 2).len(), 1);
         names.compact();
         assert_eq!(names.len(), 16_384);
+        assert_ne!(names.fold.mapped_bytes(), 0);
         let cursor = SnapshotCursor {
             journal: 7,
             next: 42,
