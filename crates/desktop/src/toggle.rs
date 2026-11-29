@@ -1,12 +1,16 @@
 //! Win+D toggles the desktop. Win+M minimizes windows, and Win+Shift+M undoes that operation.
 //! The Windows side lists the windows and applies these decisions.
 
+mod batch;
+
+use batch::Batch;
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Action {
     /// Minimize these windows (top of the Z-order first).
     Minimize(Vec<isize>),
-    /// Restore these windows, bottom first, so the last one ends on top and gets the focus.
-    Restore(Vec<isize>),
+    /// Restore these windows bottom first, optionally requesting the foreground.
+    Restore(Vec<isize>, Option<isize>),
     Nothing,
 }
 
@@ -17,50 +21,82 @@ pub enum Shortcut {
     Restore,
 }
 
+#[derive(PartialEq, Eq)]
+pub enum WindowState {
+    Shown,
+    Minimized,
+    Gone,
+}
+
 #[cfg(any(windows, test))]
 pub(crate) fn window_class_allowed(class: &str) -> bool {
-    !matches!(class, "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd")
+    !matches!(
+        class,
+        "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+    )
 }
 
 #[derive(Default)]
 pub struct Toggle {
-    hidden: Vec<isize>,
-    minimized: Vec<isize>,
+    hidden: Batch,
+    minimized: Batch,
 }
 
 impl Toggle {
-    pub fn shortcut(&mut self, key: Shortcut, shown: &[isize], minimized: impl Fn(isize) -> bool) -> Action {
+    pub fn shortcut(
+        &mut self,
+        key: Shortcut,
+        shown: &[isize],
+        foreground: Option<isize>,
+        state: impl Fn(isize) -> WindowState,
+    ) -> Action {
+        self.observe(&state);
         match key {
-            Shortcut::Toggle => self.press(shown, minimized),
-            Shortcut::Minimize if shown.is_empty() => Action::Nothing,
-            Shortcut::Minimize => {
-                self.minimized.retain(|&h| minimized(h) && !shown.contains(&h));
-                self.minimized.splice(..0, shown.iter().copied());
-                Action::Minimize(shown.to_vec())
+            Shortcut::Toggle => {
+                let fresh = self.hidden.new_windows(shown);
+                if fresh.is_empty() {
+                    self.hidden.toggle_restore()
+                } else {
+                    self.hidden.keep_only_pending();
+                    self.hidden.minimize(fresh, foreground)
+                }
             }
-            Shortcut::Restore => restore(&mut self.minimized, minimized),
+            Shortcut::Minimize => {
+                let fresh = self.minimized.new_windows(shown);
+                self.minimized.minimize(fresh, foreground)
+            }
+            Shortcut::Restore => self.minimized.request_restore(),
         }
     }
 
-    /// `shown`: the windows a press would hide, top first. `minimized`: whether a window id is
-    /// still minimized (or still exists at all).
-    pub fn press(&mut self, shown: &[isize], minimized: impl Fn(isize) -> bool) -> Action {
-        if shown.is_empty() && !self.hidden.is_empty() {
-            return restore(&mut self.hidden, minimized);
-        }
-        self.hidden = shown.to_vec();
-        if shown.is_empty() { Action::Nothing } else { Action::Minimize(shown.to_vec()) }
+    pub fn refresh(&mut self, state: impl Fn(isize) -> WindowState) -> [Action; 2] {
+        self.observe(&state);
+        [self.hidden.restore_ready(), self.minimized.restore_ready()]
     }
-}
 
-fn restore(windows: &mut Vec<isize>, minimized: impl Fn(isize) -> bool) -> Action {
-    let back: Vec<_> = windows.drain(..).rev().filter(|&h| minimized(h)).collect();
-    if back.is_empty() { Action::Nothing } else { Action::Restore(back) }
+    pub fn has_pending(&self) -> bool {
+        self.hidden.has_pending() || self.minimized.has_pending()
+    }
+
+    pub fn minimize_failed(&mut self, key: Shortcut, id: isize) {
+        let batch = match key {
+            Shortcut::Toggle => &mut self.hidden,
+            Shortcut::Minimize => &mut self.minimized,
+            Shortcut::Restore => return,
+        };
+        batch.forget_minimize(id);
+    }
+
+    fn observe(&mut self, state: &impl Fn(isize) -> WindowState) {
+        self.hidden.observe(state);
+        self.minimized.observe(state);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use WindowState::{Gone, Minimized, Shown};
 
     #[test]
     fn files_and_settings_are_app_windows_even_with_a_shell_class_prefix() {
@@ -73,35 +109,146 @@ mod tests {
     #[test]
     fn repeated_minimize_preserves_the_batch_for_explicit_restore() {
         let mut t = Toggle::default();
-        assert_eq!(t.shortcut(Shortcut::Minimize, &[3, 2, 1], |_| true), Action::Minimize(vec![3, 2, 1]));
-        assert_eq!(t.shortcut(Shortcut::Minimize, &[], |_| true), Action::Nothing);
-        assert_eq!(t.shortcut(Shortcut::Toggle, &[], |_| true), Action::Nothing);
-        assert_eq!(t.shortcut(Shortcut::Restore, &[9], |h| h != 2), Action::Restore(vec![1, 3]));
-        assert_eq!(t.shortcut(Shortcut::Restore, &[], |_| true), Action::Nothing);
+        assert_eq!(
+            t.shortcut(Shortcut::Minimize, &[3, 2, 1], Some(1), |_| Minimized),
+            Action::Minimize(vec![3, 2, 1])
+        );
+        assert_eq!(
+            t.shortcut(Shortcut::Minimize, &[], None, |_| Minimized),
+            Action::Nothing
+        );
+        assert_eq!(
+            t.shortcut(Shortcut::Toggle, &[], None, |_| Minimized),
+            Action::Nothing
+        );
+        assert_eq!(
+            t.shortcut(Shortcut::Restore, &[9], Some(9), |h| if h == 2 {
+                Gone
+            } else {
+                Minimized
+            }),
+            Action::Restore(vec![1, 3], Some(1))
+        );
+        assert_eq!(
+            t.shortcut(Shortcut::Restore, &[], None, |_| Minimized),
+            Action::Nothing
+        );
+    }
+
+    #[test]
+    fn restore_pressed_before_minimize_delivery_keeps_the_window_pending() {
+        let mut t = Toggle::default();
+        t.shortcut(Shortcut::Minimize, &[7], Some(7), |_| Shown);
+        assert_eq!(
+            t.shortcut(Shortcut::Restore, &[], None, |_| Shown),
+            Action::Nothing
+        );
+        assert_eq!(
+            t.shortcut(Shortcut::Restore, &[], None, |_| Minimized),
+            Action::Restore(vec![7], Some(7))
+        );
+    }
+
+    #[test]
+    fn delivery_restores_late_windows_without_taking_focus_from_the_original() {
+        let mut t = Toggle::default();
+        t.shortcut(Shortcut::Minimize, &[7, 8], Some(8), |_| Shown);
+        let staggered = |id| if id == 8 { Minimized } else { Shown };
+        assert_eq!(
+            t.shortcut(Shortcut::Restore, &[], None, staggered),
+            Action::Restore(vec![8], Some(8))
+        );
+        assert!(t.has_pending());
+        assert_eq!(
+            t.refresh(|_| Minimized),
+            [Action::Nothing, Action::Restore(vec![7], None)]
+        );
+        assert!(!t.has_pending());
+    }
+
+    #[test]
+    fn rapid_toggle_requests_restore_even_while_its_windows_are_still_shown() {
+        let mut t = Toggle::default();
+        t.shortcut(Shortcut::Toggle, &[7], Some(7), |_| Shown);
+        assert_eq!(
+            t.shortcut(Shortcut::Toggle, &[7], Some(7), |_| Shown),
+            Action::Nothing
+        );
+        assert_eq!(
+            t.refresh(|_| Minimized),
+            [Action::Restore(vec![7], Some(7)), Action::Nothing]
+        );
+    }
+
+    #[test]
+    fn a_third_toggle_cancels_the_queued_restore() {
+        let mut t = Toggle::default();
+        for _ in 0..3 {
+            t.shortcut(Shortcut::Toggle, &[7], Some(7), |_| Shown);
+        }
+        assert_eq!(t.refresh(|_| Minimized), [Action::Nothing, Action::Nothing]);
+        assert_eq!(
+            t.shortcut(Shortcut::Toggle, &[], None, |_| Minimized),
+            Action::Restore(vec![7], Some(7)),
+        );
+    }
+
+    #[test]
+    fn a_window_restored_by_the_user_drops_out_of_its_batch() {
+        let mut t = Toggle::default();
+        t.shortcut(Shortcut::Minimize, &[7], Some(7), |_| Shown);
+        t.refresh(|_| Minimized);
+        assert_eq!(
+            t.shortcut(Shortcut::Restore, &[], None, |_| Shown),
+            Action::Nothing
+        );
+        assert!(!t.has_pending());
     }
 
     #[test]
     fn press_twice_restores_bottom_first() {
         let mut t = Toggle::default();
-        assert_eq!(t.press(&[3, 2, 1], |_| true), Action::Minimize(vec![3, 2, 1]));
-        assert_eq!(t.press(&[], |_| true), Action::Restore(vec![1, 2, 3]));
+        assert_eq!(
+            t.shortcut(Shortcut::Toggle, &[3, 2, 1], Some(2), |_| Minimized),
+            Action::Minimize(vec![3, 2, 1])
+        );
+        assert_eq!(
+            t.shortcut(Shortcut::Toggle, &[], None, |_| Minimized),
+            Action::Restore(vec![1, 2, 3], Some(2))
+        );
         // A third press with nothing shown and nothing hidden does nothing.
-        assert_eq!(t.press(&[], |_| true), Action::Nothing);
+        assert_eq!(
+            t.shortcut(Shortcut::Toggle, &[], None, |_| Minimized),
+            Action::Nothing
+        );
     }
 
     #[test]
     fn closed_or_restored_windows_are_skipped() {
         let mut t = Toggle::default();
-        t.press(&[3, 2, 1], |_| true);
-        assert_eq!(t.press(&[], |h| h != 2), Action::Restore(vec![1, 3]));
+        t.shortcut(Shortcut::Toggle, &[3, 2, 1], Some(3), |_| Minimized);
+        assert_eq!(
+            t.shortcut(Shortcut::Toggle, &[], None, |h| if h == 2 {
+                Gone
+            } else {
+                Minimized
+            }),
+            Action::Restore(vec![1, 3], Some(3))
+        );
     }
 
     #[test]
     fn a_window_shown_in_between_starts_over() {
         let mut t = Toggle::default();
-        t.press(&[3, 2, 1], |_| true);
+        t.shortcut(Shortcut::Toggle, &[3, 2, 1], None, |_| Minimized);
         // The user opened window 9: the next press hides it, not restores the old set.
-        assert_eq!(t.press(&[9], |_| true), Action::Minimize(vec![9]));
-        assert_eq!(t.press(&[], |_| true), Action::Restore(vec![9]));
+        assert_eq!(
+            t.shortcut(Shortcut::Toggle, &[9], Some(9), |_| Minimized),
+            Action::Minimize(vec![9])
+        );
+        assert_eq!(
+            t.shortcut(Shortcut::Toggle, &[], None, |_| Minimized),
+            Action::Restore(vec![9], Some(9))
+        );
     }
 }

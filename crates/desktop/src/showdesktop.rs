@@ -2,12 +2,13 @@
 //! their Z-order.
 
 use crate::log;
-use crate::toggle::{Action, Shortcut, Toggle, window_class_allowed};
+use crate::toggle::{Action, Shortcut, Toggle, WindowState, window_class_allowed};
 use std::cell::RefCell;
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetWindow, GetWindowLongPtrW, GetWindowRect,
+    EnumWindows, GA_ROOTOWNER, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClassNameW,
+    GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowRect,
     IsIconic, IsWindow, IsWindowVisible, SW_SHOWMINNOACTIVE, SetForegroundWindow, ShowWindowAsync,
     WS_EX_TOOLWINDOW, WS_MINIMIZEBOX,
 };
@@ -79,52 +80,80 @@ fn hwnd(id: isize) -> HWND {
 }
 
 pub fn press(key: Shortcut, progman: Option<HWND>) {
+    // SAFETY: queries the foreground app's top-level owner before anything is minimized.
+    let foreground = unsafe { GetAncestor(GetForegroundWindow(), GA_ROOTOWNER) };
+    let foreground = (!foreground.is_invalid()).then_some(foreground.0 as isize);
     let list = match key {
         Shortcut::Toggle => shown(false),
         Shortcut::Minimize => shown(true),
         Shortcut::Restore => Vec::new(),
     };
-    let action = TOGGLE.with(|t| {
-        t.borrow_mut().shortcut(key, &list, |id| unsafe {
-            // SAFETY: plain queries on a remembered handle (it may be gone).
-            IsWindow(Some(hwnd(id))).as_bool() && IsIconic(hwnd(id)).as_bool()
-        })
-    });
-    match action {
-        Action::Minimize(ws) => {
-            let mut keys = 0;
-            for &id in &ws {
-                // An elevated window ignores this process (UIPI): the keys host minimizes it.
-                if bus::above_me(hwnd(id)) && bus::post(bus::Command::Minimize, id) {
-                    keys += 1;
-                    continue;
-                }
-                // SAFETY: async show requests do not wait on a hung window.
-                let _ = unsafe { ShowWindowAsync(hwnd(id), SW_SHOWMINNOACTIVE) };
-            }
-            let fg = progman.map(|p| unsafe { SetForegroundWindow(p) }.as_bool());
-            log::line(&format!("show desktop: minimized {} windows ({keys} through explorust-keys), desktop focused {fg:?}", ws.len()));
-        }
-        Action::Restore(ws) => {
-            // With an elevated window, the helper raises everything bottom first and then gives
-            // the foreground to the top window in the same batch, even when that window is ordinary.
-            let via_keys = ws.iter().any(|&id| bus::above_me(hwnd(id)));
-            if via_keys && bus::keys_pipe::restore_batch(&ws) {
-                log::line(&format!("show desktop: queued {} restores and top activation through explorust-keys", ws.len()));
-                return;
-            }
-            if via_keys {
-                log::line("show desktop: keys batch unavailable, restoring locally");
-            }
-            let mut restored = 0;
-            let focus = keys::restore_desktop(ws.iter().copied(), false, |id, ok| {
-                restored += usize::from(ok);
-                if !ok {
-                    log::line(&format!("show desktop: skipped restore {id:#x}"));
-                }
-            });
-            log::line(&format!("show desktop: restored {restored}/{} windows locally, foreground request {focus:?}", ws.len()));
-        }
+    match TOGGLE.with(|t| t.borrow_mut().shortcut(key, &list, foreground, window_state)) {
+        Action::Minimize(ws) => minimize(&ws, key, progman),
+        Action::Restore(ws, preferred) => restore(&ws, preferred),
         Action::Nothing => log::line("show desktop: nothing to do"),
     }
+}
+
+fn window_state(id: isize) -> WindowState {
+    let h = hwnd(id);
+    // SAFETY: plain queries on a remembered handle (it may be gone or hidden).
+    unsafe {
+        if !IsWindow(Some(h)).as_bool() || !IsWindowVisible(h).as_bool() {
+            WindowState::Gone
+        } else if IsIconic(h).as_bool() {
+            WindowState::Minimized
+        } else {
+            WindowState::Shown
+        }
+    }
+}
+
+pub fn refresh() {
+    for action in TOGGLE.with(|t| t.borrow_mut().refresh(window_state)) {
+        if let Action::Restore(ws, preferred) = action {
+            restore(&ws, preferred);
+        }
+    }
+}
+
+pub fn has_pending() -> bool {
+    TOGGLE.with(|t| t.borrow().has_pending())
+}
+
+fn minimize(ws: &[isize], key: Shortcut, progman: Option<HWND>) {
+    let mut keys = 0;
+    for &id in ws {
+        // An elevated window ignores this process (UIPI): the keys host minimizes it.
+        if bus::above_me(hwnd(id)) && bus::post(bus::Command::Minimize, id) {
+            keys += 1;
+            continue;
+        }
+        // SAFETY: async show requests do not wait on a hung window.
+        if !unsafe { ShowWindowAsync(hwnd(id), SW_SHOWMINNOACTIVE) }.as_bool() {
+            TOGGLE.with(|t| t.borrow_mut().minimize_failed(key, id));
+        }
+    }
+    let fg = progman.map(|p| unsafe { SetForegroundWindow(p) }.as_bool());
+    log::line(&format!("show desktop: minimized {} windows ({keys} through explorust-keys), desktop focused {fg:?}", ws.len()));
+}
+
+fn restore(ws: &[isize], preferred: Option<isize>) {
+    // With an elevated window, send the restores and optional foreground request together.
+    let via_keys = ws.iter().any(|&id| bus::above_me(hwnd(id)));
+    if via_keys && bus::keys_pipe::restore_batch(ws, preferred) {
+        log::line(&format!("show desktop: queued {} restores through explorust-keys", ws.len()));
+        return;
+    }
+    if via_keys {
+        log::line("show desktop: keys batch unavailable, restoring locally");
+    }
+    let mut restored = 0;
+    let focus = keys::restore_desktop(ws.iter().copied(), preferred, false, |id, ok| {
+        restored += usize::from(ok);
+        if !ok {
+            log::line(&format!("show desktop: skipped restore {id:#x}"));
+        }
+    });
+    log::line(&format!("show desktop: restored {restored}/{} windows locally, foreground request {focus:?}", ws.len()));
 }

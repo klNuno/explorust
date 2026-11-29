@@ -6,10 +6,14 @@ use std::cell::Cell;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, HWND_MESSAGE, PostQuitMessage, RegisterClassExW, UnregisterClassW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, HWND_MESSAGE, KillTimer, PostQuitMessage, RegisterClassExW,
+    SetTimer, UnregisterClassW, WM_TIMER,
     WINDOW_EX_STYLE, WINDOW_STYLE, WNDCLASSEXW,
 };
 use windows_core::HSTRING;
+
+const T_MINIMIZE: usize = 1;
+const MINIMIZE_CHECK_MS: u32 = 100;
 
 thread_local! {
     static HWND_: Cell<Option<HWND>> = const { Cell::new(None) };
@@ -63,9 +67,17 @@ pub fn destroy() {
 
 unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if msg == bus::MSG_COMMAND {
-        let r = std::panic::catch_unwind(|| command(wp, lp));
+        let r = std::panic::catch_unwind(|| command(hwnd, wp, lp));
         if r.is_err() {
             log::line("command: panic");
+        }
+        return LRESULT(0);
+    }
+    if msg == WM_TIMER && wp.0 == T_MINIMIZE {
+        showdesktop::refresh();
+        // SAFETY: the timer belongs to this message-only window.
+        if !showdesktop::has_pending() {
+            let _ = unsafe { KillTimer(Some(hwnd), T_MINIMIZE) };
         }
         return LRESULT(0);
     }
@@ -73,13 +85,13 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
     unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
 }
 
-fn command(wp: WPARAM, lp: LPARAM) {
+fn command(hwnd: HWND, wp: WPARAM, lp: LPARAM) {
     let Some((cmd, arg)) = bus::decode(wp, lp) else { return };
     log::line(&format!("command {cmd:?} {arg}"));
-    match cmd {
-        bus::Command::ShowDesktop => showdesktop::press(Shortcut::Toggle, progman::hwnd()),
-        bus::Command::DesktopMinimize => showdesktop::press(Shortcut::Minimize, progman::hwnd()),
-        bus::Command::DesktopRestore => showdesktop::press(Shortcut::Restore, progman::hwnd()),
+    let shortcut = match cmd {
+        bus::Command::ShowDesktop => Shortcut::Toggle,
+        bus::Command::DesktopMinimize => Shortcut::Minimize,
+        bus::Command::DesktopRestore => Shortcut::Restore,
         bus::Command::Shutdown => {
             // SAFETY: ends this thread's windows and message loop.
             unsafe {
@@ -88,7 +100,15 @@ fn command(wp: WPARAM, lp: LPARAM) {
                 }
                 PostQuitMessage(0);
             }
+            return;
         }
-        _ => {}
+        _ => return,
+    };
+    showdesktop::press(shortcut, progman::hwnd());
+    // SAFETY: this message-only window owns the timer, and only needs it until delivery.
+    if showdesktop::has_pending() {
+        unsafe { SetTimer(Some(hwnd), T_MINIMIZE, MINIMIZE_CHECK_MS, None) };
+    } else {
+        let _ = unsafe { KillTimer(Some(hwnd), T_MINIMIZE) };
     }
 }

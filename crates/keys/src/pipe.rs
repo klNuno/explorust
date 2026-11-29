@@ -187,11 +187,11 @@ fn read_commands(pipe: HANDLE, message: &mut [u8]) {
 
 fn run_commands(commands: Vec<(bus::Command, isize)>) {
     use bus::Command::{Activate, Restore};
-    if let Some((&(Activate, top), restores)) = commands.split_last()
-        && restores.last() == Some(&(Restore, top))
+    if let Some((&(Activate, preferred), restores)) = commands.split_last()
+        && restores.contains(&(Restore, preferred))
         && restores.iter().all(|&(command, _)| command == Restore)
     {
-        let focus = crate::restore_desktop(restores.iter().map(|&(_, id)| id), true, |id, ok| {
+        let focus = crate::restore_desktop(restores.iter().map(|&(_, id)| id), Some(preferred), true, |id, ok| {
             crate::hook::log_line(&format!("show desktop batch: restore {id:#x} completed {ok}"));
         });
         crate::hook::log_line(&format!("show desktop batch: {} restores, foreground request {focus:?}", restores.len()));

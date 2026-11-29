@@ -31,16 +31,17 @@ pub fn decode(record: &[u8; RECORD]) -> Option<(Command, isize)> {
     Some((cmd, isize::try_from(arg).ok()?))
 }
 
-fn restore_records(windows: &[isize]) -> Option<Vec<u8>> {
-    let &top = windows.last()?;
-    if windows.len() >= BUFFER / RECORD {
+fn restore_records(windows: &[isize], preferred: Option<isize>) -> Option<Vec<u8>> {
+    if windows.is_empty() || windows.len() >= BUFFER / RECORD {
         return None;
     }
     let mut records = Vec::with_capacity((windows.len() + 1) * RECORD);
     for &window in windows {
         records.extend_from_slice(&encode(Command::Restore, window)?);
     }
-    records.extend_from_slice(&encode(Command::Activate, top)?);
+    if let Some(focus) = preferred.filter(|h| windows.contains(h)) {
+        records.extend_from_slice(&encode(Command::Activate, focus)?);
+    }
     Some(records)
 }
 
@@ -62,8 +63,8 @@ mod tests {
     }
 
     #[test]
-    fn restore_message_ends_by_activating_the_last_window() {
-        let records = restore_records(&[17, 23, 42]).unwrap();
+    fn restore_message_preserves_order_and_can_activate_a_specific_restored_window() {
+        let records = restore_records(&[17, 23, 42], Some(23)).unwrap();
         let actions: Vec<_> = records
             .chunks_exact(RECORD)
             .map(|b| decode(b.try_into().unwrap()))
@@ -74,10 +75,12 @@ mod tests {
                 Some((Command::Restore, 17)),
                 Some((Command::Restore, 23)),
                 Some((Command::Restore, 42)),
-                Some((Command::Activate, 42)),
+                Some((Command::Activate, 23)),
             ]
         );
-        assert!(restore_records(&[]).is_none());
-        assert!(restore_records(&[0; BUFFER / RECORD]).is_none());
+        assert!(restore_records(&[], None).is_none());
+        assert!(restore_records(&[0; BUFFER / RECORD], None).is_none());
+        assert_eq!(restore_records(&[17, 23, 42], None).unwrap(), records[..3 * RECORD]);
+        assert_eq!(restore_records(&[17, 23, 42], Some(99)).unwrap(), records[..3 * RECORD]);
     }
 }

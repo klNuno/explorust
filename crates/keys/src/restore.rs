@@ -1,4 +1,4 @@
-//! Keep restoration order, then focus the highest window that actually restored.
+//! Restore bottom first, then give the foreground back to the original window if it restored.
 
 use std::time::Instant;
 
@@ -12,18 +12,23 @@ fn wait_for(deadline: Instant, mut ready: impl FnMut() -> bool) -> bool {
     false
 }
 
-fn batch<T: Copy, R>(
+fn batch<T: Copy + PartialEq, R>(
     windows: impl IntoIterator<Item = T>,
+    preferred: Option<T>,
     mut restore: impl FnMut(T) -> bool,
     focus: impl FnOnce(T) -> R,
 ) -> Option<R> {
     let mut top = None;
+    let mut restored_preferred = None;
     for window in windows {
         if restore(window) {
             top = Some(window);
+            if preferred == Some(window) {
+                restored_preferred = Some(window);
+            }
         }
     }
-    top.map(focus)
+    restored_preferred.or(top).map(focus)
 }
 
 #[cfg(target_os = "windows")]
@@ -80,44 +85,45 @@ mod win {
         // SAFETY: the requests target windows on separate UI queues. Use only asynchronous
         // mutations: a prompt WM_NULL cannot guarantee the target stays responsive for them.
         unsafe {
-            if !responsive(h, deadline) || !ShowWindowAsync(h, SW_SHOWNOACTIVATE).as_bool()
-                || !wait_for(deadline, || IsWindow(Some(h)).as_bool() && !IsIconic(h).as_bool())
-                || !responsive(h, deadline)
-            {
+            if !responsive(h, deadline) || !ShowWindowAsync(h, SW_SHOWNOACTIVATE).as_bool() {
                 return false;
             }
-            if at_top(h, deadline) {
-                return true;
-            }
-            if Instant::now() >= deadline {
+            let restored = || IsWindow(Some(h)).as_bool() && IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool();
+            if !wait_for(deadline, restored) && !restored() {
                 return false;
             }
-            let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS;
-            SetWindowPos(h, Some(HWND_TOP), 0, 0, 0, 0, flags).is_ok()
-                && wait_for(deadline, || at_top(h, deadline))
-                && responsive(h, deadline)
+            if responsive(h, deadline) && !at_top(h, deadline) && Instant::now() < deadline {
+                let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS;
+                if SetWindowPos(h, Some(HWND_TOP), 0, 0, 0, 0, flags).is_ok() {
+                    let _ = wait_for(deadline, || at_top(h, deadline));
+                    let _ = responsive(h, deadline);
+                }
+            }
+            restored()
         }
     }
 
     pub fn restore_desktop(
         windows: impl IntoIterator<Item = isize>,
+        preferred: Option<isize>,
         grant_foreground: bool,
         mut report: impl FnMut(isize, bool),
     ) -> Option<(isize, bool)> {
-        batch(windows, |id| {
+        batch(windows, preferred, |id| {
             let h = HWND(id as _);
             let ok = super::super::activate::show_desktop_target(h, false).is_ok() && restore(h);
             report(id, ok);
             ok
         }, |id| {
+            preferred?;
             let h = HWND(id as _);
             if grant_foreground {
                 super::super::activate::grant_foreground(h, h);
             }
             // Do not attach input queues: foreground activation is asynchronous across queues.
-            // SAFETY: a foreground request on the last successfully restored window.
-            (id, unsafe { SetForegroundWindow(h) }.as_bool())
-        })
+            // SAFETY: a foreground request on a successfully restored window.
+            Some((id, unsafe { SetForegroundWindow(h) }.as_bool()))
+        }).flatten()
     }
 }
 
@@ -144,12 +150,19 @@ mod tests {
     #[test]
     fn the_batch_skips_stalled_windows_and_activates_the_highest_responsive_one() {
         let order = RefCell::new(Vec::new());
-        batch([1, 2, 3, 4], |id| {
+        batch([1, 2, 3, 4], None, |id| {
             order.borrow_mut().push(("restore", id));
             id == 1 || id == 3
         }, |id| order.borrow_mut().push(("focus", id)));
         assert_eq!(*order.borrow(), [
             ("restore", 1), ("restore", 2), ("restore", 3), ("restore", 4), ("focus", 3),
         ]);
+    }
+
+    #[test]
+    fn the_original_foreground_wins_if_it_restores_below_another_window() {
+        let restore = |id| id != 3;
+        assert_eq!(batch([1, 2, 3], Some(1), restore, |id| id), Some(1));
+        assert_eq!(batch([1, 2, 3], Some(3), restore, |id| id), Some(2));
     }
 }
