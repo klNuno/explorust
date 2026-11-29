@@ -3,6 +3,7 @@
 //! and the history of the places it showed.
 
 use crate::history::{History, Move};
+use crate::view_mode::{self, Carry};
 use crate::win::{frame, log};
 use crate::win::shell::{self, Pidl};
 use std::cell::{Cell, RefCell};
@@ -42,6 +43,31 @@ struct Events {
     results: Option<Rc<ResultsNavigation>>,
     search_active: Rc<Cell<bool>>,
     started: Cell<Option<Instant>>,
+    this_pc: Option<Pidl>,
+    carry: RefCell<Carry>,
+}
+
+impl Events {
+    /// Sets the new view's mode before it shows its items: tiles on This PC, and the mode the
+    /// browser had before This PC on the next folder (`view_mode`). Search results keep theirs.
+    fn choose_mode(&self, view: &IShellView) {
+        if self.results.is_some() {
+            return;
+        }
+        let Ok(folder_view) = view.cast::<IFolderView2>() else { return };
+        let this_pc = self.this_pc.as_ref().zip(shell::view_folder(view)).is_some_and(|(pc, folder)| unsafe {
+            ILIsEqual(pc.as_ptr(), folder.as_ptr()).as_bool()
+        });
+        let (mut mode, mut size) = (FVM_AUTO, 0);
+        if unsafe { folder_view.GetViewModeAndIconSize(&mut mode, &mut size) }.is_err() {
+            return;
+        }
+        let current = view_mode::Mode { view: mode.0, icon_size: size };
+        if let Some(next) = self.carry.borrow_mut().view_created(this_pc, current) {
+            log::line(&format!("browser {}: view mode {current:?} -> {next:?}", self.id));
+            let _ = unsafe { folder_view.SetViewModeAndIconSize(FOLDERVIEWMODE(next.view), next.icon_size) };
+        }
+    }
 }
 
 impl IExplorerBrowserEvents_Impl for Events_Impl {
@@ -63,7 +89,10 @@ impl IExplorerBrowserEvents_Impl for Events_Impl {
         Ok(())
     }
 
-    fn OnViewCreated(&self, _view: Ref<IShellView>) -> Result<()> {
+    fn OnViewCreated(&self, view: Ref<IShellView>) -> Result<()> {
+        if let Some(view) = view.as_ref() {
+            self.choose_mode(view);
+        }
         unsafe {
             let _ = PostMessageW(Some(self.hwnd), MSG_VIEW, WPARAM(self.id), LPARAM(0));
         }
@@ -178,6 +207,7 @@ impl Browser {
             let fs = FOLDERSETTINGS { ViewMode: FVM_DETAILS.0 as u32, fFlags: FWF_NOWEBVIEW.0 as u32 };
             let events: IExplorerBrowserEvents = Events {
                 hwnd, id, results: results.clone(), search_active: search_active.clone(), started: Cell::new(None),
+                this_pc: shell::this_pc(), carry: RefCell::default(),
             }.into();
             let mut browser = Self { eb, id, results, search_active, cookie: 0 };
             IUnknown_SetSite(&browser.eb, &site)?;

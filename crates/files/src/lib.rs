@@ -27,6 +27,8 @@ mod scope;
 mod search_delivery;
 pub mod text;
 pub mod uri;
+#[cfg(any(test, target_os = "windows"))]
+mod view_mode;
 
 #[cfg(target_os = "windows")]
 mod win;

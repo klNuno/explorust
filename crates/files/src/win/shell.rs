@@ -175,6 +175,11 @@ pub fn home() -> Option<Pidl> {
     Pidl::parse("shell:::{f874310e-b6b7-47dc-bc84-b9e6b38f5903}").or_else(|| Pidl::parse("shell:MyComputerFolder"))
 }
 
+/// This PC (`::{20D04FE0-3AEA-1069-A2D8-08002B30309D}`).
+pub fn this_pc() -> Option<Pidl> {
+    Pidl::parse("shell:MyComputerFolder")
+}
+
 pub fn data_object(items: &[Pidl]) -> Result<IDataObject> {
     if items.is_empty() {
         return Err(E_INVALIDARG.into());
