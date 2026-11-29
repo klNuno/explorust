@@ -1478,7 +1478,8 @@ impl Bar {
         }
         self.keep_focus_shown();
         let n = self.row().buttons;
-        let Some(f) = self.focus_slot() else { return false };
+        // With every button hidden only Escape, handled above, still applies.
+        let Some(f) = self.focus_slot().filter(|&f| f < n) else { return false };
         if vk == VK_APPS.0 {
             self.effects.push(if f == 0 { Effect::WinX } else { Effect::JumpList(f) });
             return true;
@@ -1497,12 +1498,12 @@ impl Bar {
     }
 
     /// Move keyboard focus off a button an embedded window now hides, onto
-    /// the last one still shown; with none shown, the focus goes.
+    /// the last one still shown. With none shown the focus stays where it
+    /// was, so Escape still hands the keyboard back to the active window.
     fn keep_focus_shown(&mut self) {
         let Some(slot) = self.focus_slot() else { return };
-        let shown = G::shown_focus(slot, self.row().buttons);
-        if shown != Some(slot) {
-            self.focus = shown.map(|s| pins::Focus::at(s, &self.groups, &self.pins));
+        if let Some(shown) = G::shown_focus(slot, self.row().buttons).filter(|&s| s != slot) {
+            self.focus = Some(pins::Focus::at(shown, &self.groups, &self.pins));
         }
     }
 }
