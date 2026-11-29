@@ -10,6 +10,8 @@
 
 /// The message every component window accepts: `WM_APP + 0x100`.
 pub const MSG_COMMAND: u32 = 0x8000 + 0x100;
+/// Windows updated the persistent Taskband pins.
+pub const MSG_TASKBAR_PINS_CHANGED: u32 = 0x8000 + 0x101;
 
 #[cfg(any(target_os = "windows", test))]
 pub mod keys_pipe;

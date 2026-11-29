@@ -30,10 +30,12 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_core::{HSTRING, PCWSTR, PWSTR, w};
 
 mod data;
+mod app_menu;
 mod field;
 mod pointer;
 mod position;
 mod search;
+mod taskband_watch;
 
 const WM_SETTINGS: u32 = WM_APP + 3;
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -518,42 +520,7 @@ fn context_on(hit: Hit, x: f32, y: f32) {
             return;
         }
     }
-    let Some((app, pinned_pos, st)) = with(|s| {
-        let app = match hit {
-            Hit::Tile(i) => s.tile_app(i),
-            Hit::Row(i) => s.row_app(i),
-            _ => None,
-        }?;
-        let aumid = s.apps[app].aumid.clone();
-        let pos = s.pins.iter().position(|p| p.eq_ignore_ascii_case(&aumid));
-        Some((aumid, pos, s.s))
-    })
-    .flatten() else {
-        return;
-    };
-    let items: Vec<(u32, &str)> = match pinned_pos {
-        Some(0) => vec![(1, st.unpin)],
-        Some(_) => vec![(1, st.unpin), (2, st.to_front)],
-        None => vec![(3, st.pin)],
-    };
-    let id = popup(x, y, &items, false);
-    with(|s| {
-        let before = s.pins.len();
-        match id {
-            1 => s.pins.retain(|p| !p.eq_ignore_ascii_case(&app)),
-            2 => {
-                s.pins.retain(|p| !p.eq_ignore_ascii_case(&app));
-                s.pins.insert(0, app.clone());
-            }
-            3 => s.pins.push(app.clone()),
-            _ => return,
-        }
-        log::line(&format!("pins: {} {app} ({before} -> {})", match id { 1 => "unpinned", 2 => "moved to front", _ => "pinned" }, s.pins.len()));
-        apps::save_pins(&s.pins);
-        s.page = s.page.min(s.pages() - 1);
-        s.dirty = true;
-        let _ = s.draw();
-    });
+    app_menu::show(hit, x, y);
 }
 
 fn space_activates() -> bool {

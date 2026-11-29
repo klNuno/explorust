@@ -108,6 +108,7 @@ struct Bar {
     model: Model,
     pins: Vec<Pin<PinData>>,
     pin_inbox: pin_worker::Inbox,
+    session_unpinned: HashSet<String>,
     task_lookup: task_lookup::Lookup,
     /// Exe path and original-case app id of each task window.
     exes: HashMap<isize, String>,
@@ -349,6 +350,7 @@ fn create(class: &HSTRING) -> windows_core::Result<()> {
             model,
             pins: Vec::new(),
             pin_inbox: pin_inbox.clone(),
+            session_unpinned: HashSet::new(),
             task_lookup,
             exes: HashMap::new(),
             ids: HashMap::new(),
@@ -672,6 +674,12 @@ impl Bar {
         self.focus.as_ref()?.slot(&self.groups, &self.pins)
     }
 
+    fn reload_native_pins(&mut self) {
+        // A fresh inbox retires any late icon or identity updates from the previous snapshot.
+        self.pin_inbox = pin_worker::Inbox::default();
+        pin_worker::start(self.hwnd, (G::ICON * self.scale()).round() as i32, &self.pin_inbox);
+    }
+
     fn receive_pins(&mut self) {
         let updates = std::mem::take(&mut *self.pin_inbox.lock().unwrap());
         if updates.is_empty() {
@@ -682,6 +690,7 @@ impl Bar {
         for update in updates {
             match update {
                 Update::Slots(count) => {
+                    self.pins.retain(|pin| pin.source.is_none());
                     self.pins.splice(..0, pins::placeholders(count));
                     changed = true;
                 }
@@ -708,7 +717,10 @@ impl Bar {
         }
         if changed {
             let mut keys = HashSet::new();
-            self.pins.retain(|p| keys.insert(p.key.clone()));
+            self.pins.retain(|p| {
+                (p.source.is_none() || !self.session_unpinned.contains(&p.key))
+                    && keys.insert(p.key.clone())
+            });
             self.model.pins = self.pins.iter().map(|p| p.key.clone()).collect();
             // The pointer may still be down over a slot that now shows a different app.
             self.pressed = None;
@@ -1354,13 +1366,16 @@ impl Bar {
             }
             jump::Pick::Pin => {
                 if let Some(pi) = g.pin {
-                    self.pins.remove(pi);
+                    if self.pins.remove(pi).source.is_some() {
+                        self.session_unpinned.insert(g.key.clone());
+                    }
                     self.model.pins.remove(pi);
                     log::line(&format!("unpinned {} (this session; Taskband not written)", g.key));
                 } else {
                     let id = self.ids.get(&g.key).cloned().unwrap_or_else(|| g.key.clone());
                     let exe = g.wins.first().and_then(|h| self.exes.get(h)).cloned().unwrap_or_default();
                     if let Some(item) = jumplist::pin_item(&g.key, &id, &exe) {
+                        self.session_unpinned.remove(&g.key);
                         let icon = pin_worker::image(&item, (G::ICON * self.scale()).round() as i32);
                         self.pins.push(Pin {
                             source: None,
@@ -1525,6 +1540,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 }
 
 fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+    if msg == bus::MSG_TASKBAR_PINS_CHANGED {
+        with_bar(|b| b.reload_native_pins())?;
+        return Some(LRESULT(0));
+    }
     if msg == bus::MSG_COMMAND {
         let (cmd, arg) = bus::decode(wp, lp)?;
         with_bar(|b| b.on_command(cmd, arg))?;
