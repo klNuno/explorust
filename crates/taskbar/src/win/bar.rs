@@ -20,6 +20,7 @@ use super::log;
 use super::notification_state;
 use crate::geom::{self as G, Row};
 use crate::model::{Action, Group, Model};
+use crate::native_pins::NativePins;
 use crate::pins::{self, Pin};
 use crate::theme::Theme;
 use render::style::{self, Material, Native, Part, WindowStyle};
@@ -108,7 +109,7 @@ struct Bar {
     model: Model,
     pins: Vec<Pin<PinData>>,
     pin_inbox: pin_worker::Inbox,
-    session_unpinned: HashSet<String>,
+    native_pins: NativePins,
     task_lookup: task_lookup::Lookup,
     /// Exe path and original-case app id of each task window.
     exes: HashMap<isize, String>,
@@ -350,7 +351,7 @@ fn create(class: &HSTRING) -> windows_core::Result<()> {
             model,
             pins: Vec::new(),
             pin_inbox: pin_inbox.clone(),
-            session_unpinned: HashSet::new(),
+            native_pins: NativePins::default(),
             task_lookup,
             exes: HashMap::new(),
             ids: HashMap::new(),
@@ -661,12 +662,7 @@ impl Bar {
         let n = self.groups.len() + 1;
         self.hover_v.resize(n, 0.0);
         self.press_v.resize(n, 0.0);
-        if let Some(slot) = self.focus_slot() {
-            // Refresh the key as well as the slot when a pin learns its app identity.
-            self.focus = Some(pins::Focus::at(slot, &self.groups, &self.pins));
-        } else {
-            self.focus = None;
-        }
+        pins::Focus::reconcile(&mut self.focus, &self.groups, &self.pins);
         self.load_icons();
     }
 
@@ -689,9 +685,9 @@ impl Bar {
         let mut icons = Vec::new();
         for update in updates {
             match update {
-                Update::Slots(count) => {
-                    self.pins.retain(|pin| pin.source.is_none());
-                    self.pins.splice(..0, pins::placeholders(count));
+                Update::Slots(pidls) => {
+                    pins::replace_native(&mut self.pins, &mut self.focus, pidls.len());
+                    self.native_pins.replace(pidls);
                     changed = true;
                 }
                 Update::Resolved(slot, item) => {
@@ -718,7 +714,7 @@ impl Bar {
         if changed {
             let mut keys = HashSet::new();
             self.pins.retain(|p| {
-                (p.source.is_none() || !self.session_unpinned.contains(&p.key))
+                !p.source.is_some_and(|source| self.native_pins.hides(source, &p.key))
                     && keys.insert(p.key.clone())
             });
             self.model.pins = self.pins.iter().map(|p| p.key.clone()).collect();
@@ -1366,8 +1362,8 @@ impl Bar {
             }
             jump::Pick::Pin => {
                 if let Some(pi) = g.pin {
-                    if self.pins.remove(pi).source.is_some() {
-                        self.session_unpinned.insert(g.key.clone());
+                    if let Some(source) = self.pins.remove(pi).source {
+                        self.native_pins.hide(source, g.key.clone());
                     }
                     self.model.pins.remove(pi);
                     log::line(&format!("unpinned {} (this session; Taskband not written)", g.key));
@@ -1375,7 +1371,7 @@ impl Bar {
                     let id = self.ids.get(&g.key).cloned().unwrap_or_else(|| g.key.clone());
                     let exe = g.wins.first().and_then(|h| self.exes.get(h)).cloned().unwrap_or_default();
                     if let Some(item) = jumplist::pin_item(&g.key, &id, &exe) {
-                        self.session_unpinned.remove(&g.key);
+                        self.native_pins.unhide(&g.key);
                         let icon = pin_worker::image(&item, (G::ICON * self.scale()).round() as i32);
                         self.pins.push(Pin {
                             source: None,
@@ -1495,16 +1491,21 @@ impl Bar {
         }
         self.keep_focus_shown();
         let n = self.row().buttons;
-        // With every button hidden only Escape, handled above, still applies.
-        let Some(f) = self.focus_slot().filter(|&f| f < n) else { return false };
-        if vk == VK_APPS.0 {
-            self.effects.push(if f == 0 { Effect::WinX } else { Effect::JumpList(f) });
-            return true;
-        }
-        match vk {
-            v if v == VK_LEFT.0 => self.focus = Some(pins::Focus::at((f + n - 1) % n, &self.groups, &self.pins)),
-            v if v == VK_RIGHT.0 => self.focus = Some(pins::Focus::at((f + 1) % n, &self.groups, &self.pins)),
-            v if v == VK_RETURN.0 || v == VK_SPACE.0 => {
+        let slot = self.focus_slot().filter(|&f| f < n);
+        match (vk, slot) {
+            (v, Some(f)) if v == VK_APPS.0 => {
+                self.effects.push(if f == 0 { Effect::WinX } else { Effect::JumpList(f) });
+                return true;
+            }
+            (v, f) if v == VK_LEFT.0 && n > 0 && self.focus.is_some() => {
+                let next = f.map_or(n - 1, |f| (f + n - 1) % n);
+                self.focus = Some(pins::Focus::at(next, &self.groups, &self.pins));
+            }
+            (v, f) if v == VK_RIGHT.0 && n > 0 && self.focus.is_some() => {
+                let next = f.map_or(0, |f| (f + 1) % n);
+                self.focus = Some(pins::Focus::at(next, &self.groups, &self.pins));
+            }
+            (v, Some(f)) if v == VK_RETURN.0 || v == VK_SPACE.0 => {
                 self.focus = None;
                 self.activate_slot(f, false);
             }

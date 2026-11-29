@@ -24,7 +24,7 @@ pub struct PinData {
 }
 
 pub enum Update {
-    Slots(usize),
+    Slots(Vec<Vec<u8>>),
     Resolved(usize, Option<(String, PinData)>),
     FileExplorer(usize),
     Icon(usize, Image),
@@ -54,7 +54,11 @@ pub fn start(hwnd: HWND, px: i32, inbox: &Inbox) {
         inbox: Arc::downgrade(inbox),
     };
     spawn_sta("taskbar-pin-list", move || {
-        let pidls = taskband::pin_pidls(&items::taskband_blob());
+        let Ok(blob) = items::read_taskband_blob() else {
+            log::line("could not read Taskband Favorites");
+            return;
+        };
+        let pidls = taskband::pin_pidls(&blob);
         load_pins(sink, pidls, px, items::resolve_taskbar_pin, |job, px| {
             let item = items::item_from_pidl(&job.pidl)?;
             image_for_key(&item, &job.key, px)
@@ -113,7 +117,7 @@ fn load_pins(
     read_icon: impl Fn(&IconJob, i32) -> Option<Image> + Send + Sync + 'static,
 ) {
     let count = pidls.len();
-    if !sink.post(Update::Slots(count)) || count == 0 {
+    if !sink.post(Update::Slots(pidls.clone())) || count == 0 {
         return;
     }
     log::line(&format!("published {count} pin slots"));

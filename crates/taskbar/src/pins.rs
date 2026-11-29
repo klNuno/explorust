@@ -9,6 +9,7 @@ pub struct Pin<T> {
 pub enum Focus {
     Start,
     App { key: String, source: Option<usize> },
+    ReloadingApp(Option<String>),
 }
 
 impl Focus {
@@ -24,8 +25,10 @@ impl Focus {
     }
 
     pub fn slot<T>(&self, groups: &[Group], pins: &[Pin<T>]) -> Option<usize> {
-        let Self::App { key, source } = self else {
-            return Some(0);
+        let (key, source) = match self {
+            Self::Start => return Some(0),
+            Self::App { key, source } => (key, *source),
+            Self::ReloadingApp(key) => (key.as_ref()?, None),
         };
         source
             .and_then(|source| {
@@ -36,6 +39,25 @@ impl Focus {
             .or_else(|| groups.iter().position(|g| g.key == *key))
             .map(|i| i + 1)
     }
+
+    pub fn reconcile<T>(focus: &mut Option<Self>, groups: &[Group], pins: &[Pin<T>]) {
+        if let Some(slot) = focus.as_ref().and_then(|focus| focus.slot(groups, pins)) {
+            // Refresh the key as well as the slot when a pin learns its app identity.
+            *focus = Some(Self::at(slot, groups, pins));
+        } else if !matches!(focus, Some(Self::ReloadingApp(_))) {
+            *focus = None;
+        }
+    }
+}
+
+pub fn replace_native<T>(pins: &mut Vec<Pin<T>>, focus: &mut Option<Focus>, count: usize) {
+    if let Some(Focus::App { key, source: Some(_) }) = focus {
+        // The incoming list can reuse the same slot for a different app.
+        let key = (!key.starts_with('\0')).then(|| std::mem::take(key));
+        *focus = Some(Focus::ReloadingApp(key));
+    }
+    pins.retain(|pin| pin.source.is_none());
+    pins.splice(..0, placeholders(count));
 }
 
 pub fn placeholders<T>(count: usize) -> Vec<Pin<T>> {
@@ -102,6 +124,34 @@ impl Reads {
 mod tests {
     use super::*;
     use crate::model::Model;
+
+    #[test]
+    fn reloading_pins_keeps_focus_on_the_same_app() {
+        let mut pins = placeholders(3);
+        let mut model = Model::default();
+        for (slot, key) in ["edge", "calculator", "notes"].into_iter().enumerate() {
+            resolve(&mut pins, slot, Some((key.into(), ())));
+        }
+        model.pins = pins.iter().map(|pin| pin.key.clone()).collect();
+        let mut focus = Some(Focus::at(2, &model.groups(), &pins));
+
+        replace_native(&mut pins, &mut focus, 2);
+        resolve(&mut pins, 1, Some(("notes".into(), ())));
+        model.pins = pins.iter().map(|pin| pin.key.clone()).collect();
+        Focus::reconcile(&mut focus, &model.groups(), &pins);
+        assert_eq!(
+            focus.as_ref().and_then(|f| f.slot(&model.groups(), &pins)),
+            None
+        );
+
+        resolve(&mut pins, 0, Some(("calculator".into(), ())));
+        model.pins = pins.iter().map(|pin| pin.key.clone()).collect();
+        Focus::reconcile(&mut focus, &model.groups(), &pins);
+        assert_eq!(
+            focus.as_ref().and_then(|f| f.slot(&model.groups(), &pins)),
+            Some(1)
+        );
+    }
 
     #[test]
     fn removing_a_placeholder_keeps_focus_on_the_same_running_app() {

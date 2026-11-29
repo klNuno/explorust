@@ -13,6 +13,8 @@ pub mod geom;
 pub mod jump;
 pub mod model;
 #[cfg(any(target_os = "windows", test))]
+mod native_pins;
+#[cfg(any(target_os = "windows", test))]
 mod pins;
 pub mod right;
 pub mod settings;
