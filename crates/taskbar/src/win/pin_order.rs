@@ -1,6 +1,6 @@
 //! The pin worker's slot IDs stay fixed while the registry records move.
 
-use shelldata::taskband;
+use shelldata::{items, taskband};
 use std::ptr::null_mut;
 use windows::Win32::Foundation::{CloseHandle, ERROR_FILE_NOT_FOUND, HANDLE, WIN32_ERROR};
 use windows::Win32::Storage::FileSystem::{CommitTransaction, CreateTransaction};
@@ -58,14 +58,12 @@ struct Values {
 impl Values {
     fn reordered(&self, pidls: &[&[u8]]) -> Option<Self> {
         let order = taskband::pin_permutation(&self.favorites, pidls)?;
+        let favorites = taskband::permute_favorites(&self.favorites, &order)?;
         let resolve = match &self.resolve {
-            Some(data) => Some(taskband::permute_resolve(data, &order)?),
+            Some(data) => Some(taskband::align_resolve(&favorites, data, items::pin_identity)?),
             None => None,
         };
-        Some(Self {
-            favorites: taskband::permute_favorites(&self.favorites, &order)?,
-            resolve,
-        })
+        Some(Self { favorites, resolve })
     }
 }
 

@@ -43,13 +43,60 @@ pub fn permute_resolve(blob: &[u8], order: &[usize]) -> Option<Vec<u8>> {
     permute(blob, order, records, suffix)
 }
 
+/// Orders the Shell Links by their target identities in the final Favorites list.
+pub fn align_resolve<T: Eq>(
+    favorites: &[u8],
+    resolve: &[u8],
+    identity: impl Fn(&[u8]) -> Option<T>,
+) -> Option<Vec<u8>> {
+    let (pins, suffix) = split(favorites, super::record);
+    if !matches!(suffix.first(), None | Some(0xff)) {
+        return None;
+    }
+    let (links, suffix) = split(resolve, resolve_record);
+    if !suffix.is_empty() || pins.len() != links.len() {
+        return None;
+    }
+    let targets = links
+        .iter()
+        .map(|link| identity(resolve_target(link.as_ref()?)?))
+        .collect::<Option<Vec<_>>>()?;
+    let mut order = Vec::with_capacity(pins.len());
+    for pin in pins {
+        let key = identity(&pin?[5..])?;
+        let mut matching = targets.iter().enumerate().filter(|(_, target)| **target == key);
+        let (slot, _) = matching.next()?;
+        if matching.next().is_some() {
+            return None;
+        }
+        order.push(slot);
+    }
+    permute(resolve, &order, links, suffix)
+}
+
+const LINK_HEADER_SIZE: usize = 76;
+
 fn resolve_record(bytes: &[u8]) -> Option<&[u8]> {
     const HEADER: [u8; 20] = [
         76, 0, 0, 0, 1, 20, 2, 0, 0, 0, 0, 0, 192, 0, 0, 0, 0, 0, 0, 70,
     ];
     let len = u32::from_le_bytes(bytes.get(..4)?.try_into().ok()?) as usize;
     let record = bytes.get(..4usize.checked_add(len)?)?;
-    (len >= 76 && record[4..].starts_with(&HEADER)).then_some(record)
+    (len >= LINK_HEADER_SIZE && record[4..].starts_with(&HEADER)).then_some(record)
+}
+
+fn resolve_target(record: &[u8]) -> Option<&[u8]> {
+    // MS-SHLLINK: HasLinkTargetIDList gates the u16 size and IDList after the header.
+    let link = record.get(4..)?;
+    const HAS_LINK_TARGET_ID_LIST: u32 = 1;
+    let flags = u32::from_le_bytes(link.get(20..24)?.try_into().ok()?);
+    if flags & HAS_LINK_TARGET_ID_LIST == 0 {
+        return None;
+    }
+    let start = LINK_HEADER_SIZE + 2;
+    let len = u16::from_le_bytes(link.get(LINK_HEADER_SIZE..start)?.try_into().ok()?);
+    let pidl = link.get(start..start + usize::from(len))?;
+    super::valid_pidl(pidl).then_some(pidl)
 }
 
 fn split(mut rest: &[u8], record: fn(&[u8]) -> Option<&[u8]>) -> (Vec<Option<&[u8]>>, &[u8]) {
@@ -132,6 +179,45 @@ mod tests {
         assert_eq!(pin_permutation(&a, &[&b[5..]]), None);
         assert_eq!(pin_permutation(&[a, a].concat(), &[&a[5..]]), None);
         assert_eq!(pin_permutation(&a, &[&a[5..], &a[5..]]), None);
+    }
+
+    fn link_target(pidl: &[u8], opaque: u8) -> Vec<u8> {
+        let mut header = [0u8; LINK_HEADER_SIZE];
+        header[..20].copy_from_slice(&[
+            76, 0, 0, 0, 1, 20, 2, 0, 0, 0, 0, 0, 192, 0, 0, 0, 0, 0, 0, 70,
+        ]);
+        header[20] = 1;
+        let len = (header.len() + 2 + pidl.len() + 1) as u32;
+        let size = (pidl.len() as u16).to_le_bytes();
+        [&len.to_le_bytes()[..], &header, &size, pidl, &[opaque]].concat()
+    }
+
+    #[test]
+    fn realigns_resolve_by_link_targets_and_preserves_opaque_bytes() {
+        let first = record(0, 1);
+        let second = record(0, 2);
+        let first_link = link_target(&first[5..], 0x91);
+        let second_link = link_target(&second[5..], 0x92);
+        let favorites = [first, second].concat();
+        let resolve = [&second_link[..], &first_link].concat();
+        assert_eq!(
+            align_resolve(&favorites, &resolve, |pidl| pidl.get(2).copied()),
+            Some([first_link, second_link].concat())
+        );
+    }
+
+    #[test]
+    fn unknown_or_ambiguous_resolve_targets_are_rejected() {
+        let first = record(0, 1);
+        let second = record(0, 2);
+        let favorites = [first, second].concat();
+        let link = link_target(&first[5..], 0x91);
+        let duplicate = [&link[..], &link].concat();
+        assert!(align_resolve(&favorites, &duplicate, |pidl| pidl.get(2).copied()).is_none());
+        let mut invalid = link_target(&second[5..], 0x92);
+        invalid[4 + 20] = 0;
+        let missing = [&link[..], &invalid].concat();
+        assert!(align_resolve(&favorites, &missing, |pidl| pidl.get(2).copied()).is_none());
     }
 
     #[test]
