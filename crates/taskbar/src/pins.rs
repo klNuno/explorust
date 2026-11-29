@@ -64,13 +64,27 @@ pub fn resolve<T>(pins: &mut Vec<Pin<T>>, slot: usize, item: Option<(String, T)>
     true
 }
 
-pub fn model_keys<T>(pins: &mut Vec<Pin<T>>, is_explorer: impl Fn(&T) -> bool) -> Vec<String> {
+pub fn model_keys<T>(
+    pins: &mut Vec<Pin<T>>,
+    mut focus: Option<&mut Focus>,
+    is_explorer: impl Fn(&T) -> bool,
+) -> Vec<String> {
     let mut keys = HashSet::new();
     pins.retain_mut(|pin| {
         if pin.key != EXPLORER_KEY && pin.item.as_ref().is_some_and(&is_explorer) {
             pin.key = EXPLORER_KEY.to_owned();
         }
-        keys.insert(pin.key.clone())
+        let keep = keys.insert(pin.key.clone());
+        if !keep
+            && let Some(Focus::App { key, source }) = focus.as_deref_mut()
+            && source.is_some()
+            && *source == pin.source
+        {
+            // The selected source is disappearing. Follow its group to the surviving pin.
+            key.clone_from(&pin.key);
+            *source = None;
+        }
+        keep
     });
     pins.iter().map(|p| p.key.clone()).collect()
 }
@@ -123,7 +137,7 @@ mod tests {
         model.upsert(42, EXPLORER_KEY);
         resolve(&mut pins, 0, Some((r"c:\windows\explorer.exe".into(), true)));
 
-        model.pins = model_keys(&mut pins, |explorer| *explorer);
+        model.pins = model_keys(&mut pins, None, |explorer| *explorer);
         let groups = model.groups();
         assert_eq!(groups.len(), 1);
         assert_eq!(model.click(&groups[0], false), crate::model::Action::Activate(42));
@@ -136,11 +150,11 @@ mod tests {
         model.upsert(42, EXPLORER_KEY);
         resolve(&mut pins, 0, Some((r"c:\links\open files.lnk".into(), false)));
         resolve(&mut pins, 1, Some((EXPLORER_KEY.into(), true)));
-        model.pins = model_keys(&mut pins, |explorer| *explorer);
-        let focus = Focus::at(1, &model.groups(), &pins);
+        model.pins = model_keys(&mut pins, None, |explorer| *explorer);
+        let mut focus = Focus::at(1, &model.groups(), &pins);
 
         pins[0].item = Some(true);
-        model.pins = model_keys(&mut pins, |explorer| *explorer);
+        model.pins = model_keys(&mut pins, Some(&mut focus), |explorer| *explorer);
         let groups = model.groups();
         assert_eq!(groups.len(), 1);
         assert_eq!(pins[0].source, Some(0));
@@ -148,6 +162,38 @@ mod tests {
         assert_eq!(model.click(&groups[0], false), crate::model::Action::Activate(42));
     }
 
+    #[test]
+    fn focus_follows_a_selected_explorer_alias_to_the_surviving_pin() {
+        let mut pins = placeholders(2);
+        let mut model = Model::default();
+        model.upsert(42, EXPLORER_KEY);
+        resolve(&mut pins, 0, Some((EXPLORER_KEY.into(), true)));
+        resolve(&mut pins, 1, Some((r"c:\links\open files.lnk".into(), false)));
+        model.pins = model_keys(&mut pins, None, |explorer| *explorer);
+        let mut focus = Focus::at(2, &model.groups(), &pins);
+
+        pins[1].item = Some(true);
+        model.pins = model_keys(&mut pins, Some(&mut focus), |explorer| *explorer);
+        let groups = model.groups();
+        assert_eq!(pins[0].source, Some(0));
+        let slot = focus.slot(&groups, &pins);
+        assert_eq!(slot, Some(1));
+        assert_eq!(model.click(&groups[slot.unwrap() - 1], false), crate::model::Action::Activate(42));
+    }
+
+    #[test]
+    fn focus_follows_a_selected_placeholder_resolving_to_explorer() {
+        let mut pins = placeholders(2);
+        let mut model = Model::default();
+        resolve(&mut pins, 0, Some((EXPLORER_KEY.into(), true)));
+        model.pins = model_keys(&mut pins, None, |explorer| *explorer);
+        let mut focus = Focus::at(2, &model.groups(), &pins);
+
+        resolve(&mut pins, 1, Some((r"c:\windows\explorer.exe".into(), true)));
+        model.pins = model_keys(&mut pins, Some(&mut focus), |explorer| *explorer);
+        assert_eq!(pins[0].source, Some(0));
+        assert_eq!(focus.slot(&model.groups(), &pins), Some(1));
+    }
 
     #[test]
     fn removing_a_placeholder_keeps_focus_on_the_same_running_app() {

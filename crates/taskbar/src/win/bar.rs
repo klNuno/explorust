@@ -677,7 +677,7 @@ impl Bar {
             }
         }
         if changed {
-            self.model.pins = pins::model_keys(&mut self.pins, |item| item.file_explorer);
+            self.model.pins = pins::model_keys(&mut self.pins, self.focus.as_mut(), |item| item.file_explorer);
             // The pointer may still be down over a slot that now shows a different app.
             self.pressed = None;
             self.rebuild();
