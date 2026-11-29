@@ -1,4 +1,6 @@
 use crate::model::Group;
+use crate::task_windows::EXPLORER_KEY;
+use std::collections::HashSet;
 
 pub struct Pin<T> {
     pub source: Option<usize>,
@@ -62,6 +64,17 @@ pub fn resolve<T>(pins: &mut Vec<Pin<T>>, slot: usize, item: Option<(String, T)>
     true
 }
 
+pub fn model_keys<T>(pins: &mut Vec<Pin<T>>, is_explorer: impl Fn(&T) -> bool) -> Vec<String> {
+    let mut keys = HashSet::new();
+    pins.retain_mut(|pin| {
+        if pin.key != EXPLORER_KEY && pin.item.as_ref().is_some_and(&is_explorer) {
+            pin.key = EXPLORER_KEY.to_owned();
+        }
+        keys.insert(pin.key.clone())
+    });
+    pins.iter().map(|p| p.key.clone()).collect()
+}
+
 #[derive(Clone, Copy)]
 pub enum Read {
     Shortcut,
@@ -102,6 +115,39 @@ impl Reads {
 mod tests {
     use super::*;
     use crate::model::Model;
+
+    #[test]
+    fn explorer_shortcut_and_files_share_one_group() {
+        let mut pins = placeholders(1);
+        let mut model = Model::default();
+        model.upsert(42, EXPLORER_KEY);
+        resolve(&mut pins, 0, Some((r"c:\windows\explorer.exe".into(), true)));
+
+        model.pins = model_keys(&mut pins, |explorer| *explorer);
+        let groups = model.groups();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(model.click(&groups[0], false), crate::model::Action::Activate(42));
+    }
+
+    #[test]
+    fn late_explorer_identity_merges_with_the_files_group() {
+        let mut pins = placeholders(2);
+        let mut model = Model::default();
+        model.upsert(42, EXPLORER_KEY);
+        resolve(&mut pins, 0, Some((r"c:\links\open files.lnk".into(), false)));
+        resolve(&mut pins, 1, Some((EXPLORER_KEY.into(), true)));
+        model.pins = model_keys(&mut pins, |explorer| *explorer);
+        let focus = Focus::at(1, &model.groups(), &pins);
+
+        pins[0].item = Some(true);
+        model.pins = model_keys(&mut pins, |explorer| *explorer);
+        let groups = model.groups();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(pins[0].source, Some(0));
+        assert_eq!(focus.slot(&groups, &pins), Some(1));
+        assert_eq!(model.click(&groups[0], false), crate::model::Action::Activate(42));
+    }
+
 
     #[test]
     fn removing_a_placeholder_keeps_focus_on_the_same_running_app() {

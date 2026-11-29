@@ -24,7 +24,7 @@ use crate::theme::Theme;
 use render::style::{self, Material, Native, Part, WindowStyle};
 use shelldata::items;
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::time::Instant;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::{
@@ -663,6 +663,7 @@ impl Bar {
                 Update::FileExplorer(slot) => {
                     if let Some(item) = self.pins.iter_mut().find(|pin| pin.source == Some(slot))
                         .and_then(|pin| pin.item.as_mut()) {
+                        changed |= !item.file_explorer;
                         item.file_explorer = true;
                     }
                 }
@@ -676,9 +677,7 @@ impl Bar {
             }
         }
         if changed {
-            let mut keys = HashSet::new();
-            self.pins.retain(|p| keys.insert(p.key.clone()));
-            self.model.pins = self.pins.iter().map(|p| p.key.clone()).collect();
+            self.model.pins = pins::model_keys(&mut self.pins, |item| item.file_explorer);
             // The pointer may still be down over a slot that now shows a different app.
             self.pressed = None;
             self.rebuild();
