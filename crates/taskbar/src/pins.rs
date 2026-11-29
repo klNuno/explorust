@@ -1,4 +1,4 @@
-use crate::model::Group;
+use crate::model::{Group, Hwnd};
 
 pub struct Pin<T> {
     pub source: Option<usize>,
@@ -8,7 +8,8 @@ pub struct Pin<T> {
 
 pub enum Focus {
     Start,
-    App { key: String, source: Option<usize> },
+    /// `win`: the group's first window, to follow a running app a resolved pin absorbs.
+    App { key: String, source: Option<usize>, win: Option<Hwnd> },
 }
 
 impl Focus {
@@ -20,11 +21,12 @@ impl Focus {
         Self::App {
             key: group.key.clone(),
             source: group.pin.and_then(|p| pins[p].source),
+            win: group.wins.first().copied(),
         }
     }
 
     pub fn slot<T>(&self, groups: &[Group], pins: &[Pin<T>]) -> Option<usize> {
-        let Self::App { key, source } = self else {
+        let Self::App { key, source, win } = self else {
             return Some(0);
         };
         source
@@ -34,6 +36,7 @@ impl Focus {
                     .position(|g| g.pin.is_some_and(|p| pins[p].source == Some(source)))
             })
             .or_else(|| groups.iter().position(|g| g.key == *key))
+            .or_else(|| win.and_then(|w| groups.iter().position(|g| g.wins.contains(&w))))
             .map(|i| i + 1)
     }
 }
@@ -129,6 +132,22 @@ mod tests {
         assert!(resolve(&mut pins, 0, None));
         assert!(resolve(&mut pins, 1, Some(("calculator".into(), ()))));
         model.pins = pins.iter().map(|pin| pin.key.as_str().into()).collect();
+        assert_eq!(focus.slot(&model.groups(), &pins), Some(1));
+    }
+
+    #[test]
+    fn a_running_app_keeps_focus_when_a_pin_resolving_to_its_exe_absorbs_it() {
+        let mut pins = placeholders(1);
+        let mut model = Model::default();
+        model.upsert(10, r"c:\apps\tool\tool.exe");
+        model.pins = pins.iter().map(|pin| pin.key.as_str().into()).collect();
+        let focus = Focus::at(2, &model.groups(), &pins);
+
+        assert!(resolve(&mut pins, 0, Some(("vendor.tool".into(), ()))));
+        model.pins = vec![crate::model::PinKey {
+            key: "vendor.tool".into(),
+            target: Some(r"c:\apps\tool\tool.exe".into()),
+        }];
         assert_eq!(focus.slot(&model.groups(), &pins), Some(1));
     }
 

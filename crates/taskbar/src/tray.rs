@@ -104,7 +104,14 @@ const L64: Offsets = Offsets {
 /// one every 50 ms) is logged at most once per `QUIET_MS` per icon, with the calls skipped since.
 #[derive(Default)]
 pub struct ModifyLog {
-    last: std::collections::HashMap<(isize, u32), (u64, u32)>,
+    last: std::collections::HashMap<IconKey, (u64, u32)>,
+}
+
+/// An icon is its GUID when it has one (then hWnd and uID are not its identity), else hWnd and uID.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum IconKey {
+    Guid([u8; 16]),
+    Window(isize, u32),
 }
 
 impl ModifyLog {
@@ -112,9 +119,9 @@ impl ModifyLog {
 
     /// Whether to log this call (`Some(skipped)`) or not. Every call but NIM_MODIFY is logged.
     pub fn admit(&mut self, n: &Notify, now_ms: u64) -> Option<u32> {
-        let key = (n.hwnd, n.uid);
+        let key = n.guid.map_or(IconKey::Window(n.hwnd, n.uid), IconKey::Guid);
         if n.msg != NIM_MODIFY {
-            if n.msg == NIM_DELETE {
+            if n.msg == NIM_DELETE || n.msg == NIM_ADD {
                 self.last.remove(&key);
             }
             return Some(0);
@@ -129,6 +136,10 @@ impl ModifyLog {
                 Some(std::mem::take(skipped))
             }
             None => {
+                // Icons whose window died without NIM_DELETE: drop the quiet ones.
+                if self.last.len() >= 256 {
+                    self.last.retain(|_, (at, _)| now_ms.saturating_sub(*at) < Self::QUIET_MS);
+                }
                 self.last.insert(key, (now_ms, 0));
                 Some(0)
             }
@@ -401,6 +412,26 @@ mod tests {
         let delete = Notify { msg: NIM_DELETE, ..modify.clone() };
         assert_eq!(log.admit(&delete, 60_010), Some(0));
         assert_eq!(log.admit(&modify, 60_020), Some(0));
+    }
+
+    #[test]
+    fn icons_with_a_guid_are_throttled_apart() {
+        let a = Notify { msg: NIM_MODIFY, hwnd: 7, uid: 0, guid: Some([1; 16]), ..Default::default() };
+        let b = Notify { guid: Some([2; 16]), ..a.clone() };
+        let mut log = ModifyLog::default();
+        assert_eq!(log.admit(&a, 0), Some(0));
+        assert_eq!(log.admit(&b, 10), Some(0));
+        assert_eq!(log.admit(&a, 20), None);
+    }
+
+    #[test]
+    fn quiet_icons_of_dead_windows_are_dropped() {
+        let mut log = ModifyLog::default();
+        for w in 0..256 {
+            log.admit(&Notify { msg: NIM_MODIFY, hwnd: w, ..Default::default() }, 0);
+        }
+        log.admit(&Notify { msg: NIM_MODIFY, hwnd: 999, ..Default::default() }, ModifyLog::QUIET_MS);
+        assert_eq!(log.last.len(), 1);
     }
 
     fn put_u32(b: &mut [u8], o: usize, v: u32) {
