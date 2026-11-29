@@ -57,6 +57,23 @@ pub(crate) fn task_limit(tray_left: f32, child_left_px: Option<i32>, scale: f32)
     child_left_px.map_or(tray_left, |left| tray_left.min(left as f32 / scale)).max(0.0)
 }
 
+/// A child takes space from the buttons only while some of it is inside the
+/// bar's client area; one parked off the bar keeps its spot but takes none.
+pub(crate) fn overlaps(child: crate::appbar::Rect, client: crate::appbar::Rect) -> bool {
+    child.left < child.right
+        && child.top < child.bottom
+        && child.left < client.right
+        && child.right > client.left
+        && child.top < client.bottom
+        && child.bottom > client.top
+}
+
+/// The slot keyboard focus lands on once only `buttons` slots show: a slot an
+/// embedded window now hides falls back to the last one still shown.
+pub(crate) fn shown_focus(slot: usize, buttons: usize) -> Option<usize> {
+    buttons.checked_sub(1).map(|last| slot.min(last))
+}
+
 /// The visible button slots (Start is slot 0).
 #[derive(Clone, Copy, Debug)]
 pub struct Row {
@@ -125,6 +142,27 @@ mod tests {
         assert_eq!((r.left, r.top, r.right, r.bottom), (1013, 0, 1280, 60));
         assert_eq!(tray_bounds(-4.0, 1.5, 1280, 72).left, 0);
         assert_eq!(tray_bounds(900.0, 1.5, 1280, 72).left, 1280);
+    }
+
+    #[test]
+    fn only_children_inside_the_bar_take_space() {
+        use crate::appbar::Rect;
+        let bar = Rect { left: 0, top: 0, right: 1280, bottom: 48 };
+        let r = |left, top, right, bottom| Rect { left, top, right, bottom };
+        assert!(overlaps(r(925, 0, 1066, 48), bar));
+        assert!(overlaps(r(-20, 0, 10, 48), bar));
+        assert!(!overlaps(r(925, 48, 1066, 96), bar), "below the bar");
+        assert!(!overlaps(r(-200, 0, 0, 48), bar), "left of the bar");
+        assert!(!overlaps(r(1280, 0, 1400, 48), bar), "right of the bar");
+        assert!(!overlaps(r(925, 0, 925, 48), bar), "empty");
+    }
+
+    #[test]
+    fn hidden_focus_falls_back_to_the_last_shown_slot() {
+        assert_eq!(shown_focus(22, 21), Some(20));
+        assert_eq!(shown_focus(3, 21), Some(3));
+        assert_eq!(shown_focus(0, 1), Some(0));
+        assert_eq!(shown_focus(5, 0), None);
     }
 
     #[test]

@@ -62,12 +62,14 @@ impl Embedded {
 
     pub fn refresh(&mut self, bar: HWND) {
         let mut origin = POINT::default();
+        let mut client = RECT::default();
         let mut leftmost = None;
         // SAFETY: reads window state into locals. A child that vanished is skipped.
         unsafe {
-            if !ClientToScreen(bar, &mut origin).as_bool() {
+            if !ClientToScreen(bar, &mut origin).as_bool() || GetClientRect(bar, &mut client).is_err() {
                 return;
             }
+            let client = Rect { left: 0, top: 0, right: client.right, bottom: client.bottom };
             let mut after = None;
             while let Ok(child) = FindWindowExW(Some(bar), after, None, None) {
                 after = Some(child);
@@ -77,7 +79,11 @@ impl Embedded {
                 }
                 let mut r = RECT::default();
                 if GetWindowRect(child, &mut r).is_ok() {
-                    let x = r.left - origin.x;
+                    let (x, y) = (r.left - origin.x, r.top - origin.y);
+                    let inside = Rect { left: x, top: y, right: r.right - origin.x, bottom: r.bottom - origin.y };
+                    if !geom::overlaps(inside, client) {
+                        continue;
+                    }
                     if leftmost.is_none_or(|(_, previous)| x < previous) {
                         leftmost = Some((child, x));
                     }

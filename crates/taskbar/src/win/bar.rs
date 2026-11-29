@@ -1468,8 +1468,17 @@ impl Bar {
         if let Some(f) = self.tray_focus {
             return self.on_tray_key(f, vk);
         }
+        if self.focus.is_some() && vk == VK_ESCAPE.0 {
+            self.focus = None;
+            if let Some(a) = self.model.active {
+                self.effects.push(Effect::Activate(HWND(a as _)));
+            }
+            self.paint();
+            return true;
+        }
+        self.keep_focus_shown();
         let n = self.row().buttons;
-        let Some(f) = self.focus_slot().filter(|&f| f < n) else { return false };
+        let Some(f) = self.focus_slot() else { return false };
         if vk == VK_APPS.0 {
             self.effects.push(if f == 0 { Effect::WinX } else { Effect::JumpList(f) });
             return true;
@@ -1481,16 +1490,20 @@ impl Bar {
                 self.focus = None;
                 self.activate_slot(f, false);
             }
-            v if v == VK_ESCAPE.0 => {
-                self.focus = None;
-                if let Some(a) = self.model.active {
-                    self.effects.push(Effect::Activate(HWND(a as _)));
-                }
-            }
             _ => return false,
         }
         self.paint();
         true
+    }
+
+    /// Move keyboard focus off a button an embedded window now hides, onto
+    /// the last one still shown; with none shown, the focus goes.
+    fn keep_focus_shown(&mut self) {
+        let Some(slot) = self.focus_slot() else { return };
+        let shown = G::shown_focus(slot, self.row().buttons);
+        if shown != Some(slot) {
+            self.focus = shown.map(|s| pins::Focus::at(s, &self.groups, &self.pins));
+        }
     }
 }
 
@@ -1608,6 +1621,7 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             let before = b.embedded.limit(left, scale);
             b.embedded.refresh(hwnd);
             if b.embedded.limit(left, scale) != before {
+                b.keep_focus_shown();
                 b.paint();
             }
             LRESULT(0)
