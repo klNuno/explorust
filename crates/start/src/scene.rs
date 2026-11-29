@@ -5,6 +5,7 @@ use crate::{all_apps, apps::App, edit::Edit};
 use crate::layout::{self as L, Hit, Rect};
 use crate::model::{self, Line};
 use crate::recent::Recent;
+use crate::recommendations::RecentKey;
 use crate::strings::Strings;
 use render::text::{self, Align, Text};
 use render::{Color, Surface, rgba};
@@ -56,7 +57,7 @@ pub struct AppEntry {
 
 #[derive(PartialEq, Eq)]
 pub enum RecKind {
-    File(String),
+    File(RecentKey),
     App(String),
 }
 
@@ -265,7 +266,7 @@ impl Start {
                 subtitle: model::ago(now - f.when, self.s.french),
                 icon: f.icon.as_ref().and_then(|i| self.bitmap(i)),
                 title: f.name,
-                kind: RecKind::File(f.link),
+                kind: RecKind::File(f.key),
             }));
         }
         recs.sort_by(|a, b| b.0.cmp(&a.0));

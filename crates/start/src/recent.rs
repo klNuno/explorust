@@ -2,6 +2,7 @@
 //! missing targets left out as Windows does.
 
 use crate::apps::{image, take_pwstr};
+use crate::recommendations::{Dismissals, RecentKey};
 use shelldata::Image;
 use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::MAX_PATH;
@@ -15,49 +16,70 @@ use windows_core::{HSTRING, Interface, PCWSTR};
 pub struct Recent {
     pub name: String,
     /// The shortcut in the Recent folder, opened with its default verb.
-    pub link: String,
+    pub key: RecentKey,
     pub icon: Option<Image>,
     /// Unix seconds of the last use.
     pub when: i64,
 }
 
-pub fn load(icon_px: i32, max: usize) -> Vec<Recent> {
+pub fn load(icon_px: i32, max: usize, dismissed: &Dismissals) -> Vec<Recent> {
     // SAFETY: known folder lookup, the string freed by take_pwstr.
     let dir = match unsafe { SHGetKnownFolderPath(&FOLDERID_Recent, KF_FLAG_DEFAULT, None) } {
         Ok(p) => PathBuf::from(take_pwstr(p)),
         Err(_) => return Vec::new(),
     };
-    let mut links: Vec<(i64, PathBuf)> = std::fs::read_dir(&dir)
+    let mut links: Vec<RecentKey> = std::fs::read_dir(&dir)
         .map(|it| {
             it.flatten()
                 .filter(|e| e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk")))
                 .filter_map(|e| {
                     let t = e.metadata().ok()?.modified().ok()?;
-                    let secs = t.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() as i64;
-                    Some((secs, e.path()))
+                    let modified = u64::try_from(t.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos()).ok()?;
+                    Some(RecentKey { link: e.path().to_string_lossy().into_owned(), modified })
                 })
                 .collect()
         })
         .unwrap_or_default();
-    links.sort_by(|a, b| b.0.cmp(&a.0));
+    links.sort_by_key(|key| std::cmp::Reverse(key.modified));
     let mut out = Vec::new();
-    for (when, lnk) in links {
+    for key in links {
         if out.len() >= max {
             break;
         }
-        let Some(target) = target(&lnk) else { continue };
+        if dismissed.contains(&key) {
+            continue;
+        }
+        let Some(target) = target(Path::new(&key.link)) else { continue };
         if !target.is_file() {
             continue;
         }
         let name = target.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        let link = lnk.to_string_lossy().into_owned();
         // SAFETY: item creation from a path that exists.
-        let icon = unsafe { SHCreateItemFromParsingName::<_, _, IShellItemImageFactory>(&HSTRING::from(link.as_str()), None) }
+        let icon = unsafe { SHCreateItemFromParsingName::<_, _, IShellItemImageFactory>(&HSTRING::from(key.link.as_str()), None) }
             .ok()
             .and_then(|f| image(&f, icon_px));
-        out.push(Recent { name, link, icon, when });
+        let when = (key.modified / 1_000_000_000) as i64;
+        out.push(Recent { name, key, icon, when });
     }
     out
+}
+
+pub fn load_dismissals() -> Dismissals {
+    let path = crate::log::dir().join("start-dismissed-recommendations.json");
+    std::fs::read_to_string(path).ok().and_then(|s| Dismissals::from_json(&s)).unwrap_or_default()
+}
+
+pub fn save_dismissals(dismissed: &Dismissals) -> std::io::Result<()> {
+    let dir = crate::log::dir();
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join("start-dismissed-recommendations.json");
+    let pending = path.with_extension("tmp");
+    std::fs::write(&pending, dismissed.to_json())?;
+    if let Err(e) = std::fs::rename(&pending, &path) {
+        let _ = std::fs::remove_file(pending);
+        return Err(e);
+    }
+    Ok(())
 }
 
 fn target(lnk: &Path) -> Option<PathBuf> {

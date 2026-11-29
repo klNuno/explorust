@@ -28,7 +28,7 @@ pub(crate) fn shortcut(key: Key, shift: bool, focus: Hit, search: bool) -> Optio
 
 fn context(focus: Hit, search: bool) -> Option<Shortcut> {
     match focus {
-        Hit::Tile(_) | Hit::Row(_) => Some(Shortcut::Context(focus)),
+        Hit::Tile(_) | Hit::Row(_) | Hit::Rec(_) => Some(Shortcut::Context(focus)),
         _ if search => Some(Shortcut::SearchContext),
         _ => None,
     }

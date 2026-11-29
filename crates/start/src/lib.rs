@@ -21,6 +21,8 @@ mod refresh;
 mod all_apps;
 #[cfg(any(target_os = "windows", test))]
 mod shortcuts;
+#[cfg(any(target_os = "windows", test))]
+mod recommendations;
 
 #[cfg(target_os = "windows")]
 mod apps;

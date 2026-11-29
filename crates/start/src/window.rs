@@ -141,7 +141,7 @@ fn create() -> windows_core::Result<()> {
         let start = Start::new(hwnd, scale, s, user_name())?;
         ST.with(|c| *c.borrow_mut() = Some(start));
         log::line(&format!("start: resident window ready, cloaked, scale {scale}, {}", if s.french { "fr" } else { "en" }));
-        data::request();
+        data::initialize();
         search::start(hwnd, (L::LIST_ICON * scale).round() as i32);
     }
     Ok(())
@@ -428,7 +428,7 @@ fn activate(hit: Hit) {
                 s.row_app(i).map_or(Act::None, |a| Act::Launch(Target::App(s.apps[a].aumid.clone()), from))
             }
             Hit::Rec(i) => match s.recs.get(i).map(|r| &r.kind) {
-                Some(RecKind::File(f)) => Act::Launch(Target::File(f.clone()), "recommended"),
+                Some(RecKind::File(f)) => Act::Launch(Target::File(f.link.clone()), "recommended"),
                 Some(RecKind::App(a)) => Act::Launch(Target::App(a.clone()), "recommended"),
                 None => Act::None,
             },
@@ -503,6 +503,17 @@ fn context(x: f32, y: f32) {
 }
 
 fn context_on(hit: Hit, x: f32, y: f32) {
+    if let Hit::Rec(i) = hit {
+        if let Some((file, label)) = with(|s| match &s.recs.get(i)?.kind {
+            RecKind::File(file) => Some((file.clone(), s.s.remove_from_list)),
+            RecKind::App(_) => None,
+        }).flatten()
+            && popup(x, y, &[(31, label)], false) == 31
+        {
+            data::dismiss(file);
+        }
+        return;
+    }
     if let Hit::Row(i) = hit {
         if with(|s| s.view == View::Search) == Some(true) {
             search::context(i, x, y);

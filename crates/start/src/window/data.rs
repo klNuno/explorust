@@ -4,7 +4,9 @@ use super::{redraw, with};
 use crate::apps::{self, App};
 use crate::layout as L;
 use crate::recent::{self, Recent};
-use crate::{log, refresh::Refresh, sources};
+use crate::recommendations::{Dismissals, RecentKey};
+use crate::scene::RecKind;
+use crate::{layout::Hit, log, refresh::Refresh, sources};
 use std::cell::RefCell;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
@@ -23,6 +25,12 @@ pub(super) struct Snapshot {
 thread_local! {
     static REFRESH: RefCell<Refresh> = RefCell::default();
     static PENDING: RefCell<Option<Box<Snapshot>>> = const { RefCell::new(None) };
+    static DISMISSED: RefCell<Dismissals> = RefCell::default();
+}
+
+pub(super) fn initialize() {
+    DISMISSED.with(|list| list.replace(recent::load_dismissals()));
+    request();
 }
 
 pub(super) fn request() {
@@ -34,12 +42,35 @@ pub(super) fn request() {
 pub(super) fn reset() {
     REFRESH.with(|r| r.replace(Refresh::default()));
     PENDING.with(|p| p.take());
+    DISMISSED.with(|list| list.replace(Dismissals::default()));
+}
+
+pub(super) fn dismiss(file: RecentKey) {
+    let mut next = DISMISSED.with(|list| list.borrow().clone());
+    next.dismiss(file);
+    if let Err(e) = recent::save_dismissals(&next) {
+        log::line(&format!("start: recommendation was not removed: {e}"));
+        return;
+    }
+    with(|s| {
+        s.recs.retain(|rec| !matches!(&rec.kind, RecKind::File(key) if next.contains(key)));
+        if matches!(s.focus, Hit::Rec(_)) {
+            s.focus = Hit::None;
+        }
+        s.hover = Hit::None;
+        s.dirty = true;
+    });
+    DISMISSED.with(|list| list.replace(next));
+    log::line("start: removed one recent file from Recommended");
+    redraw();
+    request();
 }
 
 fn load() {
     let Some((target, icon_px)) = with(|s| (s.hwnd.0 as isize, (L::TILE_ICON * s.scale).round() as i32)) else {
         return;
     };
+    let dismissed = DISMISSED.with(|list| list.borrow().clone());
     let worker = std::thread::Builder::new().name("start-apps".into()).spawn(move || {
         // SAFETY: COM belongs to the worker; the window receives the boxed snapshot by message.
         unsafe {
@@ -47,7 +78,7 @@ fn load() {
             let t = Instant::now();
             let apps = apps::load(icon_px);
             let apps_ms = t.elapsed().as_millis();
-            let recents = recent::load(icon_px, L::REC_COLS * L::REC_ROWS);
+            let recents = recent::load(icon_px, L::REC_COLS * L::REC_ROWS, &dismissed);
             if let Some(apps) = &apps {
                 log::line(&format!(
                     "apps: {} from shell:AppsFolder in {apps_ms} ms ({} with icons), {} recent files",
@@ -111,7 +142,12 @@ pub(super) fn apply() {
             }
         }
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
-        s.set_recommended(snapshot.recents, now);
+        let mut recents = snapshot.recents;
+        DISMISSED.with(|list| {
+            let list = list.borrow();
+            recents.retain(|file| !list.contains(&file.key));
+        });
+        s.set_recommended(recents, now);
         if first {
             s.warm();
         }
