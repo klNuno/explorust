@@ -15,6 +15,7 @@ struct Press {
     start: (i32, i32),
     center: f32,
     active: bool,
+    row: (usize, f32),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -98,6 +99,7 @@ impl Bar {
         if slot == 0 {
             return;
         }
+        let row = self.row();
         self.center_drag.offsets.clear();
         self.center_drag.press = Some(Press {
             from: slot,
@@ -105,6 +107,7 @@ impl Bar {
             start: point(lp),
             center: 0.0,
             active: false,
+            row: (row.buttons, row.x0()),
         });
     }
 
@@ -112,11 +115,13 @@ impl Bar {
         let (x, y) = point(lp);
         let scale = self.scale();
         let row = self.row();
+        let bar = self.window_rect();
         let Some(p) = self.center_drag.press.as_mut() else {
             return false;
         };
-        if !(0.0..G::BAR_H).contains(&(y as f32 / scale))
-            || !(0.0..row.width).contains(&(x as f32 / scale))
+        if p.row != (row.buttons, row.x0())
+            || !(0..bar.bottom - bar.top).contains(&y)
+            || !(0..bar.right - bar.left).contains(&x)
         {
             self.center_cancel();
             return true;

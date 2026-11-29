@@ -73,7 +73,7 @@ pub struct Scene {
 
 impl Scene {
     pub fn new(hwnd: HWND, w_px: u32, h_px: u32, scale: f32, theme: &Theme) -> Result<Scene> {
-        let surface = Surface::new(hwnd, w_px, h_px)?;
+        let surface = Surface::below_children(hwnd, w_px, h_px)?;
         let text = Text::new()?;
         let clock_fmt = text.format("Segoe UI Variable Text", G::TEXT_PX, DWRITE_FONT_WEIGHT_NORMAL, Align::Trailing)?;
         let glyph_fmt = text.format("Segoe Fluent Icons", right::GLYPH, DWRITE_FONT_WEIGHT_NORMAL, Align::Center)?;
@@ -85,6 +85,11 @@ impl Scene {
             .and_then(|icon| super::trayhost::icon_image(icon.0 as isize, (G::ICON * scale).round() as i32))
             .and_then(|img| surface.bitmap(img.width, img.height, &img.to_premultiplied_bgra()).ok());
         Ok(Scene { surface, text, clock_fmt, glyph_fmt, chevron_fmt, start, fallback, icons: HashMap::new(), tray: HashMap::new(), overlays: HashMap::new(), scale, width: w_px as f32 / scale })
+    }
+
+    pub fn resize(&mut self, width: u32, height: u32) -> Result<()> {
+        self.width = width as f32 / self.scale;
+        self.surface.resize(width, height)
     }
 
     pub fn icon_px(&self) -> i32 {
@@ -251,10 +256,9 @@ impl Scene {
         b.cast()
     }
 
-    pub fn draw(&self, theme: &Theme, slots: &[Slot], clock: &(String, String), right: &RightView, left: bool) -> Result<()> {
+    pub fn draw(&self, theme: &Theme, slots: &[Slot], clock: &(String, String), right: &RightView, row: Row) -> Result<()> {
         let s = &self.surface;
         let ctx = &s.ctx;
-        let row = Row { width: self.width, buttons: slots.len(), left };
         s.begin();
         render::style::paint_base(ctx, render::style::Part::Taskbar);
         // SAFETY: drawing calls between BeginDraw and EndDraw on this thread's context.
@@ -262,7 +266,7 @@ impl Scene {
             let k = self.scale;
             ctx.SetTransform(&Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: 0.0, M32: 0.0 });
             ctx.FillRectangle(&rect(0.0, 0.0, self.width, 1.0 / k), &self.brush(theme.top_line)?);
-            let slots = slots.iter().enumerate();
+            let slots = slots.iter().take(row.buttons).enumerate();
             for (i, b) in slots.clone().filter(|(_, b)| !b.dragged).chain(slots.filter(|(_, b)| b.dragged)) {
                 let cx = row.cx(i) + b.x_offset;
                 let (ox, y, w, h) = G::BUTTON_BG;
