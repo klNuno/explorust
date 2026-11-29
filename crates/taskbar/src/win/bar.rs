@@ -1429,8 +1429,10 @@ impl Bar {
             }
             false => {
                 self.tray_focus = None;
+                // Start even when an embedded window hides every button, so
+                // Escape still hands the keyboard back.
                 let n = self.row().buttons;
-                self.focus = (n > 0).then(|| pins::Focus::at(usize::from(n > 1), &self.groups, &self.pins));
+                self.focus = Some(pins::Focus::at(usize::from(n > 1), &self.groups, &self.pins));
                 self.effects.push(Effect::FocusBar);
                 self.paint();
             }
