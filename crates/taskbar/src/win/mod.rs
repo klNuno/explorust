@@ -5,6 +5,7 @@ mod appbars;
 mod app_resolver;
 mod bar;
 mod context;
+mod embedded;
 mod fullscreen;
 mod jumplist;
 mod log;

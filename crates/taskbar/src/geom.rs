@@ -42,24 +42,61 @@ pub fn bar_height_px(dpi: u32) -> i32 {
     ((BAR_H * dpi as f32) / 96.0).round() as i32
 }
 
-/// The button row of a bar `width` DIPs wide with `buttons` slots (Start is slot 0).
+/// TrayNotifyWnd's bounds relative to the taskbar client area, in physical pixels.
+pub(crate) fn tray_bounds(left: f32, scale: f32, width: i32, height: i32) -> crate::appbar::Rect {
+    crate::appbar::Rect {
+        left: ((left * scale).round() as i32).clamp(0, width),
+        top: 0,
+        right: width,
+        bottom: height,
+    }
+}
+
+/// The first occupied position to the right of the buttons, expressed in DIPs.
+pub(crate) fn task_limit(tray_left: f32, child_left_px: Option<i32>, scale: f32) -> f32 {
+    child_left_px.map_or(tray_left, |left| tray_left.min(left as f32 / scale)).max(0.0)
+}
+
+/// A child takes space from the buttons only while some of it is inside the
+/// bar's client area; one parked off the bar keeps its spot but takes none.
+pub(crate) fn overlaps(child: crate::appbar::Rect, client: crate::appbar::Rect) -> bool {
+    child.left < child.right
+        && child.top < child.bottom
+        && child.left < client.right
+        && child.right > client.left
+        && child.top < client.bottom
+        && child.bottom > client.top
+}
+
+/// The slot keyboard focus lands on once only `buttons` slots show: a slot an
+/// embedded window now hides falls back to the last one still shown.
+pub(crate) fn shown_focus(slot: usize, buttons: usize) -> Option<usize> {
+    buttons.checked_sub(1).map(|last| slot.min(last))
+}
+
+/// The visible button slots (Start is slot 0).
 #[derive(Clone, Copy, Debug)]
 pub struct Row {
-    pub width: f32,
+    width: f32,
     pub buttons: usize,
-    /// Buttons from the left edge (TaskbarAl = 0) instead of centered.
-    pub left: bool,
+    x0: f32,
 }
 
 /// Left of the first slot when the buttons are left-aligned (not measured on a real bar).
 pub const LEFT_MARGIN: f32 = 2.0;
 
 impl Row {
+    pub fn new(width: f32, buttons: usize, left: bool, limit: f32) -> Self {
+        let limit = limit.clamp(0.0, width);
+        let margin = if left { LEFT_MARGIN } else { 0.0 };
+        let buttons = buttons.min(((limit - margin) / SLOT) as usize);
+        let span = buttons as f32 * SLOT;
+        let x0 = if left { margin } else { ((width - span) / 2.0).round().min(limit - span) };
+        Self { width, buttons, x0 }
+    }
+
     pub fn x0(&self) -> f32 {
-        if self.left {
-            return LEFT_MARGIN;
-        }
-        (self.width / 2.0 - self.buttons as f32 * SLOT / 2.0).round()
+        self.x0
     }
 
     pub fn cx(&self, i: usize) -> f32 {
@@ -106,8 +143,57 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tray_bounds_use_physical_client_pixels() {
+        let r = tray_bounds(810.0, 1.25, 1280, 60);
+        assert_eq!((r.left, r.top, r.right, r.bottom), (1013, 0, 1280, 60));
+        assert_eq!(tray_bounds(-4.0, 1.5, 1280, 72).left, 0);
+        assert_eq!(tray_bounds(900.0, 1.5, 1280, 72).left, 1280);
+    }
+
+    #[test]
+    fn only_children_inside_the_bar_take_space() {
+        use crate::appbar::Rect;
+        let bar = Rect { left: 0, top: 0, right: 1280, bottom: 48 };
+        let r = |left, top, right, bottom| Rect { left, top, right, bottom };
+        assert!(overlaps(r(925, 0, 1066, 48), bar));
+        assert!(overlaps(r(-20, 0, 10, 48), bar));
+        assert!(!overlaps(r(925, 48, 1066, 96), bar), "below the bar");
+        assert!(!overlaps(r(-200, 0, 0, 48), bar), "left of the bar");
+        assert!(!overlaps(r(1280, 0, 1400, 48), bar), "right of the bar");
+        assert!(!overlaps(r(925, 0, 925, 48), bar), "empty");
+    }
+
+    #[test]
+    fn hidden_focus_falls_back_to_the_last_shown_slot() {
+        assert_eq!(shown_focus(22, 21), Some(20));
+        assert_eq!(shown_focus(3, 21), Some(3));
+        assert_eq!(shown_focus(0, 1), Some(0));
+        assert_eq!(shown_focus(5, 0), None);
+    }
+
+    #[test]
+    fn task_limit_uses_the_earlier_edge_in_dips() {
+        assert_eq!(task_limit(850.0, None, 1.25), 850.0);
+        assert_eq!(task_limit(850.0, Some(1100), 1.25), 850.0);
+        assert_eq!(task_limit(850.0, Some(901), 1.25), 720.8);
+        assert_eq!(task_limit(850.0, Some(-10), 1.25), 0.0);
+    }
+
+    #[test]
+    fn row_moves_left_and_keeps_only_whole_slots_before_the_limit() {
+        let r = Row::new(1280.0, 4, false, 650.0);
+        assert_eq!(r.x0(), 474.0);
+        assert_eq!(r.at(649.0), Some(3));
+        assert_eq!(r.at(650.0), None);
+        let r = Row::new(1280.0, 4, true, 134.0);
+        assert_eq!(r.buttons, 3);
+        assert_eq!(r.slot_rect(2).2, 134.0);
+        assert_eq!(Row::new(1280.0, 4, false, 40.0).buttons, 0);
+    }
+
+    #[test]
     fn row_is_centered_and_hit_tested() {
-        let r = Row { width: 1280.0, buttons: 4, left: false };
+        let r = Row::new(1280.0, 4, false, 1280.0);
         assert_eq!(r.x0(), 552.0);
         assert_eq!(r.cx(0), 574.0);
         assert_eq!(r.at(551.0), None);
@@ -120,7 +206,7 @@ mod tests {
 
     #[test]
     fn row_left_aligned() {
-        let r = Row { width: 1280.0, buttons: 4, left: true };
+        let r = Row::new(1280.0, 4, true, 1280.0);
         assert_eq!(r.x0(), LEFT_MARGIN);
         assert_eq!(r.at(LEFT_MARGIN + 1.0), Some(0));
     }
