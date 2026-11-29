@@ -302,7 +302,7 @@ fn create(class: &HSTRING) -> windows_core::Result<()> {
             (EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE),
             (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
         ] {
-            let h = SetWinEventHook(a, b, None, Some(on_winevent), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+            let h = SetWinEventHook(a, b, None, Some(on_winevent), 0, 0, WINEVENT_OUTOFCONTEXT);
             if !h.is_invalid() {
                 hooks.push(h);
             }
@@ -522,6 +522,10 @@ unsafe extern "system" fn on_winevent(_: HWINEVENTHOOK, event: u32, hwnd: HWND, 
     }
     // A foreground window can enter or leave fullscreen without changing activation.
     if event == EVENT_OBJECT_LOCATIONCHANGE && hwnd != unsafe { GetForegroundWindow() } {
+        return;
+    }
+    // The Files frame is in our process and needs the same lifecycle events as other apps.
+    if tasks::is_internal(hwnd) {
         return;
     }
     // SAFETY: posts to our own window; handled in order with the shell hook messages.
@@ -991,7 +995,7 @@ impl Bar {
             Action::Activate(h) => self.effects.push(Effect::Activate(HWND(h as _))),
             Action::Minimize(h) => self.effects.push(Effect::Minimize(HWND(h as _))),
             Action::Launch => {
-                let explorer = g.key == "microsoft.windows.explorer" || g.key.ends_with("\\explorer.exe")
+                let explorer = g.key == crate::task_windows::EXPLORER_KEY || g.key.ends_with("\\explorer.exe")
                     || pin.is_some_and(|pin| pin.file_explorer);
                 if explorer {
                     // Starting explorer.exe would make it the shell: File Explorer is our Files part.
