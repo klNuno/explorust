@@ -8,8 +8,14 @@ pub struct Pin<T> {
 
 pub enum Focus {
     Start,
-    App { key: String, source: Option<usize> },
-    ReloadingApp(Option<String>),
+    App {
+        key: String,
+        source: Option<usize>,
+    },
+    ReloadingApp {
+        key: Option<String>,
+        pidl: Option<Vec<u8>>,
+    },
 }
 
 impl Focus {
@@ -24,37 +30,81 @@ impl Focus {
         }
     }
 
-    pub fn slot<T>(&self, groups: &[Group], pins: &[Pin<T>]) -> Option<usize> {
-        let (key, source) = match self {
+    pub fn slot<T>(&self, groups: &[Group], pins: &[Pin<T>], pidls: &[Vec<u8>]) -> Option<usize> {
+        let key = match self {
             Self::Start => return Some(0),
-            Self::App { key, source } => (key, *source),
-            Self::ReloadingApp(key) => (key.as_ref()?, None),
+            Self::App { key, .. } => Some(key),
+            Self::ReloadingApp { key, .. } => key.as_ref(),
         };
-        source
-            .and_then(|source| {
-                groups
-                    .iter()
-                    .position(|g| g.pin.is_some_and(|p| pins[p].source == Some(source)))
-            })
-            .or_else(|| groups.iter().position(|g| g.key == *key))
+        groups
+            .iter()
+            .position(|g| g.pin.is_some_and(|p| self.matches_pin(&pins[p], pidls)))
+            .or_else(|| key.and_then(|key| groups.iter().position(|g| g.key == *key)))
             .map(|i| i + 1)
     }
 
-    pub fn reconcile<T>(focus: &mut Option<Self>, groups: &[Group], pins: &[Pin<T>]) {
-        if let Some(slot) = focus.as_ref().and_then(|focus| focus.slot(groups, pins)) {
+    fn matches_pin<T>(&self, pin: &Pin<T>, pidls: &[Vec<u8>]) -> bool {
+        let Some(source) = pin.source else {
+            return false;
+        };
+        match self {
+            Self::App { source: old, .. } => *old == Some(source),
+            Self::ReloadingApp { pidl, .. } => {
+                pin.item.is_some()
+                    && pidl
+                        .as_ref()
+                        .is_some_and(|pidl| pidls.get(source) == Some(pidl))
+            }
+            Self::Start => false,
+        }
+    }
+
+    pub fn reconcile<T>(
+        focus: &mut Option<Self>,
+        groups: &[Group],
+        pins: &[Pin<T>],
+        pidls: &[Vec<u8>],
+    ) {
+        let Some(selected) = focus.as_ref() else {
+            return;
+        };
+        if let Some(slot) = selected.slot(groups, pins, pidls) {
+            if let Self::ReloadingApp {
+                pidl: Some(pidl), ..
+            } = selected
+                && pidls.contains(pidl)
+                && !groups[slot - 1]
+                    .pin
+                    .is_some_and(|p| selected.matches_pin(&pins[p], pidls))
+            {
+                // A running group matched the key while the same native record is still resolving.
+                return;
+            }
             // Refresh the key as well as the slot when a pin learns its app identity.
             *focus = Some(Self::at(slot, groups, pins));
-        } else if !matches!(focus, Some(Self::ReloadingApp(_))) {
+        } else if !matches!(focus, Some(Self::ReloadingApp { .. })) {
             *focus = None;
         }
     }
 }
 
-pub fn replace_native<T>(pins: &mut Vec<Pin<T>>, focus: &mut Option<Focus>, count: usize) {
-    if let Some(Focus::App { key, source: Some(_) }) = focus {
+pub fn replace_native<T>(
+    pins: &mut Vec<Pin<T>>,
+    focus: &mut Option<Focus>,
+    previous: &[Vec<u8>],
+    count: usize,
+) {
+    if let Some(Focus::App {
+        key,
+        source: Some(source),
+    }) = focus
+    {
         // The incoming list can reuse the same slot for a different app.
         let key = (!key.starts_with('\0')).then(|| std::mem::take(key));
-        *focus = Some(Focus::ReloadingApp(key));
+        *focus = Some(Focus::ReloadingApp {
+            key,
+            pidl: previous.get(*source).cloned(),
+        });
     }
     pins.retain(|pin| pin.source.is_none());
     pins.splice(..0, placeholders(count));
@@ -126,6 +176,41 @@ mod tests {
     use crate::model::Model;
 
     #[test]
+    fn focus_follows_the_same_pidl_after_its_key_changes() {
+        let previous = [vec![1], vec![2]];
+        let current = [vec![2], vec![1]];
+        let mut pins = placeholders(2);
+        let mut model = Model::default();
+        resolve(&mut pins, 0, Some((r"c:\pins\app.lnk".into(), ())));
+        resolve(&mut pins, 1, Some(("notes".into(), ())));
+        model.pins = pins.iter().map(|pin| pin.key.clone()).collect();
+        let mut focus = Some(Focus::at(1, &model.groups(), &pins));
+
+        replace_native(&mut pins, &mut focus, &previous, current.len());
+        resolve(&mut pins, 0, Some(("notes".into(), ())));
+        model.pins = pins.iter().map(|pin| pin.key.clone()).collect();
+        Focus::reconcile(&mut focus, &model.groups(), &pins, &current);
+        assert_eq!(
+            focus
+                .as_ref()
+                .unwrap()
+                .slot(&model.groups(), &pins, &current),
+            None
+        );
+
+        resolve(&mut pins, 1, Some(("vendor.app".into(), ())));
+        model.pins = pins.iter().map(|pin| pin.key.clone()).collect();
+        Focus::reconcile(&mut focus, &model.groups(), &pins, &current);
+        assert_eq!(
+            focus
+                .as_ref()
+                .unwrap()
+                .slot(&model.groups(), &pins, &current),
+            Some(2)
+        );
+    }
+
+    #[test]
     fn reloading_pins_keeps_focus_on_the_same_app() {
         let mut pins = placeholders(3);
         let mut model = Model::default();
@@ -135,20 +220,24 @@ mod tests {
         model.pins = pins.iter().map(|pin| pin.key.clone()).collect();
         let mut focus = Some(Focus::at(2, &model.groups(), &pins));
 
-        replace_native(&mut pins, &mut focus, 2);
+        replace_native(&mut pins, &mut focus, &[], 2);
         resolve(&mut pins, 1, Some(("notes".into(), ())));
         model.pins = pins.iter().map(|pin| pin.key.clone()).collect();
-        Focus::reconcile(&mut focus, &model.groups(), &pins);
+        Focus::reconcile(&mut focus, &model.groups(), &pins, &[]);
         assert_eq!(
-            focus.as_ref().and_then(|f| f.slot(&model.groups(), &pins)),
+            focus
+                .as_ref()
+                .and_then(|f| f.slot(&model.groups(), &pins, &[])),
             None
         );
 
         resolve(&mut pins, 0, Some(("calculator".into(), ())));
         model.pins = pins.iter().map(|pin| pin.key.clone()).collect();
-        Focus::reconcile(&mut focus, &model.groups(), &pins);
+        Focus::reconcile(&mut focus, &model.groups(), &pins, &[]);
         assert_eq!(
-            focus.as_ref().and_then(|f| f.slot(&model.groups(), &pins)),
+            focus
+                .as_ref()
+                .and_then(|f| f.slot(&model.groups(), &pins, &[])),
             Some(1)
         );
     }
@@ -164,9 +253,9 @@ mod tests {
 
         assert!(resolve(&mut pins, 0, None));
         model.pins.clear();
-        assert_eq!(focus.slot(&model.groups(), &pins), Some(1));
+        assert_eq!(focus.slot(&model.groups(), &pins, &[]), Some(1));
         model.remove(10);
-        assert_eq!(focus.slot(&model.groups(), &pins), None);
+        assert_eq!(focus.slot(&model.groups(), &pins, &[]), None);
     }
 
     #[test]
@@ -179,7 +268,7 @@ mod tests {
         assert!(resolve(&mut pins, 0, None));
         assert!(resolve(&mut pins, 1, Some(("calculator".into(), ()))));
         model.pins = pins.iter().map(|pin| pin.key.clone()).collect();
-        assert_eq!(focus.slot(&model.groups(), &pins), Some(1));
+        assert_eq!(focus.slot(&model.groups(), &pins, &[]), Some(1));
     }
 
     #[test]

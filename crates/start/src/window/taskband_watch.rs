@@ -1,6 +1,6 @@
 //! Waits for the persistent pin change caused by a native AppsFolder action.
 
-use shelldata::items;
+use shelldata::{items, taskband};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HANDLE, LPARAM, WAIT_OBJECT_0, WPARAM};
@@ -9,7 +9,9 @@ use windows::Win32::System::Registry::{
     RegCloseKey, RegNotifyChangeKeyValue, RegOpenKeyExW,
 };
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
-use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    PostMessageW, SMTO_ABORTIFHUNG, SMTO_BLOCK, SendMessageTimeoutW,
+};
 use windows_core::{PCWSTR, w};
 
 struct Key(isize);
@@ -76,14 +78,28 @@ impl Notify {
 
 pub(super) struct Watch {
     notify: Option<Notify>,
-    before: Vec<u8>,
+    before: Option<Vec<Vec<u8>>>,
 }
 
 impl Watch {
-    pub(super) fn arm() -> Self {
+    pub(super) fn arm(pinning: bool) -> Self {
+        if pinning && let Some(hwnd) = bus::target(bus::Owner::Taskbar) {
+            // SAFETY: the synchronous message carries no pointers. The taskbar reads only Favorites.
+            let _ = unsafe {
+                SendMessageTimeoutW(
+                    hwnd,
+                    bus::MSG_TASKBAR_BEFORE_PIN,
+                    WPARAM(0),
+                    LPARAM(0),
+                    SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                    200,
+                    None,
+                )
+            };
+        }
         Self {
             notify: Notify::open(),
-            before: items::taskband_blob(),
+            before: snapshot(),
         }
     }
 
@@ -93,7 +109,9 @@ impl Watch {
             .spawn(move || {
                 let until = Instant::now() + Duration::from_secs(6);
                 loop {
-                    if items::taskband_blob() != self.before {
+                    if let Some(pins) = snapshot()
+                        && Some(&pins) != self.before.as_ref()
+                    {
                         if let Some(hwnd) = bus::target(bus::Owner::Taskbar) {
                             // SAFETY: asks our taskbar to reread the native pin list.
                             let _ = unsafe {
@@ -117,4 +135,8 @@ impl Watch {
                 }
             });
     }
+}
+
+fn snapshot() -> Option<Vec<Vec<u8>>> {
+    taskband::pin_snapshot(&items::read_taskband_blob().ok()?)
 }

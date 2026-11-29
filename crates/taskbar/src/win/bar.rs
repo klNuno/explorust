@@ -662,22 +662,20 @@ impl Bar {
         let n = self.groups.len() + 1;
         self.hover_v.resize(n, 0.0);
         self.press_v.resize(n, 0.0);
-        pins::Focus::reconcile(&mut self.focus, &self.groups, &self.pins);
+        pins::Focus::reconcile(&mut self.focus, &self.groups, &self.pins, self.native_pins.pidls());
         self.load_icons();
     }
 
     fn focus_slot(&self) -> Option<usize> {
-        self.focus.as_ref()?.slot(&self.groups, &self.pins)
+        self.focus.as_ref()?.slot(&self.groups, &self.pins, self.native_pins.pidls())
     }
 
     fn reload_native_pins(&mut self) {
-        // A fresh inbox retires any late icon or identity updates from the previous snapshot.
-        self.pin_inbox = pin_worker::Inbox::default();
         pin_worker::start(self.hwnd, (G::ICON * self.scale()).round() as i32, &self.pin_inbox);
     }
 
     fn receive_pins(&mut self) {
-        let updates = std::mem::take(&mut *self.pin_inbox.lock().unwrap());
+        let updates = self.pin_inbox.lock().unwrap().take();
         if updates.is_empty() {
             return;
         }
@@ -686,7 +684,7 @@ impl Bar {
         for update in updates {
             match update {
                 Update::Slots(pidls) => {
-                    pins::replace_native(&mut self.pins, &mut self.focus, pidls.len());
+                    pins::replace_native(&mut self.pins, &mut self.focus, self.native_pins.pidls(), pidls.len());
                     self.native_pins.replace(pidls);
                     changed = true;
                 }
@@ -1541,6 +1539,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 }
 
 fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+    if msg == bus::MSG_TASKBAR_BEFORE_PIN {
+        with_bar(|b| {
+            // Capture any native removal before the next action can put its PIDL back.
+            if let Some(pidls) = pin_worker::read_snapshot() {
+                b.native_pins.observe(&pidls);
+            }
+        })?;
+        return Some(LRESULT(0));
+    }
     if msg == bus::MSG_TASKBAR_PINS_CHANGED {
         with_bar(|b| b.reload_native_pins())?;
         return Some(LRESULT(0));

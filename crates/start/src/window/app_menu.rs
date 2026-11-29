@@ -59,7 +59,7 @@ pub(super) fn show(hit: Hit, x: f32, y: f32) {
     if let Some(menu) = native
         && let Some(&(_, action)) = menu.actions.iter().find(|(command, _)| *command == id)
     {
-        let watch = Watch::arm();
+        let watch = Watch::arm(action == Action::PinTaskbar);
         match invoke(&menu.context, hwnd, id) {
             Ok(()) => {
                 log::line(&format!("start app action {action:?}: {app}"));

@@ -16,6 +16,8 @@ pub mod model;
 mod native_pins;
 #[cfg(any(target_os = "windows", test))]
 mod pins;
+#[cfg(any(target_os = "windows", test))]
+mod pin_updates;
 pub mod right;
 pub mod settings;
 pub mod taskband;

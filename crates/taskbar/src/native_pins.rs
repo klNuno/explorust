@@ -8,9 +8,17 @@ pub struct NativePins {
 
 impl NativePins {
     pub fn replace(&mut self, pidls: Vec<Vec<u8>>) {
+        self.observe(&pidls);
+        self.pidls = pidls;
+    }
+
+    pub fn pidls(&self) -> &[Vec<u8>] {
+        &self.pidls
+    }
+
+    pub fn observe(&mut self, pidls: &[Vec<u8>]) {
         // A missing native record ends the session override, even before identities resolve.
         self.hidden.retain(|_, pidl| pidls.contains(pidl));
-        self.pidls = pidls;
     }
 
     pub fn hide(&mut self, source: usize, key: String) {
@@ -48,6 +56,7 @@ mod tests {
         native.hide(1, "calculator".into());
 
         native.replace(vec![notes, calculator.clone(), edge.clone()]);
+        assert_eq!(native.pidls()[2], edge);
         assert!(!native.hides(0, "notes"));
         assert!(native.hides(2, "\0pin2"));
         assert!(native.hides(2, "edge"));
