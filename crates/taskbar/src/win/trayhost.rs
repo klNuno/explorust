@@ -53,7 +53,7 @@ impl TrayHost {
         };
         let promoted = self.is_promoted(n.hwnd);
         let change = self.tray.apply(&n, promoted);
-        if let Some(skipped) = self.modify_log.admit(&n, self.started.elapsed().as_millis() as u64) {
+        if let Some(skipped) = self.modify_log.admit(&n, change, self.started.elapsed().as_millis() as u64) {
             log_call(&n, change, promoted, data.len(), skipped);
         }
         if n.flags & tray::NIF_INFO != 0 && !(n.info.is_empty() && n.info_title.is_empty()) {
@@ -77,7 +77,9 @@ impl TrayHost {
     /// Drops icons whose window died without NIM_DELETE; true when one went.
     pub fn prune(&mut self) -> bool {
         // SAFETY: IsWindow only checks a handle.
-        self.tray.retain(|h| unsafe { IsWindow(Some(HWND(h as _))) }.as_bool())
+        let alive = |h: isize| unsafe { IsWindow(Some(HWND(h as _))) }.as_bool();
+        self.modify_log.retain(alive);
+        self.tray.retain(alive)
     }
 }
 
