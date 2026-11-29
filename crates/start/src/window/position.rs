@@ -12,8 +12,10 @@ use windows::Win32::UI::HiDpi::{
     SetThreadDpiAwarenessContext,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, PostMessageW, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos, WM_APP,
+    CreateWindowExW, DestroyWindow, GetCursorPos, PostMessageW, SWP_NOACTIVATE, SWP_NOZORDER,
+    SetWindowPos, WINDOW_EX_STYLE, WM_APP, WS_POPUP,
 };
+use windows_core::w;
 
 pub(super) const WM_RESCALE: u32 = WM_APP + 5;
 
@@ -53,8 +55,25 @@ fn bounds(monitor: RECT, scale: f32) -> Bounds {
     Bounds { x, y, w, h, scale }
 }
 
+fn monitor_scale(rect: RECT, fallback: f32) -> f32 {
+    let x = rect.left + (rect.right - rect.left) / 2;
+    let y = rect.top + (rect.bottom - rect.top) / 2;
+    // The resident HWND can retain its old DPI after a display scale change. A new, invisible
+    // per-monitor-aware HWND takes the effective DPI of its monitor at creation.
+    // SAFETY: creates and destroys a private window on the Start thread.
+    unsafe {
+        let Ok(probe) = CreateWindowExW(
+            WINDOW_EX_STYLE(0), w!("STATIC"), w!(""), WS_POPUP, x, y, 1, 1,
+            None, None, None, None,
+        ) else { return fallback };
+        let scale = window_scale(probe, fallback);
+        let _ = DestroyWindow(probe);
+        scale
+    }
+}
+
 pub(super) fn prepare_open(hwnd: HWND) -> Option<Bounds> {
-    // SAFETY: queries monitor geometry and moves our still-cloaked window.
+    // SAFETY: queries monitor geometry and the current pointer position.
     unsafe {
         let current = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
         let mut pt = POINT::default();
@@ -64,16 +83,8 @@ pub(super) fn prepare_open(hwnd: HWND) -> Option<Bounds> {
             current
         };
         let rect = monitor_rect(target)?;
-        if target != current {
-            // A point at the centre is wholly on the destination, even when the old window
-            // would overlap another monitor. Windows updates this HWND's DPI synchronously.
-            let mid_x = rect.left + (rect.right - rect.left) / 2;
-            let mid_y = rect.top + (rect.bottom - rect.top) / 2;
-            SetWindowPos(hwnd, None, mid_x, mid_y, 1, 1, SWP_NOACTIVATE | SWP_NOZORDER)
-                .map_err(|e| log::line(&format!("start move to monitor: {e}"))).ok()?;
-        }
         let current_scale = with(|s| s.scale)?;
-        Some(bounds(rect, window_scale(hwnd, current_scale)))
+        Some(bounds(rect, monitor_scale(rect, current_scale)))
     }
 }
 
@@ -85,8 +96,9 @@ pub(super) fn queue_rescale(hwnd: HWND) {
 pub(super) fn rescale(hwnd: HWND) {
     // SAFETY: queries the monitor that now contains this window.
     let Some(rect) = monitor_rect(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) }) else { return };
+    let Some(current_scale) = with(|s| s.scale) else { return };
+    let scale = monitor_scale(rect, current_scale);
     let Some(new) = with(|s| {
-        let scale = window_scale(hwnd, s.scale);
         if !s.shown || scale == s.scale {
             return None;
         }
