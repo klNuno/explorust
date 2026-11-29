@@ -10,6 +10,26 @@ pub enum Focus {
     NewDesktop,
 }
 
+pub enum FocusTarget<W, D> {
+    Window(W),
+    Desktop(D),
+    NewDesktop,
+}
+
+impl Focus {
+    pub fn target<W, D>(
+        self,
+        window_at: impl FnOnce(usize) -> Option<W>,
+        desktop_at: impl FnOnce(usize) -> Option<D>,
+    ) -> Option<FocusTarget<W, D>> {
+        match self {
+            Self::Window(i) => window_at(i).map(FocusTarget::Window),
+            Self::Desktop(i) => desktop_at(i).map(FocusTarget::Desktop),
+            Self::NewDesktop => Some(FocusTarget::NewDesktop),
+        }
+    }
+}
+
 pub struct Navigation<'a> {
     pub windows: &'a Layout,
     pub strip: &'a Strip,
@@ -18,6 +38,21 @@ pub struct Navigation<'a> {
 }
 
 impl Navigation<'_> {
+    pub fn after_rebuild<W: Eq, D: Eq>(
+        &self,
+        target: Option<FocusTarget<W, D>>,
+        mut windows: impl Iterator<Item = W>,
+        mut desktops: impl Iterator<Item = D>,
+    ) -> Focus {
+        let focus = match target {
+            Some(FocusTarget::Window(id)) => windows.position(|h| h == id).map(Focus::Window),
+            Some(FocusTarget::Desktop(id)) => desktops.position(|d| d == id).map(Focus::Desktop),
+            Some(FocusTarget::NewDesktop) => Some(Focus::NewDesktop),
+            None => None,
+        };
+        focus.filter(|&focus| self.valid(focus)).unwrap_or_else(|| self.initial())
+    }
+
     pub fn initial(&self) -> Focus {
         if self.windows.tiles.is_empty() { self.current_desktop() } else { Focus::Window(0) }
     }
@@ -122,5 +157,34 @@ mod tests {
         assert_eq!(nav.arrow(Focus::Desktop(1), 1, 0), Focus::NewDesktop);
         nav.can_create = false;
         assert_eq!(nav.arrow(Focus::Desktop(1), 1, 0), Focus::Desktop(1));
+    }
+
+    #[test]
+    fn refresh_keeps_the_focused_window_and_desktop_by_identity() {
+        let w = windows(&[1.6, 1.6], 1280.0, 800.0);
+        let strip = strip(2, 1280.0, 800.0);
+        let nav = Navigation { windows: &w, strip: &strip, current: 0, can_create: true };
+        let old_windows = ['A', 'B', 'C'];
+        let old_desktops = [0, 1, 2];
+        let target = |focus: Focus| focus.target(
+            |i| old_windows.get(i).copied(),
+            |i| old_desktops.get(i).copied(),
+        );
+        assert_eq!(
+            nav.after_rebuild(target(Focus::Window(1)), ['B', 'C'].into_iter(), 1..=2),
+            Focus::Window(0),
+        );
+        assert_eq!(
+            nav.after_rebuild(target(Focus::Desktop(1)), ['B', 'C'].into_iter(), 1..=2),
+            Focus::Desktop(0),
+        );
+        assert_eq!(
+            nav.after_rebuild(target(Focus::Window(0)), ['B', 'C'].into_iter(), 1..=2),
+            nav.initial(),
+        );
+        assert_eq!(
+            nav.after_rebuild(target(Focus::NewDesktop), ['B', 'C'].into_iter(), 1..=2),
+            Focus::NewDesktop,
+        );
     }
 }

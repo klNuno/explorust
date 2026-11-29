@@ -208,6 +208,10 @@ impl Tv {
 
     /// Lists the windows, reads the desktops, lays out and registers every thumbnail.
     fn build(&mut self) {
+        let target = self.focus.target(
+            |i| self.entries.get(i).map(|e| e.hwnd),
+            |i| self.desk_ids.get(i).copied(),
+        );
         self.unregister();
         self.entries = wl::snapshot(self.hwnd);
         self.icons.retain(|key, _| self.entries.iter().any(|entry| entry.key == *key));
@@ -232,9 +236,11 @@ impl Tv {
         let mh = (self.mon.bottom - self.mon.top) as f32 / s;
         self.layout = TL::windows(&aspects, mw, mh);
         self.strip = TL::strip(self.desk_names.len(), mw, mh);
-        if !self.navigation().valid(self.focus) {
-            self.focus = self.navigation().initial();
-        }
+        self.focus = self.navigation().after_rebuild(
+            target,
+            self.entries.iter().map(|e| e.hwnd),
+            self.desk_ids.iter().copied(),
+        );
         for (t, id) in self.layout.tiles.iter().zip(&self.thumbs) {
             thumb(*id, &t.thumb, s, false, 255);
         }
