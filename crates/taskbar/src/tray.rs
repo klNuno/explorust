@@ -131,6 +131,10 @@ impl ModifyLog {
             }
             Change::Done(_) | Change::Failed => return Some(0),
         }
+        if let Some((hwnd, _, _)) = self.last.get_mut(&key) {
+            // A GUID icon can move to another window: follow it, as `Tray` does.
+            *hwnd = n.hwnd;
+        }
         match self.last.get_mut(&key) {
             Some((_, at, skipped)) if now_ms.saturating_sub(*at) < Self::QUIET_MS => {
                 *skipped += 1;
@@ -449,6 +453,19 @@ mod tests {
         assert_eq!(log.admit(&add, Change::Failed, 10), Some(0));
         assert_eq!(log.admit(&modify, Change::Modified(0), 20), None);
         log.retain(|hwnd| hwnd != 7);
+        assert!(log.last.is_empty());
+    }
+
+    #[test]
+    fn a_guid_icon_keeps_its_quota_when_it_moves_to_another_window() {
+        let at_7 = Notify { msg: NIM_MODIFY, hwnd: 7, guid: Some([1; 16]), ..Default::default() };
+        let at_8 = Notify { hwnd: 8, ..at_7.clone() };
+        let mut log = ModifyLog::default();
+        assert_eq!(log.admit(&at_7, Change::Modified(0), 0), Some(0));
+        assert_eq!(log.admit(&at_8, Change::Modified(0), 10), None);
+        log.retain(|hwnd| hwnd != 7);
+        assert_eq!(log.admit(&at_8, Change::Modified(0), 20), None);
+        log.retain(|hwnd| hwnd != 8);
         assert!(log.last.is_empty());
     }
 
