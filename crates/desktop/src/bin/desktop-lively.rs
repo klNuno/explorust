@@ -4,7 +4,10 @@
 //! `desktop-lively [progman|workerw] [secs] [RRGGBB] [gdi|flip|composition]`: `progman` is Lively's
 //! default on the raised desktop (just under SHELLDLL_DefView), `workerw` its "WorkerW parent"
 //! setting. The GPU modes use the window styles of Wallpaper Engine's video renderer and a DXGI
-//! swap chain, presented to the HWND or via DirectComposition. Logs go to `desktop-lively.log`.
+//! swap chain, presented to the HWND or via DirectComposition. `wpe` is `flip` over the left half
+//! of the screen, then the two writes Wallpaper Engine made on the owner's PC once attached: the
+//! WorkerW's extended style set to 0x080000A0 (no WS_EX_LAYERED) and the DefView's layered
+//! attributes set to alpha 255. Logs go to `desktop-lively.log`.
 
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
@@ -181,7 +184,7 @@ mod win {
                 log.push("FAIL: no DefView or WorkerW".into());
                 return;
             };
-            if matches!(render, "flip" | "composition") {
+            if matches!(render, "flip" | "composition" | "wpe") {
                 let parent = if mode == "workerw" { workerw } else { progman };
                 let after = (parent == progman).then_some(defview);
                 if let Err(error) = run_gpu(progman, parent, after, secs, rgb, render, log) {
@@ -291,7 +294,9 @@ mod win {
             if RegisterClassExW(&wc) == 0 {
                 return Err(windows_core::Error::from_thread());
             }
-            let (width, height) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+            let wpe = render == "wpe";
+            let (screen_w, height) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+            let width = if wpe { screen_w / 2 } else { screen_w };
             let mut bounds = [POINT::default(), POINT { x: width, y: height }];
             MapWindowPoints(None, Some(parent), &mut bounds);
             let hwnd = CreateWindowExW(
@@ -322,7 +327,15 @@ mod win {
                 describe(progman, 0, log);
                 let first = renderer.present()?;
                 log.push(format!("{render} present {:#010x}; expect #{rgb:06X} at {},{}", first.0, width / 2, height / 2));
+                if wpe {
+                    let defview = FindWindowExW(Some(progman), None, w!("SHELLDLL_DefView"), None)?;
+                    SetWindowLongPtrW(parent, GWL_EXSTYLE, 0x0800_00A0);
+                    let _ = SetLayeredWindowAttributes(defview, COLORREF(0), 255, LWA_ALPHA);
+                    log.push("wpe: WorkerW extended style 0x080000A0, DefView alpha 255".into());
+                    describe(progman, 0, log);
+                }
                 flush(log);
+                let mut described = !wpe;
                 let end = Instant::now() + Duration::from_secs(secs);
                 let mut msg = MSG::default();
                 while Instant::now() < end {
@@ -332,6 +345,12 @@ mod win {
                     }
                     let _ = renderer.present()?;
                     std::thread::sleep(Duration::from_millis(30));
+                    if !described && end - Instant::now() < Duration::from_secs(secs.saturating_sub(3)) {
+                        described = true;
+                        log.push("wpe: tree 3 s later".into());
+                        describe(progman, 0, log);
+                        flush(log);
+                    }
                 }
                 Ok(())
             })();

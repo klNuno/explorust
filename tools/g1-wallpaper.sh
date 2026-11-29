@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Run under tools/g1-locked.sh from the checkout with a built desktop-lively.exe.
-# Usage: tools/g1-wallpaper.sh <capture-name> <workerw|progman> [flip|composition|gdi]
+# Usage: tools/g1-wallpaper.sh <capture-name> <workerw|progman> [flip|composition|gdi|wpe]
+# `wpe` covers the left half of the primary display, then rewrites the WorkerW's style and the
+# DefView's layer like Wallpaper Engine does; the shell must put both back within a second.
 set -euo pipefail
 
 name=$1
@@ -13,7 +15,7 @@ capture="$PWD/captures/$name.png"
 exe='target/x86_64-pc-windows-gnu/release/desktop-lively.exe'
 
 case "$parent/$render" in
-    workerw/flip|progman/flip|workerw/composition|progman/composition|workerw/gdi|progman/gdi) ;;
+    workerw/flip|progman/flip|workerw/wpe|workerw/composition|progman/composition|workerw/gdi|progman/gdi) ;;
     *) echo "Invalid wallpaper probe mode: $parent/$render" >&2; exit 2 ;;
 esac
 
@@ -59,6 +61,13 @@ if [[ $status != 0 ]] || rg -q '^FAIL:' "$log" || ! rg -q 'parented to' "$log"; 
     exit 2
 fi
 
+if [[ $render == wpe ]]; then
+    sleep 4
+    out=$(guest "Get-Content '$guest_dir\desktop-lively.log'")
+    log=$(awk '/^log: / {print $2}' <<< "$out")
+    echo "--- log 4 s after the writes"
+    sed -n '/^wpe: tree 3 s later/,$p' "$log"
+fi
 timeout 60 os win shot g1 --out "$capture"
 python3 - "$capture" "$color" "$render" "$log" <<'PY'
 from pathlib import Path
@@ -71,6 +80,8 @@ capture, expected, render, log = sys.argv[1:]
 with open(capture, "rb") as png:
     width, height = struct.unpack(">II", png.read(24)[16:24])
 x, y = width // 2, height // 2
+if render == "wpe":
+    x = width // 4
 if render != "gdi":
     match = re.search(rf"{render} present 0x[0-9a-f]+; expect #[0-9A-F]+ at (\d+),(\d+)", Path(log).read_text())
     if not match or tuple(map(int, match.groups())) != (x, y):
@@ -83,6 +94,12 @@ pixel = subprocess.check_output([
     "-pix_fmt", "rgb24", "-c:v", "rawvideo", "-threads", "1", "-f", "rawvideo", "-",
 ])
 actual = pixel.hex().upper()
+if render == "wpe":
+    right = subprocess.check_output([
+        "ffmpeg", "-v", "error", "-i", capture, "-vf", f"format=rgb24,crop=1:1:{3 * width // 4}:{y}:exact=1",
+        "-frames:v", "1", "-pix_fmt", "rgb24", "-c:v", "rawvideo", "-f", "rawvideo", "-",
+    ]).hex().upper()
+    print(f"right half pixel ({3 * width // 4},{y}): #{right}")
 visible = actual == expected
 print(f"{'PASS' if visible else 'FAIL'} {render} pixel ({x},{y}): #{actual}, expected #{expected}")
 sys.exit(0 if visible else 1)
