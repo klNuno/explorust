@@ -3,7 +3,7 @@
 //! and the history of the places it showed.
 
 use crate::history::{History, Move};
-use crate::view_mode::{self, Carry};
+use crate::view_mode;
 use crate::win::{frame, log};
 use crate::win::shell::{self, Pidl};
 use std::cell::{Cell, RefCell};
@@ -44,12 +44,11 @@ struct Events {
     search_active: Rc<Cell<bool>>,
     started: Cell<Option<Instant>>,
     this_pc: Option<Pidl>,
-    carry: RefCell<Carry>,
 }
 
 impl Events {
-    /// Sets the new view's mode before it shows its items: tiles on This PC, and the mode the
-    /// browser had before This PC on the next folder (`view_mode`). Search results keep theirs.
+    /// Sets the new view's mode before it shows its items: tiles on This PC (`view_mode`).
+    /// Search results keep theirs.
     fn choose_mode(&self, view: &IShellView) {
         if self.results.is_some() {
             return;
@@ -63,7 +62,7 @@ impl Events {
             return;
         }
         let current = view_mode::Mode { view: mode.0, icon_size: size };
-        if let Some(next) = self.carry.borrow_mut().view_created(this_pc, current) {
+        if let Some(next) = view_mode::for_new_view(this_pc, current) {
             log::line(&format!("browser {}: view mode {current:?} -> {next:?}", self.id));
             let _ = unsafe { folder_view.SetViewModeAndIconSize(FOLDERVIEWMODE(next.view), next.icon_size) };
         }
@@ -204,10 +203,12 @@ impl Browser {
             let eb: IExplorerBrowser = CoCreateInstance(&ExplorerBrowser, None, CLSCTX_INPROC_SERVER)?;
             let site: IServiceProvider = Site { hwnd, id, searching }.into();
             eb.SetOptions(EBO_SHOWFRAMES | EBO_NOBORDER | EBO_NOTRAVELLOG)?;
-            let fs = FOLDERSETTINGS { ViewMode: FVM_DETAILS.0 as u32, fFlags: FWF_NOWEBVIEW.0 as u32 };
+            // Column headers only in Details, as File Explorer shows them (none over tiles or icons).
+            let flags = FWF_NOWEBVIEW.0 | FWF_NOHEADERINALLVIEWS.0;
+            let fs = FOLDERSETTINGS { ViewMode: FVM_DETAILS.0 as u32, fFlags: flags as u32 };
             let events: IExplorerBrowserEvents = Events {
                 hwnd, id, results: results.clone(), search_active: search_active.clone(), started: Cell::new(None),
-                this_pc: shell::this_pc(), carry: RefCell::default(),
+                this_pc: shell::this_pc(),
             }.into();
             let mut browser = Self { eb, id, results, search_active, cookie: 0 };
             IUnknown_SetSite(&browser.eb, &site)?;
