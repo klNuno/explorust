@@ -203,7 +203,10 @@ pub fn open_start_folder(folder: StartFolder) -> Option<Pidl> {
     match folder {
         StartFolder::Home => home(),
         StartFolder::ThisPc => this_pc(),
-        StartFolder::Downloads => unsafe { SHGetKnownFolderIDList(&FOLDERID_Downloads, 0, None).ok().and_then(Pidl::take) }
+        // The known-folder ID list keeps the same Shell identity after redirection. Parse the
+        // current path to bind this view and its display name to the actual folder.
+        StartFolder::Downloads => unsafe { SHGetKnownFolderPath(&FOLDERID_Downloads, KF_FLAG_DEFAULT, None) }
+            .ok().map(take_str).and_then(|path| Pidl::parse(&path))
             .or_else(home),
     }
 }

@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
 use windows::Win32::Foundation::HWND;
-use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
+use windows::Win32::UI::Shell::ILIsEqual;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub enum Destination {
@@ -180,7 +180,7 @@ fn run(owner: Weak<Windows>, cmd: isize, window: Window, request: Option<Open>, 
     // A blocking provider can only delay its own window.
     let spare = window.spare_for.map(Destination::Start);
     let Some(destination) = request.as_ref().map(|request| &request.destination).or(spare.as_ref()) else { return };
-    let Some((place, selection, label)) = resolve(destination) else { return };
+    let Some((mut place, selection, label)) = resolve(destination) else { return };
     if window.inbox.closed() {
         return;
     }
@@ -211,7 +211,23 @@ fn run(owner: Weak<Windows>, cmd: isize, window: Window, request: Option<Open>, 
     let mut msg = MSG::default();
     loop {
         match jobs.next() {
-            Some(Job::Show(request)) => show(hwnd, &place, &label, &request, true),
+            Some(Job::Show(request)) => {
+                let Some((target, _, _)) = resolve(&request.destination) else { break };
+                // The Shell can consider two ID lists for the same known folder equal even
+                // after redirection. Compare the path the hidden browser actually completed.
+                let target_path = target.item().ok().and_then(|item| shell::fs_path(&item));
+                let prepared_path = frame::location(hwnd).and_then(|(path, _)| path);
+                if prepared_path == target_path && unsafe { ILIsEqual(place.as_ptr(), target.as_ptr()) }.as_bool() {
+                    show(hwnd, &target, &label, &request, true);
+                } else {
+                    if !frame::retarget_spare(hwnd, &target, request.requested) {
+                        break;
+                    }
+                    place = target;
+                    pending = Some(request);
+                    prepared = false;
+                }
+            }
             Some(Job::Close) => break,
             None => {}
         }
@@ -222,7 +238,7 @@ fn run(owner: Weak<Windows>, cmd: isize, window: Window, request: Option<Open>, 
                 frame::Preparation::Ready => {
                     prepared = true;
                     if let Some(request) = pending.take() {
-                        show(hwnd, &place, &label, &request, false);
+                        show(hwnd, &place, &label, &request, window.spare_for.is_some());
                     } else {
                         window.ready.store(true, Ordering::Release);
                         log::line(&format!("{label} spare prepared in {:.1} ms", start.elapsed().as_secs_f64() * 1000.0));
@@ -271,14 +287,10 @@ fn resolve(destination: &Destination) -> Option<(Pidl, Option<Pidl>, String)> {
 }
 
 fn show(hwnd: HWND, place: &Pidl, label: &str, request: &Open, prepared: bool) {
-    let before = request.requested.elapsed().as_secs_f64() * 1000.0;
-    frame::show(hwnd);
-    let _ = unsafe { DwmFlush() };
-    let composed = request.requested.elapsed().as_secs_f64() * 1000.0;
+    frame::show(hwnd, place);
+    let revealed = request.requested.elapsed().as_secs_f64() * 1000.0;
     let origin = if prepared { "prepared window" } else { "new window" };
     log::line(&format!(
-        "open {label}: composed by {composed:.1} ms after the command ({origin}, queued {} ms; \
-         before ShowWindow {before:.1})", request.queued_ms
+        "open {label}: revealed by {revealed:.1} ms after the command ({origin}, queued {} ms)", request.queued_ms
     ));
-    frame::announce(hwnd, place);
 }

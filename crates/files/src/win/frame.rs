@@ -297,6 +297,19 @@ pub enum Preparation {
     Failed,
 }
 
+/// Rebuild the initial tab while keeping its prepared frame hidden.
+pub fn retarget_spare(hwnd: HWND, place: &Pidl, requested: Instant) -> bool {
+    with(hwnd, |f| {
+        f.parked = true;
+        f.initial_view_themed = false;
+        f.opened = Some(requested);
+        f.tabs.clear();
+        f.icons.clear();
+        f.active = 0;
+        f.add_tab(place).is_ok()
+    }).unwrap_or(false)
+}
+
 /// The first navigation fills the caption, address bar and native items view while hidden.
 pub fn prepare(hwnd: HWND) -> Preparation {
     with(hwnd, |f| {
@@ -318,7 +331,10 @@ pub fn prepare(hwnd: HWND) -> Preparation {
 }
 
 /// Paint native children once the HWND is visible to User32, then reveal the composed tree.
-pub fn show(hwnd: HWND) {
+pub fn show(hwnd: HWND, place: &Pidl) {
+    // ShellWindows registration can pump messages. Finish it before exposing the window, so
+    // a taskbar request posted as it appears reaches the Files message loop.
+    let cookie = shellwindows::register(hwnd, place);
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOWNA);
         let _ = RedrawWindow(Some(hwnd), None, None, RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW | RDW_ALLCHILDREN);
@@ -327,6 +343,9 @@ pub fn show(hwnd: HWND) {
         let _ = windows::Win32::System::DataExchange::AddClipboardFormatListener(hwnd);
         let _ = SetForegroundWindow(hwnd);
     }
+    if with(hwnd, |f| f.sw_cookie = cookie).is_none() && let Some(cookie) = cookie {
+        shellwindows::revoke(cookie);
+    }
 }
 
 fn cloak(hwnd: HWND, hide: bool) {
@@ -334,13 +353,6 @@ fn cloak(hwnd: HWND, hide: bool) {
     if let Err(error) = unsafe { DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, (&value as *const i32).cast(), 4) } {
         log::line(&format!("Files window {:#x}, cloak {hide}: {error}", hwnd.0 as usize));
     }
-}
-
-/// Puts `hwnd` in the shell's window list, showing `place`.
-pub fn announce(hwnd: HWND, place: &Pidl) {
-    // Outside the frame's borrow: the cross-process call can let callers in.
-    let cookie = shellwindows::register(hwnd, place);
-    with(hwnd, |f| f.sw_cookie = cookie);
 }
 
 /// Selects `item` (absolute) once the active tab shows its folder.
