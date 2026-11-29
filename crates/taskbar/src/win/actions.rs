@@ -25,17 +25,37 @@ pub enum Launch {
     Command(String, &'static str),
 }
 
+pub struct LaunchClick {
+    pub slot: usize,
+    pub key: String,
+}
+
 /// Starts the app on a short-lived STA thread, so a slow shell verb never blocks the bar.
 pub fn launch(what: Launch) {
-    let _ = std::thread::Builder::new().name("taskbar-launch".into()).spawn(move || {
-        // SAFETY: COM for this thread only, released at its end.
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    launch_with_click(what, None);
+}
+
+pub fn launch_with_click(what: Launch, click: Option<LaunchClick>) {
+    let worker = std::thread::Builder::new().name("taskbar-launch".into()).spawn(move || {
+        // SAFETY: the shell calls and COM initialization are confined to this worker.
+        let ok = unsafe {
+            let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
             let ok = run_launch(&what);
-            log::line(&format!("launch {what:?}: {}", if ok { "ok" } else { "failed" }));
-            CoUninitialize();
+            if com.is_ok() {
+                CoUninitialize();
+            }
+            ok
+        };
+        let outcome = if ok { "ok" } else { "failed" };
+        if let Some(LaunchClick { slot, key }) = click {
+            log::line(&format!("click {slot} {key}: Launch {outcome}"));
+        } else {
+            log::line(&format!("launch {what:?}: {outcome}"));
         }
     });
+    if let Err(error) = worker {
+        log::line(&format!("could not start launch thread: {error}"));
+    }
 }
 
 unsafe fn run_launch(what: &Launch) -> bool {

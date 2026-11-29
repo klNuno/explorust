@@ -95,6 +95,12 @@ pub fn fade(v: &mut f32, target: f32, dt_ms: f32) -> bool {
     (*v - target).abs() > f32::EPSILON
 }
 
+/// Give even a click shorter than one frame a visible release animation.
+#[cfg(any(windows, test))]
+pub(crate) fn acknowledge_launch(press: &mut f32) {
+    *press = press.max(0.5);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -134,5 +140,21 @@ mod tests {
         assert_eq!(v, 1.0);
         assert!(!fade(&mut v, 0.0, 200.0));
         assert_eq!(v, 0.0);
+    }
+
+    #[test]
+    fn a_launch_between_frames_still_shows_the_button_press() {
+        let mut press = 0.0;
+        acknowledge_launch(&mut press);
+        assert!(fade(&mut press, 0.0, 16.0));
+        assert!(press > 0.0);
+        assert!(!fade(&mut press, 0.0, HOVER_OUT_MS));
+    }
+
+    #[test]
+    fn launch_keeps_an_already_visible_press() {
+        let mut press = 0.8;
+        acknowledge_launch(&mut press);
+        assert_eq!(press, 0.8);
     }
 }
