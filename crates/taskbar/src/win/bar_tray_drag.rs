@@ -4,9 +4,11 @@ use crate::right::{Hit, TRAY_SLOT};
 use crate::win::{context, scene::TrayDragView, tray_settings::Registration};
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON, VK_RBUTTON,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetWindowRect, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    GetCursorPos, GetSystemMetrics, GetWindowRect, SM_SWAPBUTTON, WM_LBUTTONDOWN, WM_LBUTTONUP,
 };
 
 pub(super) struct TrayDrag {
@@ -59,13 +61,13 @@ impl Bar {
             return false;
         }
         if let Some(point) = screen_point(hwnd, lp) {
-            self.update_tray_drag(point);
+            self.update_tray_drag(point, false);
             self.paint();
         }
         true
     }
 
-    fn update_tray_drag(&mut self, point: POINT) {
+    fn update_tray_drag(&mut self, point: POINT, releasing: bool) {
         let Some(mut movement) = self.tray_drag.take() else {
             return;
         };
@@ -79,7 +81,8 @@ impl Bar {
             self.tray_drag = Some(movement);
             return;
         }
-        if movement.active && point == movement.last {
+        // A stationary cursor can be over a different slot when a tray icon comes or goes.
+        if !releasing && movement.active && point == movement.last {
             self.tray_drag = Some(movement);
             return;
         }
@@ -140,7 +143,6 @@ impl Bar {
             return false;
         }
         if let Some(point) = screen_point(hwnd, lp) {
-            self.update_tray_drag(point);
             self.finish_tray_drag(point);
         } else {
             self.cancel_drag();
@@ -149,6 +151,7 @@ impl Bar {
     }
 
     fn finish_tray_drag(&mut self, point: POINT) {
+        self.update_tray_drag(point, true);
         let Some(movement) = self.tray_drag.take() else {
             return;
         };
@@ -228,26 +231,32 @@ impl Bar {
     }
 
     pub(super) fn drag_tick(&mut self) {
-        if (self.tray_drag.is_some() || self.center_held())
-            && unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) } < 0
-        {
+        let tray = self.tray_drag.is_some();
+        if !tray && !self.center_held() {
+            return;
+        }
+        if unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) } < 0 {
             self.cancel_drag();
+            return;
+        }
+        let held = primary_button_down();
+        if !tray && !held {
+            self.center_cancel();
             return;
         }
         // Background windows cannot capture globally. Keep tracking when the pointer goes
         // between the bar and its independently hosted overflow flyout.
-        if self.tray_drag.is_some() || self.center_held() {
-            let mut pos = POINT::default();
-            if unsafe { GetCursorPos(&mut pos) }.is_ok() {
-                if self.tray_drag.is_some() {
-                    self.update_tray_drag(pos);
-                    if unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } >= 0 {
-                        self.finish_tray_drag(pos);
-                    }
-                } else if !in_rect(pos, self.window_rect()) {
-                    self.center_cancel();
-                }
+        let mut pos = POINT::default();
+        if unsafe { GetCursorPos(&mut pos) }.is_ok() {
+            if tray && held {
+                self.update_tray_drag(pos, false);
+            } else if tray {
+                self.finish_tray_drag(pos);
+            } else if !in_rect(pos, self.window_rect()) {
+                self.center_cancel();
             }
+        } else if !held {
+            self.cancel_drag();
         }
     }
 
@@ -293,6 +302,16 @@ impl Bar {
             icon: self.side.tray.tray.icons[i].hicon,
         })
     }
+}
+
+fn primary_button_down() -> bool {
+    // GetAsyncKeyState checks physical buttons. Mouse messages use the logical mapping.
+    let button = if unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0 {
+        VK_RBUTTON
+    } else {
+        VK_LBUTTON
+    };
+    unsafe { GetAsyncKeyState(button.0 as i32) < 0 }
 }
 
 fn screen_point(hwnd: HWND, lp: LPARAM) -> Option<POINT> {

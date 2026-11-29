@@ -7,6 +7,32 @@ pub fn permute_favorites(blob: &[u8], order: &[usize]) -> Option<Vec<u8>> {
     permute(blob, order, records, suffix)
 }
 
+/// Maps the requested pin identities to their current slots, leaving unrelated slots in place.
+pub fn pin_permutation(blob: &[u8], ordered_pidls: &[&[u8]]) -> Option<Vec<usize>> {
+    let (records, suffix) = split(blob, super::record);
+    if !matches!(suffix.first(), None | Some(0xff)) {
+        return None;
+    }
+    let mut slots = Vec::with_capacity(ordered_pidls.len());
+    for &pidl in ordered_pidls {
+        let mut matching = records.iter().enumerate().filter(|(_, record)| {
+            record.is_some_and(|record| &record[5..] == pidl)
+        });
+        let (slot, _) = matching.next()?;
+        if matching.next().is_some() || slots.contains(&slot) {
+            return None;
+        }
+        slots.push(slot);
+    }
+    let mut destinations = slots.clone();
+    destinations.sort_unstable();
+    let mut order: Vec<_> = (0..records.len()).collect();
+    for (destination, source) in destinations.into_iter().zip(slots) {
+        order[destination] = source;
+    }
+    Some(order)
+}
+
 /// Reorders FavoritesResolve's length-prefixed MS-SHLLINK records. Its slot order
 /// corresponds to Favorites; the stored links do not all contain the same PIDL bytes.
 pub fn permute_resolve(blob: &[u8], order: &[usize]) -> Option<Vec<u8>> {
@@ -82,6 +108,30 @@ mod tests {
         assert_eq!(permute_favorites(&good, &[0]), None);
         assert_eq!(permute_favorites(&good, &[0, 0]), None);
         assert_eq!(permute_favorites(&good, &[0, 2]), None);
+    }
+
+    #[test]
+    fn reordering_old_pins_keeps_new_records_at_their_current_slots() {
+        let a = record(0, 1);
+        let b = record(0, 2);
+        let added = record(0, 3);
+        let another = record(0, 4);
+        let original = [&another[..], &a, &added, &b, &[0xff]].concat();
+        let order = pin_permutation(&original, &[&b[5..], &a[5..]]).unwrap();
+        assert_eq!(order, [0, 3, 2, 1]);
+        assert_eq!(
+            permute_favorites(&original, &order).unwrap(),
+            [&another[..], &b, &added, &a, &[0xff]].concat()
+        );
+    }
+
+    #[test]
+    fn rejects_missing_and_ambiguous_pin_identities() {
+        let a = record(0, 1);
+        let b = record(0, 2);
+        assert_eq!(pin_permutation(&a, &[&b[5..]]), None);
+        assert_eq!(pin_permutation(&[a, a].concat(), &[&a[5..]]), None);
+        assert_eq!(pin_permutation(&a, &[&a[5..], &a[5..]]), None);
     }
 
     #[test]

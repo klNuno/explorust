@@ -1,9 +1,12 @@
 //! The pin worker's slot IDs stay fixed while the registry records move.
 
 use shelldata::taskband;
-use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, WIN32_ERROR};
+use std::ptr::null_mut;
+use windows::Win32::Foundation::{CloseHandle, ERROR_FILE_NOT_FOUND, HANDLE, WIN32_ERROR};
+use windows::Win32::Storage::FileSystem::{CommitTransaction, CreateTransaction};
 use windows::Win32::System::Registry::{
-    HKEY_CURRENT_USER, REG_BINARY, RRF_RT_REG_BINARY, RegGetValueW, RegSetKeyValueW,
+    HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_BINARY, RRF_RT_REG_BINARY,
+    RegCloseKey, RegGetValueW, RegOpenKeyExW, RegOpenKeyTransactedW, RegSetValueExW,
 };
 use windows_core::{PCWSTR, w};
 
@@ -14,117 +17,173 @@ const RESOLVE: PCWSTR = w!("FavoritesResolve");
 #[derive(Default)]
 pub struct PinOrder {
     pidls: Vec<Vec<u8>>,
-    sources: Vec<usize>,
 }
 
 impl PinOrder {
     pub fn new(pidls: Vec<Vec<u8>>) -> Self {
-        Self {
-            sources: (0..pidls.len()).collect(),
-            pidls,
-        }
+        Self { pidls }
     }
 
-    /// Replace only the entries represented by the visible pins, leaving unresolved entries
-    /// in their original positions. Reject a stale snapshot rather than overwrite shell changes.
-    pub fn save(&mut self, ordered: &[usize]) -> bool {
+    pub fn save(&self, ordered: &[usize]) -> bool {
         self.try_save(ordered).is_some()
     }
 
-    fn try_save(&mut self, ordered: &[usize]) -> Option<()> {
-        let mut replacement = ordered.iter().copied();
-        let order: Vec<_> = self
-            .sources
+    fn try_save(&self, ordered: &[usize]) -> Option<()> {
+        let pidls = ordered
             .iter()
-            .map(|source| {
-                if ordered.contains(source) {
-                    replacement.next()
-                } else {
-                    Some(*source)
-                }
-            })
-            .collect::<Option<_>>()?;
-        if order == self.sources {
-            return Some(());
-        }
-        let blob = read(FAVORITES).ok()??;
-        let current = taskband::pin_pidls(&blob);
-        if !current
-            .iter()
-            .eq(self.sources.iter().map(|&source| &self.pidls[source]))
-        {
-            return None;
-        }
-        let permutation = order
-            .iter()
-            .map(|source| self.sources.iter().position(|existing| existing == source))
+            .map(|&slot| self.pidls.get(slot).map(Vec::as_slice))
             .collect::<Option<Vec<_>>>()?;
-        let data = taskband::permute_favorites(&blob, &permutation)?;
-        let resolve = read(RESOLVE).ok()?;
-        if let Some(original) = &resolve {
-            let changed = taskband::permute_resolve(original, &permutation)?;
-            write(RESOLVE, &changed).ok().ok()?;
-        }
-        if write(FAVORITES, &data).is_err() {
-            if let Some(original) = &resolve
-                && write(RESOLVE, original).is_err()
+        let live = Key::open(None)?;
+        for _ in 0..2 {
+            let Some(before) = live.pair() else { continue };
+            let Some(after) = before.reordered(&pidls) else {
+                continue;
+            };
+            if (before == after || publish(&live, &before, &after).is_some())
+                && live.pair().as_ref() == Some(&after)
             {
-                super::log::line("could not restore FavoritesResolve after Favorites write failed");
+                return Some(());
             }
-            return None;
         }
-        self.sources = order;
-        Some(())
+        None
     }
 }
 
-fn read(name: PCWSTR) -> Result<Option<Vec<u8>>, WIN32_ERROR> {
-    // SAFETY: the second call reads into a buffer sized by the first.
-    unsafe {
-        let mut len = 0;
-        let result = RegGetValueW(
-            HKEY_CURRENT_USER,
-            TASKBAND,
-            name,
-            RRF_RT_REG_BINARY,
-            None,
-            None,
-            Some(&mut len),
-        );
-        if result == ERROR_FILE_NOT_FOUND {
-            return Ok(None);
-        }
-        if result.is_err() {
-            return Err(result);
-        }
-        let mut data = vec![0u8; len as usize];
-        let result = RegGetValueW(
-            HKEY_CURRENT_USER,
-            TASKBAND,
-            name,
-            RRF_RT_REG_BINARY,
-            None,
-            Some(data.as_mut_ptr().cast()),
-            Some(&mut len),
-        );
-        if result.is_err() {
-            return Err(result);
-        }
-        data.truncate(len as usize);
-        Ok(Some(data))
+#[derive(PartialEq, Eq)]
+struct Values {
+    favorites: Vec<u8>,
+    resolve: Option<Vec<u8>>,
+}
+
+impl Values {
+    fn reordered(&self, pidls: &[&[u8]]) -> Option<Self> {
+        let order = taskband::pin_permutation(&self.favorites, pidls)?;
+        let resolve = match &self.resolve {
+            Some(data) => Some(taskband::permute_resolve(data, &order)?),
+            None => None,
+        };
+        Some(Self {
+            favorites: taskband::permute_favorites(&self.favorites, &order)?,
+            resolve,
+        })
     }
 }
 
-fn write(name: PCWSTR, data: &[u8]) -> WIN32_ERROR {
-    // SAFETY: the live slice is passed with its exact length.
-    unsafe {
-        RegSetKeyValueW(
-            HKEY_CURRENT_USER,
-            TASKBAND,
-            name,
-            REG_BINARY.0,
-            Some(data.as_ptr().cast()),
-            data.len() as u32,
-        )
+fn publish(live: &Key, before: &Values, after: &Values) -> Option<()> {
+    let transaction = Transaction::new()?;
+    let staged = Key::open(Some(transaction.0))?;
+    staged.write(FAVORITES, &after.favorites)?;
+    if let Some(resolve) = &after.resolve {
+        staged.write(RESOLVE, resolve)?;
+    }
+    // After staging, the live handle still sees the committed values. This catches a
+    // write between the original read and staging. A write during staging invalidates
+    // the transaction, so neither of our values can commit on top of it.
+    if live.pair().as_ref() != Some(before) || staged.pair().as_ref() != Some(after) {
+        return None;
+    }
+    // SAFETY: the transaction and its registry handle live until the commit completes.
+    unsafe { CommitTransaction(transaction.0) }.ok()
+}
+
+struct Transaction(HANDLE);
+
+impl Transaction {
+    fn new() -> Option<Self> {
+        // SAFETY: default security and isolation, with no caller-supplied GUID or name.
+        unsafe { CreateTransaction(null_mut(), null_mut(), 0, 0, 0, 0, PCWSTR::null()) }
+            .ok()
+            .map(Self)
+    }
+}
+
+impl Drop for Transaction {
+    fn drop(&mut self) {
+        // SAFETY: this is our only handle. Closing it rolls back any uncommitted writes.
+        let _ = unsafe { CloseHandle(self.0) };
+    }
+}
+
+struct Key(HKEY);
+
+impl Key {
+    fn open(transaction: Option<HANDLE>) -> Option<Self> {
+        let mut key = HKEY::default();
+        // SAFETY: the output points to a live HKEY, and the key path is null-terminated.
+        unsafe {
+            match transaction {
+                Some(transaction) => RegOpenKeyTransactedW(
+                    HKEY_CURRENT_USER,
+                    TASKBAND,
+                    None,
+                    KEY_QUERY_VALUE | KEY_SET_VALUE,
+                    &mut key,
+                    transaction,
+                    None,
+                ),
+                None => RegOpenKeyExW(HKEY_CURRENT_USER, TASKBAND, None, KEY_QUERY_VALUE, &mut key),
+            }
+        }
+        .ok()
+        .ok()?;
+        Some(Self(key))
+    }
+
+    fn pair(&self) -> Option<Values> {
+        Some(Values {
+            favorites: self.read(FAVORITES).ok()??,
+            resolve: self.read(RESOLVE).ok()?,
+        })
+    }
+
+    fn read(&self, name: PCWSTR) -> Result<Option<Vec<u8>>, WIN32_ERROR> {
+        // SAFETY: the second call reads into a buffer sized by the first.
+        unsafe {
+            let mut len = 0;
+            let result = RegGetValueW(
+                self.0,
+                PCWSTR::null(),
+                name,
+                RRF_RT_REG_BINARY,
+                None,
+                None,
+                Some(&mut len),
+            );
+            if result == ERROR_FILE_NOT_FOUND {
+                return Ok(None);
+            }
+            if result.is_err() {
+                return Err(result);
+            }
+            let mut data = vec![0u8; len as usize];
+            let result = RegGetValueW(
+                self.0,
+                PCWSTR::null(),
+                name,
+                RRF_RT_REG_BINARY,
+                None,
+                Some(data.as_mut_ptr().cast()),
+                Some(&mut len),
+            );
+            if result.is_err() {
+                return Err(result);
+            }
+            data.truncate(len as usize);
+            Ok(Some(data))
+        }
+    }
+
+    fn write(&self, name: PCWSTR, data: &[u8]) -> Option<()> {
+        // SAFETY: the key is open and the slice supplies the binary data and its length.
+        unsafe { RegSetValueExW(self.0, name, None, REG_BINARY, Some(data)) }
+            .ok()
+            .ok()
+    }
+}
+
+impl Drop for Key {
+    fn drop(&mut self) {
+        // SAFETY: this is the key opened by Key::open.
+        let _ = unsafe { RegCloseKey(self.0) };
     }
 }

@@ -37,7 +37,7 @@ pub(crate) fn valid_pidl(p: &[u8]) -> bool {
 
 #[path = "taskband_order.rs"]
 mod order;
-pub use order::{permute_favorites, permute_resolve};
+pub use order::{permute_favorites, permute_resolve, pin_permutation};
 
 /// File name of the shortcut represented by a filesystem pin.
 pub fn shortcut_name(name: &str) -> Option<&str> {
