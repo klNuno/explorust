@@ -4,6 +4,7 @@
 //! are queued as effects and run once the state is released.
 
 use super::actions::{self, Launch};
+use super::embedded::{self, Embedded};
 use super::pin_worker::{self, PinData, Update};
 use super::scene::{RightView, Scene, Slot};
 use super::side::{self, Asks, Ctx, Side};
@@ -52,6 +53,7 @@ const WM_APP_EVENT: u32 = WM_APP + 2;
 const WM_APP_STATUS: u32 = WM_APP + 3;
 /// The flyout lost the activation: close it outside its own message.
 const WM_APP_CLOSE_FLYOUT: u32 = WM_APP + 4;
+const WM_APP_EMBEDDED: u32 = WM_APP + 7;
 const WM_COPYGLOBALDATA: u32 = 0x0049;
 const TIMER_ANIM: usize = 1;
 const TIMER_CLOCK: usize = 2;
@@ -123,6 +125,7 @@ struct Bar {
     dirty_posted: bool,
     effects: Vec<Effect>,
     side: Side,
+    embedded: Embedded,
     thumbs: Option<ThumbFlyout>,
     /// The slot whose hover delay runs.
     thumb_want: Option<usize>,
@@ -256,7 +259,8 @@ fn create(class: &HSTRING) -> windows_core::Result<()> {
         let monitor = primary_monitor();
         let width = monitor.right - monitor.left;
         let hwnd = CreateWindowExW(
-            WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP,
+            // Keep DWM redirection enabled so layered child windows can compose.
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
             w!("Shell_TrayWnd"),
             w!(""),
             WS_POPUP,
@@ -289,24 +293,30 @@ fn create(class: &HSTRING) -> windows_core::Result<()> {
         let work = WorkArea::reserve(monitor, settings.reserved_height(h_px));
         let shellhook = RegisterWindowMessageW(w!("SHELLHOOK"));
         let taskband = Taskband::publish(hwnd, hwnd, shellhook);
+        let mut embedded = Embedded::new(hwnd, inst.into()).unwrap_or_else(|e| {
+            log::line(&format!("TrayNotifyWnd unavailable: {e}"));
+            Embedded::default()
+        });
         let hooked = RegisterShellHookWindow(hwnd).as_bool();
         let taskman = set_taskman(hwnd);
         let mut task_lookup = task_lookup::Lookup::start(hwnd)
             .map_err(|e| windows_core::Error::new(E_FAIL, format!("task identity worker: {e}")))?;
         let mut hooks = Vec::new();
-        for (a, b) in [
-            (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
-            (EVENT_MINIMIZESTART, EVENT_MINIMIZEEND),
-            (EVENT_OBJECT_SHOW, EVENT_OBJECT_HIDE),
-            (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
-            (EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE),
-            (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
+        for (a, b, flags) in [
+            (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, WINEVENT_SKIPOWNPROCESS),
+            (EVENT_MINIMIZESTART, EVENT_MINIMIZEEND, WINEVENT_SKIPOWNPROCESS),
+            (EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE, 0),
+            (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, 0),
+            (EVENT_OBJECT_PARENTCHANGE, EVENT_OBJECT_PARENTCHANGE, 0),
+            (EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE, WINEVENT_SKIPOWNPROCESS),
+            (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED, WINEVENT_SKIPOWNPROCESS),
         ] {
-            let h = SetWinEventHook(a, b, None, Some(on_winevent), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+            let h = SetWinEventHook(a, b, None, Some(on_winevent), 0, 0, WINEVENT_OUTOFCONTEXT | flags);
             if !h.is_invalid() {
                 hooks.push(h);
             }
         }
+        embedded.refresh(hwnd);
         let t0 = Instant::now();
         let mut model = Model::default();
         let mut all = tasks::top_level();
@@ -355,6 +365,7 @@ fn create(class: &HSTRING) -> windows_core::Result<()> {
             dirty_posted: false,
             effects: Vec::new(),
             side: Side::new(hwnd, WM_APP_STATUS),
+            embedded,
             thumbs: None,
             thumb_want: None,
             tray_focus: None,
@@ -520,9 +531,31 @@ unsafe extern "system" fn on_winevent(_: HWINEVENTHOOK, event: u32, hwnd: HWND, 
     if bar.0.is_null() || hwnd == bar {
         return;
     }
+    let left_bar = matches!(event, EVENT_OBJECT_DESTROY | EVENT_OBJECT_PARENTCHANGE);
+    if matches!(event, EVENT_OBJECT_CREATE..=EVENT_OBJECT_HIDE | EVENT_OBJECT_LOCATIONCHANGE | EVENT_OBJECT_PARENTCHANGE) {
+        let was_leftmost = left_bar && BAR.with(|b| {
+            b.try_borrow().ok().is_some_and(|b| b.as_ref().is_some_and(|b| b.embedded.tracks(hwnd)))
+        });
+        if was_leftmost || embedded::is_child(bar, hwnd) {
+            // SAFETY: posts to this thread's bar window.
+            let _ = unsafe { PostMessageW(Some(bar), WM_APP_EMBEDDED, WPARAM(0), LPARAM(0)) };
+            return;
+        }
+        if left_bar || event == EVENT_OBJECT_CREATE {
+            return;
+        }
+    }
     // A foreground window can enter or leave fullscreen without changing activation.
     if event == EVENT_OBJECT_LOCATIONCHANGE && hwnd != unsafe { GetForegroundWindow() } {
         return;
+    }
+    if matches!(event, EVENT_OBJECT_SHOW | EVENT_OBJECT_HIDE | EVENT_OBJECT_LOCATIONCHANGE) {
+        let mut pid = 0;
+        // SAFETY: writes to a local. These hooks also cover our own embedded windows.
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        if pid == std::process::id() {
+            return;
+        }
     }
     // SAFETY: posts to our own window; handled in order with the shell hook messages.
     let _ = unsafe { PostMessageW(Some(bar), WM_APP_EVENT, WPARAM(hwnd.0 as usize), LPARAM(event as isize)) };
@@ -537,7 +570,9 @@ impl Bar {
     }
 
     fn row(&self) -> Row {
-        Row { width: self.scene.as_ref().map_or(1280.0, |s| s.width), buttons: self.groups.len() + 1, left: self.settings.align_left }
+        let width = self.scene.as_ref().map_or(1280.0, |s| s.width);
+        let limit = self.embedded.limit(self.side.layout.left(), self.scale());
+        Row::new(width, self.groups.len() + 1, self.settings.align_left, limit)
     }
 
     fn scale(&self) -> f32 {
@@ -736,6 +771,7 @@ impl Bar {
         let Some(scene) = self.scene.as_mut() else { return };
         let cw = scene.clock_width(&self.clock);
         self.side.relayout(scene.width, scene.width - G::CLOCK_RIGHT, cw);
+        self.embedded.place_tray(self.hwnd, self.side.layout.left(), scene.scale);
         let all = self.side.all_hicons();
         let px = scene.tray_px();
         for h in self.side.visible_hicons() {
@@ -757,6 +793,7 @@ impl Bar {
     fn paint(&mut self) {
         self.layout_right();
         let Some(scene) = self.scene.as_ref() else { return };
+        let row = self.row();
         let mut slots = Vec::with_capacity(self.groups.len() + 1);
         let focus = self.focus_slot();
         slots.push(Slot { key: None, pinned: false, running: false, active: false, flashing: false, hover: self.hover_v[0], press: self.press_v[0], focused: focus == Some(0), progress: None, overlay: None });
@@ -788,7 +825,7 @@ impl Bar {
             Theme::new(false, (r, g, b))
         });
         let theme = dark_theme.as_ref().unwrap_or(&self.theme);
-        match scene.draw(theme, &slots, &self.clock, &right, self.settings.align_left) {
+        match scene.draw(theme, &slots, &self.clock, &right, row) {
             Err(e) => log::line(&format!("draw failed: {e}")),
             // Tells the shell's start check the bar is up, also when auto-hide keeps it hidden.
             // SAFETY: a property on our own window.
@@ -1100,7 +1137,11 @@ impl Bar {
             log::line(&format!("getminrect {id:#x}: no button"));
             return LRESULT(0);
         };
-        let (l, t, r, b) = self.row().slot_rect(gi + 1);
+        let row = self.row();
+        if gi + 1 >= row.buttons {
+            return LRESULT(0);
+        }
+        let (l, t, r, b) = row.slot_rect(gi + 1);
         let k = self.scale();
         let mut wr = RECT::default();
         // SAFETY: reads our own window's rect.
@@ -1183,12 +1224,16 @@ impl Bar {
         self.thumbs = None;
         // SAFETY: our own timer.
         let _ = unsafe { KillTimer(Some(self.hwnd), TIMER_THUMB_CLOSE) };
+        let row = self.row();
+        if i >= row.buttons {
+            return;
+        }
         let Some(g) = self.groups.get(i - 1).cloned() else { return };
         let wins: Vec<HWND> = g.wins.iter().map(|h| HWND(*h as _)).collect();
         let k = self.scale();
         let icon = self.group_image(&g, (16.0 * k).round() as i32);
         let wr = self.window_rect();
-        let anchor = wr.left + (self.row().cx(i) * k).round() as i32;
+        let anchor = wr.left + (row.cx(i) * k).round() as i32;
         let t = Instant::now();
         match ThumbFlyout::open(i, wins, icon, anchor, wr.top, k, &self.theme) {
             Ok(f) => {
@@ -1384,7 +1429,10 @@ impl Bar {
             }
             false => {
                 self.tray_focus = None;
-                self.focus = Some(pins::Focus::at(usize::from(!self.groups.is_empty()), &self.groups, &self.pins));
+                // Start even when an embedded window hides every button, so
+                // Escape still hands the keyboard back.
+                let n = self.row().buttons;
+                self.focus = Some(pins::Focus::at(usize::from(n > 1), &self.groups, &self.pins));
                 self.effects.push(Effect::FocusBar);
                 self.paint();
             }
@@ -1422,12 +1470,22 @@ impl Bar {
         if let Some(f) = self.tray_focus {
             return self.on_tray_key(f, vk);
         }
-        let Some(f) = self.focus_slot() else { return false };
+        if self.focus.is_some() && vk == VK_ESCAPE.0 {
+            self.focus = None;
+            if let Some(a) = self.model.active {
+                self.effects.push(Effect::Activate(HWND(a as _)));
+            }
+            self.paint();
+            return true;
+        }
+        self.keep_focus_shown();
+        let n = self.row().buttons;
+        // With every button hidden only Escape, handled above, still applies.
+        let Some(f) = self.focus_slot().filter(|&f| f < n) else { return false };
         if vk == VK_APPS.0 {
             self.effects.push(if f == 0 { Effect::WinX } else { Effect::JumpList(f) });
             return true;
         }
-        let n = self.groups.len() + 1;
         match vk {
             v if v == VK_LEFT.0 => self.focus = Some(pins::Focus::at((f + n - 1) % n, &self.groups, &self.pins)),
             v if v == VK_RIGHT.0 => self.focus = Some(pins::Focus::at((f + 1) % n, &self.groups, &self.pins)),
@@ -1435,16 +1493,20 @@ impl Bar {
                 self.focus = None;
                 self.activate_slot(f, false);
             }
-            v if v == VK_ESCAPE.0 => {
-                self.focus = None;
-                if let Some(a) = self.model.active {
-                    self.effects.push(Effect::Activate(HWND(a as _)));
-                }
-            }
             _ => return false,
         }
         self.paint();
         true
+    }
+
+    /// Move keyboard focus off a button an embedded window now hides, onto
+    /// the last one still shown. With none shown the focus stays where it
+    /// was, so Escape still hands the keyboard back to the active window.
+    fn keep_focus_shown(&mut self) {
+        let Some(slot) = self.focus_slot() else { return };
+        if let Some(shown) = G::shown_focus(slot, self.row().buttons).filter(|&s| s != slot) {
+            self.focus = Some(pins::Focus::at(shown, &self.groups, &self.pins));
+        }
     }
 }
 
@@ -1554,6 +1616,17 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             b.dirty_posted = false;
             b.rebuild();
             b.paint();
+            LRESULT(0)
+        }),
+        WM_APP_EMBEDDED => with_bar(|b| {
+            let left = b.side.layout.left();
+            let scale = b.scale();
+            let before = b.embedded.limit(left, scale);
+            b.embedded.refresh(hwnd);
+            if b.embedded.limit(left, scale) != before {
+                b.keep_focus_shown();
+                b.paint();
+            }
             LRESULT(0)
         }),
         pin_worker::MESSAGE => with_bar(|b| {
@@ -1755,6 +1828,16 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             });
             Some(LRESULT(0))
         }
+        WM_SIZE => with_bar(|b| {
+            let (width, height) = (lp.0 as u32 & 0xffff, lp.0 as u32 >> 16);
+            if width != 0 && height != 0 && let Some(scene) = b.scene.as_mut() {
+                if let Err(e) = scene.resize(width, height) {
+                    log::line(&format!("resize failed: {e}"));
+                }
+                b.paint();
+            }
+            LRESULT(0)
+        }),
         WM_DISPLAYCHANGE | WM_DPICHANGED => {
             log::line(&format!("{} {:#x} {:#x}", if msg == WM_DPICHANGED { "WM_DPICHANGED" } else { "WM_DISPLAYCHANGE" }, wp.0, lp.0));
             with_bar(|b| b.effects.push(Effect::Reposition));

@@ -26,6 +26,11 @@ impl Surface {
         Self::with_buffers(hwnd, width, height, 2)
     }
 
+    /// A composition surface behind child windows of `hwnd`.
+    pub fn below_children(hwnd: HWND, width: u32, height: u32) -> Result<Self> {
+        Self::for_window(&Device::new()?, hwnd, width, height, 2, false)
+    }
+
     /// As `new` with `buffers` back buffers. Three let a window present twice in one refresh
     /// without its next draw waiting for the vblank that releases the buffer on screen (Start's
     /// search: a key right after another).
@@ -36,6 +41,10 @@ impl Surface {
     /// The swap chain, device context and composition visual of `hwnd` on a device made
     /// before (`Device::spawn`).
     pub fn on(dev: &Device, hwnd: HWND, width: u32, height: u32, buffers: u32) -> Result<Self> {
+        Self::for_window(dev, hwnd, width, height, buffers, true)
+    }
+
+    fn for_window(dev: &Device, hwnd: HWND, width: u32, height: u32, buffers: u32, topmost: bool) -> Result<Self> {
         unsafe {
             let swap = dev.create_swap_chain(width, height, buffers)?;
             let factory = dev.factory();
@@ -43,7 +52,7 @@ impl Surface {
             swap.bind(&ctx, 96.0)?;
             ctx.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             let dcomp = dev.create_composition_device()?;
-            let dtarget = dev.check(dcomp.CreateTargetForHwnd(hwnd, true))?;
+            let dtarget = dev.check(dcomp.CreateTargetForHwnd(hwnd, topmost))?;
             let visual = dev.check(dcomp.CreateVisual())?;
             swap.attach(&visual)?;
             dev.check(dtarget.SetRoot(&visual))?;
