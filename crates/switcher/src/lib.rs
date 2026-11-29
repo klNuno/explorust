@@ -17,6 +17,10 @@ pub mod layout;
 pub mod model;
 pub mod snap_layout;
 pub mod tv_layout;
+#[cfg(any(windows, test))]
+mod snap_keys;
+#[cfg(any(windows, test))]
+mod tv_keys;
 
 #[cfg(target_os = "windows")]
 mod activate;

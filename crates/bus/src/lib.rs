@@ -374,12 +374,17 @@ mod tests {
 
     #[test]
     fn every_command_round_trips() {
-        for v in 1..=27 {
+        for v in 1..=32 {
             let c = Command::from_u32(v).unwrap();
             assert_eq!(c as u32, v);
         }
         assert!(Command::from_u32(0).is_none());
-        assert!(Command::from_u32(28).is_none());
+        assert!(Command::from_u32(33).is_none());
+        assert_eq!(Command::DesktopMinimize.owner(), Owner::Desktop);
+        assert_eq!(Command::DesktopRestore.owner(), Owner::Desktop);
+        assert_eq!(Command::TaskbarNthNew.owner(), Owner::Taskbar);
+        assert_eq!(Command::TaskbarNthRecent.owner(), Owner::Taskbar);
+        assert_eq!(Command::SwitcherAltUp.owner(), Owner::Switcher);
         assert_eq!(Command::Activate.owner(), Owner::Keys);
         assert_eq!(Command::Minimize.owner(), Owner::Keys);
         assert_eq!(Command::Restore.owner(), Owner::Keys);
