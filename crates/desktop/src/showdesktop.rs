@@ -2,14 +2,14 @@
 //! their Z-order.
 
 use crate::log;
-use crate::toggle::{Action, Shortcut, Toggle};
+use crate::toggle::{Action, Shortcut, Toggle, window_class_allowed};
 use std::cell::RefCell;
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GW_OWNER, GWL_EXSTYLE, GetClassNameW, GetWindow, GetWindowLongPtrW, GetWindowRect,
+    EnumWindows, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetWindow, GetWindowLongPtrW, GetWindowRect,
     IsIconic, IsWindow, IsWindowVisible, SW_SHOWMINNOACTIVE, SetForegroundWindow, ShowWindowAsync,
-    WS_EX_TOOLWINDOW,
+    WS_EX_TOOLWINDOW, WS_MINIMIZEBOX,
 };
 use windows_core::BOOL;
 
@@ -17,7 +17,10 @@ thread_local! {
     static TOGGLE: RefCell<Toggle> = RefCell::new(Toggle::default());
 }
 
-const SKIP: [&str; 4] = ["Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"];
+struct VisibleWindows {
+    handles: Vec<isize>,
+    require_minimize_box: bool,
+}
 
 fn class(h: HWND) -> String {
     let mut buf = [0u16; 128];
@@ -26,13 +29,16 @@ fn class(h: HWND) -> String {
     String::from_utf16_lossy(&buf[..n])
 }
 
-fn hideable(h: HWND) -> bool {
+fn hideable(h: HWND, require_minimize_box: bool) -> bool {
     // SAFETY: read-only queries on a window handle from EnumWindows.
     unsafe {
         if !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() {
             return false;
         }
         if GetWindowLongPtrW(h, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0 != 0 {
+            return false;
+        }
+        if require_minimize_box && GetWindowLongPtrW(h, GWL_STYLE) as u32 & WS_MINIMIZEBOX.0 == 0 {
             return false;
         }
         if GetWindow(h, GW_OWNER).is_ok_and(|o| !o.is_invalid()) {
@@ -48,25 +54,24 @@ fn hideable(h: HWND) -> bool {
             return false;
         }
     }
-    let c = class(h);
-    !SKIP.contains(&c.as_str()) && !c.starts_with("explorust.")
+    window_class_allowed(&class(h))
 }
 
 unsafe extern "system" fn each(h: HWND, data: LPARAM) -> BOOL {
-    // SAFETY: `data` is the Vec passed by `shown` for the length of EnumWindows.
-    let out = unsafe { &mut *(data.0 as *mut Vec<isize>) };
-    if hideable(h) {
-        out.push(h.0 as isize);
+    // SAFETY: `data` points to the state passed by `shown` for the length of EnumWindows.
+    let out = unsafe { &mut *(data.0 as *mut VisibleWindows) };
+    if hideable(h, out.require_minimize_box) {
+        out.handles.push(h.0 as isize);
     }
     BOOL(1)
 }
 
 /// The windows a press hides, top of the Z-order first (EnumWindows' order).
-fn shown() -> Vec<isize> {
-    let mut out: Vec<isize> = Vec::new();
+fn shown(require_minimize_box: bool) -> Vec<isize> {
+    let mut out = VisibleWindows { handles: Vec::new(), require_minimize_box };
     // SAFETY: the callback only runs during the call, while `out` lives.
     let _ = unsafe { EnumWindows(Some(each), LPARAM(&mut out as *mut _ as isize)) };
-    out
+    out.handles
 }
 
 fn hwnd(id: isize) -> HWND {
@@ -74,7 +79,11 @@ fn hwnd(id: isize) -> HWND {
 }
 
 pub fn press(key: Shortcut, progman: Option<HWND>) {
-    let list = if matches!(key, Shortcut::Restore) { Vec::new() } else { shown() };
+    let list = match key {
+        Shortcut::Toggle => shown(false),
+        Shortcut::Minimize => shown(true),
+        Shortcut::Restore => Vec::new(),
+    };
     let action = TOGGLE.with(|t| {
         t.borrow_mut().shortcut(key, &list, |id| unsafe {
             // SAFETY: plain queries on a remembered handle (it may be gone).

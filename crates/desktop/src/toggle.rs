@@ -17,6 +17,11 @@ pub enum Shortcut {
     Restore,
 }
 
+#[cfg(any(windows, test))]
+pub(crate) fn window_class_allowed(class: &str) -> bool {
+    !matches!(class, "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd")
+}
+
 #[derive(Default)]
 pub struct Toggle {
     hidden: Vec<isize>,
@@ -56,6 +61,14 @@ fn restore(windows: &mut Vec<isize>, minimized: impl Fn(isize) -> bool) -> Actio
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn files_and_settings_are_app_windows_even_with_a_shell_class_prefix() {
+        assert!(window_class_allowed("explorust.FilesWindow"));
+        assert!(window_class_allowed("explorust.Settings"));
+        assert!(!window_class_allowed("Shell_TrayWnd"));
+        assert!(!window_class_allowed("WorkerW"));
+    }
 
     #[test]
     fn repeated_minimize_preserves_the_batch_for_explicit_restore() {
