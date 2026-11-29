@@ -100,6 +100,42 @@ const L64: Offsets = Offsets {
     hwnd: 8, uid: 16, flags: 20, callback: 24, hicon: 32, tip: 40, state: 296, info: 304, version: 816,
     info_title: 820, info_flags: 948, guid: 952, wide_handles: true,
 };
+/// Keeps the tray log small: an icon animated through NIM_MODIFY (the network indicator sends
+/// one every 50 ms) is logged at most once per `QUIET_MS` per icon, with the calls skipped since.
+#[derive(Default)]
+pub struct ModifyLog {
+    last: std::collections::HashMap<(isize, u32), (u64, u32)>,
+}
+
+impl ModifyLog {
+    pub const QUIET_MS: u64 = 60_000;
+
+    /// Whether to log this call (`Some(skipped)`) or not. Every call but NIM_MODIFY is logged.
+    pub fn admit(&mut self, n: &Notify, now_ms: u64) -> Option<u32> {
+        let key = (n.hwnd, n.uid);
+        if n.msg != NIM_MODIFY {
+            if n.msg == NIM_DELETE {
+                self.last.remove(&key);
+            }
+            return Some(0);
+        }
+        match self.last.get_mut(&key) {
+            Some((at, skipped)) if now_ms.saturating_sub(*at) < Self::QUIET_MS => {
+                *skipped += 1;
+                None
+            }
+            Some((at, skipped)) => {
+                *at = now_ms;
+                Some(std::mem::take(skipped))
+            }
+            None => {
+                self.last.insert(key, (now_ms, 0));
+                Some(0)
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 const SIZE32: usize = 956;
 const SIZE64: usize = 976;
@@ -351,6 +387,21 @@ pub fn balloon_kind(flags: u32) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_animated_icon_is_logged_once_a_minute() {
+        let modify = Notify { msg: NIM_MODIFY, hwnd: 7, uid: 1, ..Default::default() };
+        let other = Notify { uid: 2, ..modify.clone() };
+        let mut log = ModifyLog::default();
+        assert_eq!(log.admit(&modify, 0), Some(0));
+        let logged = (1..1200u64).filter(|i| log.admit(&modify, i * 50).is_some()).count();
+        assert_eq!(logged, 0);
+        assert_eq!(log.admit(&other, 100), Some(0));
+        assert_eq!(log.admit(&modify, 60_000), Some(1199));
+        let delete = Notify { msg: NIM_DELETE, ..modify.clone() };
+        assert_eq!(log.admit(&delete, 60_010), Some(0));
+        assert_eq!(log.admit(&modify, 60_020), Some(0));
+    }
 
     fn put_u32(b: &mut [u8], o: usize, v: u32) {
         b[o..o + 4].copy_from_slice(&v.to_le_bytes());

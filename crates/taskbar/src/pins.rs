@@ -109,7 +109,7 @@ mod tests {
         let mut model = Model::default();
         model.upsert(10, "notes");
         model.upsert(11, "calculator");
-        model.pins = pins.iter().map(|pin| pin.key.clone()).collect();
+        model.pins = pins.iter().map(|pin| pin.key.as_str().into()).collect();
         let focus = Focus::at(2, &model.groups(), &pins);
 
         assert!(resolve(&mut pins, 0, None));
@@ -123,12 +123,12 @@ mod tests {
     fn a_placeholder_keeps_focus_when_it_learns_its_identity() {
         let mut pins = placeholders(2);
         let mut model = Model::default();
-        model.pins = pins.iter().map(|pin| pin.key.clone()).collect();
+        model.pins = pins.iter().map(|pin| pin.key.as_str().into()).collect();
         let focus = Focus::at(2, &model.groups(), &pins);
 
         assert!(resolve(&mut pins, 0, None));
         assert!(resolve(&mut pins, 1, Some(("calculator".into(), ()))));
-        model.pins = pins.iter().map(|pin| pin.key.clone()).collect();
+        model.pins = pins.iter().map(|pin| pin.key.as_str().into()).collect();
         assert_eq!(focus.slot(&model.groups(), &pins), Some(1));
     }
 
