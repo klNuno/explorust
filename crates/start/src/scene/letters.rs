@@ -10,12 +10,12 @@ impl Start {
     pub(super) fn letter_box(&self, letter: char) -> Option<Rect> {
         let i = all_apps::letters(&self.lines).iter().position(|&(c, enabled)| c == letter && enabled)?;
         let mut cell = all_apps::cell(i);
-        cell.y += L::LIST.y - self.scroll;
+        cell.y += self.geometry.list().y - self.scroll;
         Some(cell)
     }
 
     pub(super) fn hit_letter(&self, x: f32, y: f32) -> Hit {
-        let y = y - L::LIST.y + self.scroll;
+        let y = y - self.geometry.list().y + self.scroll;
         all_apps::letters(&self.lines).iter().enumerate().find_map(|(i, &(letter, enabled))| {
             (enabled && all_apps::cell(i).contains(x, y)).then_some(Hit::Letter(letter))
         }).unwrap_or(Hit::None)
@@ -54,10 +54,10 @@ impl Start {
 
     pub(super) fn scroll_to_letter(&mut self, letter: char) {
         if let Some(cell) = self.letter_box(letter) {
-            let delta = if cell.y < L::LIST.y {
-                cell.y - L::LIST.y
+            let delta = if cell.y < self.geometry.list().y {
+                cell.y - self.geometry.list().y
             } else {
-                (cell.bottom() - L::LIST.bottom()).max(0.0)
+                (cell.bottom() - self.geometry.list().bottom()).max(0.0)
             };
             self.scroll = (self.scroll + delta).clamp(0.0, self.max_scroll());
         }
@@ -84,13 +84,13 @@ impl Start {
     }
 
     pub(super) fn draw_letters(&self) {
-        self.txt(&self.header, self.s.all_apps, L::HEADER_X, 400.0, L::PINNED_BASELINE, WHITE);
-        self.header_button(L::PINNED_BASELINE, L::BACK_BTN_W, self.s.back, true, self.hot(Hit::Back));
+        self.txt(&self.header, self.s.all_apps, L::HEADER_X, 400.0, self.geometry.pinned_baseline(), WHITE);
+        self.header_button(self.geometry.pinned_baseline(), L::BACK_BTN_W, self.s.back, true, self.hot(Hit::Back));
         self.list_clip(|| {
             for (i, (letter, enabled)) in all_apps::letters(&self.lines).into_iter().enumerate() {
                 let mut cell = all_apps::cell(i);
-                cell.y += L::LIST.y - self.scroll;
-                if cell.bottom() < L::LIST.y || cell.y >= L::LIST.bottom() {
+                cell.y += self.geometry.list().y - self.scroll;
+                if cell.bottom() < self.geometry.list().y || cell.y >= self.geometry.list().bottom() {
                     continue;
                 }
                 if enabled && self.hot(Hit::Letter(letter)) {

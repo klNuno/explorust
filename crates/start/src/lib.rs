@@ -23,6 +23,8 @@ mod all_apps;
 mod shortcuts;
 #[cfg(any(target_os = "windows", test))]
 mod recommendations;
+#[cfg(any(target_os = "windows", test))]
+mod pointer;
 
 #[cfg(target_os = "windows")]
 mod apps;

@@ -31,6 +31,7 @@ use windows_core::{HSTRING, PCWSTR, PWSTR, w};
 
 mod data;
 mod field;
+mod pointer;
 mod position;
 mod search;
 
@@ -135,10 +136,14 @@ fn create() -> windows_core::Result<()> {
             });
         }));
         let scale = position::window_scale(hwnd, 1.0);
-        let (x, y, w, h) = L::place(0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN), scale);
-        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
         let s = strings::for_langid(GetUserDefaultUILanguage());
-        let start = Start::new(hwnd, scale, s, user_name())?;
+        let mut start = Start::new(hwnd, scale, s, user_name())?;
+        if let Some(placement) = position::initial(hwnd, scale) {
+            let (x, y, w, h) = placement.pixels;
+            let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            start.scale = placement.scale;
+            start.geometry = placement.geometry;
+        }
         ST.with(|c| *c.borrow_mut() = Some(start));
         log::line(&format!("start: resident window ready, cloaked, scale {scale}, {}", if s.french { "fr" } else { "en" }));
         data::initialize();
@@ -208,10 +213,8 @@ fn toggle(search: bool, msg_time: i32) {
     let shown = with(|s| (s.shown, s.search_focus)).unwrap_or((false, false));
     match shown {
         (true, focus) if search && !focus => {
-            with(|s| {
-                s.search_focus = true;
-                let _ = s.draw();
-            });
+            with(|s| s.focus_search());
+            redraw();
         }
         (true, _) => hide(true, "toggled"),
         (false, _) => open(search, msg_time),
@@ -225,16 +228,17 @@ fn open(search: bool, msg_time: i32) {
     let (queued, prev) = unsafe { ((GetTickCount() as i32).wrapping_sub(msg_time), GetForegroundWindow()) };
     let hwnd = menu_hwnd();
     let Some(bounds) = position::prepare_open(hwnd) else { return };
+    let (x, y, w, h) = bounds.pixels;
     if with(|s| {
         s.reset();
-        if let Err(e) = s.resize_surface(bounds.w as u32, bounds.h as u32) {
+        if let Err(e) = s.resize_surface(w as u32, h as u32) {
             log::line(&format!("start resize: {e}"));
             return false;
         }
         s.scale = bounds.scale;
+        s.geometry = bounds.geometry;
         if search {
-            s.search_focus = true;
-            s.focus = Hit::Search;
+            s.focus_search();
         }
         if let Err(e) = s.draw() {
             log::line(&format!("start draw: {e}"));
@@ -247,10 +251,9 @@ fn open(search: bool, msg_time: i32) {
         return;
     }
     data::request();
-    let position::Bounds { x, y, w, h, scale } = bounds;
     // SAFETY: positions, uncloaks and focuses our own window.
     unsafe {
-        let slide = (L::SLIDE * scale).round();
+        let slide = (L::SLIDE * bounds.scale).round();
         let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y + slide as i32, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
         cloak(hwnd, false);
         let fg = foreground(hwnd);
@@ -290,6 +293,7 @@ fn hide(restore: bool, why: &str) {
     };
     let hwnd = menu_hwnd();
     end_search_drag();
+    pointer::cancel(hwnd);
     cloak(hwnd, true);
     // SAFETY: hands the foreground back to the window that had it, when we still hold it. On a
     // helper thread: in g1 the call never returned for a UWP frame (ApplicationFrameWindow) and
@@ -358,12 +362,6 @@ fn screen_point(hwnd: HWND, x: f32, y: f32, scale: f32) -> (i32, i32) {
     (p.x, p.y)
 }
 
-fn click(x: f32, y: f32) {
-    if let Some(hit) = with(|s| s.hit(x, y)) {
-        activate(hit);
-    }
-}
-
 fn end_search_drag() -> bool {
     if with(|s| std::mem::take(&mut s.search_drag)) != Some(true) {
         return false;
@@ -385,8 +383,7 @@ fn activate(hit: Hit) {
     let act = with(|s| {
         match hit {
             Hit::Search => {
-                s.search_focus = true;
-                s.dirty = true;
+                s.focus_search();
                 Act::None
             }
             Hit::AllApps => {
@@ -457,21 +454,23 @@ fn redraw() {
 /// Runs a popup menu with the state released, marking it open so deactivation keeps Start up.
 fn popup(x: f32, y: f32, items: &[(u32, &str)], up: bool) -> u32 {
     let Some((hwnd, scale)) = with(|s| {
+        if !s.shown || s.menu_open {
+            return None;
+        }
         s.menu_open = true;
-        (s.hwnd, s.scale)
-    }) else {
+        Some((s.hwnd, s.scale))
+    }).flatten() else {
         return 0;
     };
     let (sx, sy) = screen_point(hwnd, x, y, scale);
     let id = menu::pick(hwnd, sx, sy, items, up);
     with(|s| s.menu_open = false);
-    data::after_menu(hwnd);
+    data::apply_later(hwnd);
     id
 }
 
 fn power_menu() {
-    let Some(st) = with(|s| s.s) else { return };
-    let p = L::POWER;
+    let Some((st, p)) = with(|s| (s.s, s.geometry.power())) else { return };
     let id = popup(p.x, p.y - 4.0, &[(10, st.sleep), (11, st.shutdown), (12, st.restart)], true);
     let action = match id {
         10 => Power::Sleep,
@@ -484,8 +483,7 @@ fn power_menu() {
 }
 
 fn user_menu() {
-    let Some(st) = with(|s| s.s) else { return };
-    let u = L::USER;
+    let Some((st, u)) = with(|s| (s.s, s.geometry.user())) else { return };
     let id = popup(u.x, u.y - 4.0, &[(20, st.lock), (21, st.sign_out)], true);
     let action = match id {
         20 => Power::Lock,
@@ -559,9 +557,14 @@ fn context_on(hit: Hit, x: f32, y: f32) {
 }
 
 fn space_activates() -> bool {
-    with(|s| {
-        s.shown && shortcuts::shortcut(Key::Space, false, s.focus, s.view == View::Search).is_some()
-    }) == Some(true)
+    with(|s| focused_shortcut(s, Key::Space, false)).flatten().is_some()
+}
+
+fn focused_shortcut(s: &Start, key: Key, shift: bool) -> Option<Shortcut> {
+    if !s.shown {
+        return None;
+    }
+    shortcuts::shortcut(key, shift, s.focus, s.view == View::Search, s.search_focus)
 }
 
 fn control_key(vk: u16) -> Option<Key> {
@@ -596,7 +599,7 @@ fn key(vk: u16, repeat: bool) {
             return Act::None;
         }
         if let Some(shortcut) = control_key(vk).and_then(|key| {
-            shortcuts::shortcut(key, matches!(key, Key::F10) && shift_down(), s.focus, s.view == View::Search)
+            focused_shortcut(s, key, matches!(key, Key::F10) && shift_down())
         }) {
             return match shortcut {
                 Shortcut::Activate(_) if vk == VK_SPACE.0 && repeat => Act::None,
@@ -744,14 +747,14 @@ unsafe extern "system" fn menu_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
         }
         data::WM_LOADED => {
             // SAFETY: the pointer was made by Box::into_raw and posted once by the loader.
-            data::loaded(unsafe { Box::from_raw(lp.0 as *mut data::Snapshot) });
+            data::loaded(*unsafe { Box::from_raw(lp.0 as *mut data::Snapshot) });
             return LRESULT(0);
         }
         data::WM_APPLY_DATA => {
             data::apply();
             return LRESULT(0);
         }
-        WM_DPICHANGED => {
+        WM_DPICHANGED | WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
             if with(|s| s.shown) == Some(true) {
                 position::queue_rescale(h);
             }
@@ -793,11 +796,15 @@ unsafe extern "system" fn menu_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                     // SAFETY: capture our own window to follow a selection outside the field.
                     unsafe { SetCapture(h) };
                 }
-                return LRESULT(0);
+            } else {
+                pointer::press(h, x, y);
             }
+            return LRESULT(0);
         }
         WM_CAPTURECHANGED => {
             with(|s| s.search_drag = false);
+            pointer::lost_capture();
+            data::apply_later(h);
             return LRESULT(0);
         }
         WM_MOUSEMOVE => {
@@ -824,7 +831,7 @@ unsafe extern "system" fn menu_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
             if end_search_drag() {
                 return LRESULT(0);
             }
-            click(x, y);
+            pointer::release(x, y);
             return LRESULT(0);
         }
         WM_RBUTTONUP => {

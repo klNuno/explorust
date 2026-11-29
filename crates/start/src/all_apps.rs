@@ -12,11 +12,11 @@ pub(crate) fn line_boxes(lines: &[Line]) -> impl Iterator<Item = (f32, f32, usiz
     })
 }
 
-pub(crate) fn list_hit(lines: &[Line], scroll: f32, x: f32, y: f32) -> Hit {
-    if !L::LIST.contains(x, y) {
+pub(crate) fn list_hit(lines: &[Line], list: L::Rect, scroll: f32, x: f32, y: f32) -> Hit {
+    if !list.contains(x, y) {
         return Hit::None;
     }
-    let y = y - L::LIST.y + scroll;
+    let y = y - list.y + scroll;
     line_boxes(lines).find(|&(top, h, _)| y >= top && y < top + h).map_or(Hit::None, |(_, _, i)| {
         match lines[i] {
             Line::App(_) => Hit::Row(i),
@@ -65,9 +65,9 @@ mod tests {
     fn click_a_heading_in_the_scrolled_list() {
         let lines = [Line::Letter('A'), Line::App(0), Line::Letter('B'), Line::App(1)];
         let scroll = L::LETTER_H + L::ROW_H;
-        assert_eq!(list_hit(&lines, scroll, L::LIST_X + 4.0, L::LIST.y + 20.0), Hit::Letter('B'));
-        assert_eq!(list_hit(&lines, scroll, L::LIST_X + 4.0, L::LIST.y + L::LETTER_H + 2.0), Hit::Row(3));
-        assert_eq!(list_hit(&lines, scroll, L::LIST_X + 4.0, L::LIST.y - 1.0), Hit::None);
+        assert_eq!(list_hit(&lines, L::LIST, scroll, L::LIST_X + 4.0, L::LIST.y + 20.0), Hit::Letter('B'));
+        assert_eq!(list_hit(&lines, L::LIST, scroll, L::LIST_X + 4.0, L::LIST.y + L::LETTER_H + 2.0), Hit::Row(3));
+        assert_eq!(list_hit(&lines, L::LIST, scroll, L::LIST_X + 4.0, L::LIST.y - 1.0), Hit::None);
     }
 
     #[test]

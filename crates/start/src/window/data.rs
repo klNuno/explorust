@@ -6,7 +6,7 @@ use crate::layout as L;
 use crate::recent::{self, Recent};
 use crate::recommendations::{Dismissals, RecentKey};
 use crate::scene::RecKind;
-use crate::{layout::Hit, log, refresh::Refresh, sources};
+use crate::{layout::Hit, log, refresh::{self, Refresh}, sources};
 use std::cell::RefCell;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
@@ -16,15 +16,11 @@ use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 pub(super) const WM_LOADED: u32 = WM_APP + 1;
 pub(super) const WM_APPLY_DATA: u32 = WM_APP + 4;
 
-pub(super) struct Snapshot {
-    apps: Option<Vec<App>>,
-    recents: Vec<Recent>,
-    icon_px: i32,
-}
+pub(super) type Snapshot = refresh::Snapshot<(Vec<App>, i32), Vec<Recent>>;
 
 thread_local! {
     static REFRESH: RefCell<Refresh> = RefCell::default();
-    static PENDING: RefCell<Option<Box<Snapshot>>> = const { RefCell::new(None) };
+    static PENDING: RefCell<Option<Snapshot>> = const { RefCell::new(None) };
     static DISMISSED: RefCell<Dismissals> = RefCell::default();
 }
 
@@ -76,7 +72,7 @@ fn load() {
         unsafe {
             let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
             let t = Instant::now();
-            let apps = apps::load(icon_px);
+            let apps = com.then(|| apps::load(icon_px)).flatten();
             let apps_ms = t.elapsed().as_millis();
             let recents = recent::load(icon_px, L::REC_COLS * L::REC_ROWS, &dismissed);
             if let Some(apps) = &apps {
@@ -87,7 +83,7 @@ fn load() {
                     recents.len(),
                 ));
             }
-            let data = Box::into_raw(Box::new(Snapshot { apps, recents, icon_px }));
+            let data = Box::into_raw(Box::new(Snapshot { apps: apps.map(|apps| (apps, icon_px)), recents }));
             if PostMessageW(Some(HWND(target as _)), WM_LOADED, WPARAM(0), LPARAM(data as isize)).is_err() {
                 drop(Box::from_raw(data));
             }
@@ -102,15 +98,18 @@ fn load() {
     }
 }
 
-pub(super) fn loaded(snapshot: Box<Snapshot>) {
-    PENDING.with(|p| p.replace(Some(snapshot)));
+pub(super) fn loaded(snapshot: Snapshot) {
+    PENDING.with(|p| {
+        let mut pending = p.borrow_mut();
+        *pending = Some(snapshot.supersede(pending.take()));
+    });
     if REFRESH.with(|r| r.borrow_mut().complete()) {
         load();
     }
     apply();
 }
 
-pub(super) fn after_menu(hwnd: HWND) {
+pub(super) fn apply_later(hwnd: HWND) {
     if PENDING.with(|p| p.borrow().is_some()) {
         // SAFETY: lets the selected menu action finish with the rows it was offered for.
         let _ = unsafe { PostMessageW(Some(hwnd), WM_APPLY_DATA, WPARAM(0), LPARAM(0)) };
@@ -127,8 +126,8 @@ pub(super) fn apply() {
         if first {
             s.usage = sources::load_usage();
         }
-        if let Some(apps) = snapshot.apps {
-            s.set_apps(apps, snapshot.icon_px);
+        if let Some((apps, icon_px)) = snapshot.apps {
+            s.set_apps(apps, icon_px);
             if first {
                 let (pins, defaults) = apps::load_pins();
                 s.pins = if defaults {

@@ -12,20 +12,12 @@ use windows::Win32::UI::HiDpi::{
     SetThreadDpiAwarenessContext,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, GetCursorPos, PostMessageW, SWP_NOACTIVATE, SWP_NOZORDER,
+    CreateWindowExW, DestroyWindow, GetCursorPos, GetWindowRect, PostMessageW, SWP_NOACTIVATE, SWP_NOZORDER,
     SetWindowPos, WINDOW_EX_STYLE, WM_APP, WS_POPUP,
 };
 use windows_core::w;
 
 pub(super) const WM_RESCALE: u32 = WM_APP + 5;
-
-pub(super) struct Bounds {
-    pub x: i32,
-    pub y: i32,
-    pub w: i32,
-    pub h: i32,
-    pub scale: f32,
-}
 
 pub(super) fn enter_dpi_context() -> DPI_AWARENESS_CONTEXT {
     // SAFETY: this changes the current thread and the windows subsequently created on it.
@@ -44,15 +36,15 @@ pub(super) fn window_scale(hwnd: HWND, current: f32) -> f32 {
     L::scale_for_dpi(unsafe { GetDpiForWindow(hwnd) }, current)
 }
 
-fn monitor_rect(monitor: HMONITOR) -> Option<RECT> {
+fn monitor_info(monitor: HMONITOR) -> Option<MONITORINFO> {
     let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
     // SAFETY: reads the monitor bounds into the sized local structure.
-    unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool().then_some(info.rcMonitor)
+    unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool().then_some(info)
 }
 
-fn bounds(monitor: RECT, scale: f32) -> Bounds {
-    let (x, y, w, h) = L::place(monitor.left, monitor.right, monitor.bottom, scale);
-    Bounds { x, y, w, h, scale }
+fn bounds(info: MONITORINFO, scale: f32) -> L::Placement {
+    let work = info.rcWork;
+    L::fit_work_area(work.left, work.top, work.right, work.bottom, scale)
 }
 
 fn monitor_scale(rect: RECT, fallback: f32) -> f32 {
@@ -72,7 +64,13 @@ fn monitor_scale(rect: RECT, fallback: f32) -> f32 {
     }
 }
 
-pub(super) fn prepare_open(hwnd: HWND) -> Option<Bounds> {
+pub(super) fn initial(hwnd: HWND, scale: f32) -> Option<L::Placement> {
+    // SAFETY: reads work-area geometry for our own window.
+    let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    Some(bounds(monitor_info(monitor)?, scale))
+}
+
+pub(super) fn prepare_open(hwnd: HWND) -> Option<L::Placement> {
     // SAFETY: queries monitor geometry and the current pointer position.
     unsafe {
         let current = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
@@ -82,9 +80,9 @@ pub(super) fn prepare_open(hwnd: HWND) -> Option<Bounds> {
         } else {
             current
         };
-        let rect = monitor_rect(target)?;
+        let info = monitor_info(target)?;
         let current_scale = with(|s| s.scale)?;
-        Some(bounds(rect, monitor_scale(rect, current_scale)))
+        Some(bounds(info, monitor_scale(info.rcMonitor, window_scale(hwnd, current_scale))))
     }
 }
 
@@ -95,24 +93,35 @@ pub(super) fn queue_rescale(hwnd: HWND) {
 
 pub(super) fn rescale(hwnd: HWND) {
     // SAFETY: queries the monitor that now contains this window.
-    let Some(rect) = monitor_rect(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) }) else { return };
-    let Some(current_scale) = with(|s| s.scale) else { return };
-    let scale = monitor_scale(rect, current_scale);
-    let Some(new) = with(|s| {
-        if !s.shown || scale == s.scale {
+    let Some(info) = monitor_info(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) }) else { return };
+    let Some(current_scale) = with(|s| s.shown.then_some(s.scale)).flatten() else { return };
+    let next = bounds(info, monitor_scale(info.rcMonitor, window_scale(hwnd, current_scale)));
+    let (x, y, w, h) = next.pixels;
+    let mut current = RECT::default();
+    // SAFETY: reads our window's screen coordinates.
+    let at_bounds = unsafe { GetWindowRect(hwnd, &mut current) }.is_ok()
+        && (current.left, current.top, current.right, current.bottom) == (x, y, x + w, y + h);
+    let Some(scale_changed) = with(|s| {
+        if at_bounds && next.scale == s.scale && next.geometry == s.geometry {
             return None;
         }
-        let new = bounds(rect, scale);
-        if let Err(e) = s.resize_surface(new.w as u32, new.h as u32) {
+        if let Err(e) = s.resize_surface(w as u32, h as u32) {
             log::line(&format!("start DPI resize: {e}"));
             return None;
         }
-        s.scale = scale;
+        let scale_changed = next.scale != s.scale;
+        s.scale = next.scale;
+        s.geometry = next.geometry;
+        s.scroll = s.scroll.min(s.max_scroll());
         s.dirty = true;
-        Some(new)
+        Some(scale_changed)
     }).flatten() else { return };
     // SAFETY: resizes and anchors our borderless, already visible window.
-    let _ = unsafe { SetWindowPos(hwnd, None, new.x, new.y, new.w, new.h, SWP_NOACTIVATE | SWP_NOZORDER) };
+    if !at_bounds {
+        let _ = unsafe { SetWindowPos(hwnd, None, x, y, w, h, SWP_NOACTIVATE | SWP_NOZORDER) };
+    }
     redraw();
-    super::data::request();
+    if scale_changed {
+        super::data::request();
+    }
 }

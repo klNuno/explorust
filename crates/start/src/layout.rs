@@ -2,6 +2,12 @@
 //! at 100%: 642x726, search box on top, a 6x3 pinned grid per page, Recommended in two columns,
 //! the user and power buttons in the bottom band.
 
+mod viewport;
+#[cfg(any(windows, test))]
+pub(crate) use viewport::{Geometry, fit_work_area};
+#[cfg(windows)]
+pub(crate) use viewport::Placement;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Rect {
     pub x: f32,
@@ -121,11 +127,8 @@ pub fn action(i: usize) -> Rect {
 
 /// Where the menu sits on a monitor: centred above the taskbar, in physical pixels.
 pub fn place(mon_left: i32, mon_right: i32, mon_bottom: i32, scale: f32) -> (i32, i32, i32, i32) {
-    let w = (W * scale).round() as i32;
-    let h = (H * scale).round() as i32;
-    let x = mon_left + (mon_right - mon_left - w) / 2;
-    let y = mon_bottom - ((TASKBAR_H + GAP) * scale).round() as i32 - h;
-    (x, y, w, h)
+    let bottom = mon_bottom - (TASKBAR_H * scale).round() as i32;
+    viewport::fit_work_area(mon_left, 0, mon_right, bottom, scale).pixels
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -152,41 +155,11 @@ pub enum Hit {
 }
 
 pub fn hit_main(x: f32, y: f32, pins_on_page: usize, pages: usize, recs: usize) -> Hit {
-    if SEARCH.contains(x, y) {
-        return Hit::Search;
-    }
-    if header_button(PINNED_BASELINE, ALL_BTN_W).contains(x, y) {
-        return Hit::AllApps;
-    }
-    for i in 0..pins_on_page {
-        if tile(i).contains(x, y) {
-            return Hit::Tile(i);
-        }
-    }
-    if pages > 1 {
-        for p in 0..pages {
-            let (cx, cy) = page_dot(p, pages);
-            if (x - cx).abs() <= 8.0 && (y - cy).abs() <= 8.0 {
-                return Hit::PageDot(p);
-            }
-        }
-    }
-    for i in 0..recs.min(REC_COLS * REC_ROWS) {
-        if rec(i).contains(x, y) {
-            return Hit::Rec(i);
-        }
-    }
-    hit_band(x, y)
+    viewport::Geometry::default().hit_main(x, y, pins_on_page, pages, recs)
 }
 
 pub fn hit_band(x: f32, y: f32) -> Hit {
-    if USER.contains(x, y) {
-        Hit::User
-    } else if POWER.contains(x, y) {
-        Hit::Power
-    } else {
-        Hit::None
-    }
+    viewport::Geometry::default().hit_band(x, y)
 }
 
 #[cfg(test)]
@@ -226,6 +199,42 @@ mod tests {
         assert_eq!(place(0, 1280, 800, 1.0), (319, 14, 642, 726));
         assert_eq!(pages(0), 1);
         assert_eq!(pages(19), 2);
+    }
+
+    #[test]
+    fn start_fits_the_work_area_at_150_percent_on_1080p() {
+        let (_, y, _, height) = place(0, 1920, 1080, 1.5);
+        assert!(y >= 0, "menu starts at {y}");
+        assert!(y + height <= 1008);
+        let fit = fit_work_area(0, 0, 1920, 1008, 1.5);
+        assert_eq!(fit.scale, 1.5);
+        assert_eq!(fit.pixels, (478, 0, 963, 990));
+        let layout: Geometry = fit.geometry;
+        assert!(layout.tile(PER_PAGE - 1).bottom() < layout.rec_baseline() - 14.0);
+        assert!(layout.rec(REC_COLS * REC_ROWS - 1).bottom() <= layout.band().y);
+        assert!(action(5).bottom() <= layout.preview().bottom());
+        assert!(layout.list().bottom() < layout.band().y);
+        assert!(layout.results().bottom() < layout.band().y);
+        assert_eq!(layout.hit_main(POWER.x + 2.0, layout.power().y + 1.0, 0, 1, 0), Hit::Power);
+    }
+
+    #[test]
+    fn compact_start_keeps_the_monitor_dpi_on_1280_by_800() {
+        let fit = fit_work_area(0, 0, 1280, 740, 1.25);
+        assert_eq!(fit.scale, 1.25);
+        assert_eq!(fit.pixels, (238, 0, 803, 725));
+        let layout = fit.geometry;
+        assert!(layout.tile(PER_PAGE - 1).bottom() < layout.rec_baseline() - 14.0);
+        assert!(layout.rec(REC_COLS * REC_ROWS - 1).bottom() <= layout.band().y);
+    }
+
+    #[test]
+    fn placement_stays_inside_an_offset_work_area() {
+        let fit = fit_work_area(-980, -120, -20, 600, 2.0);
+        let (x, y, w, h) = fit.pixels;
+        assert!(x >= -980 && x + w <= -20);
+        assert!(y >= -120 && y + h < 600);
+        assert!(fit.scale < 2.0);
     }
 
     #[test]
