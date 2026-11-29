@@ -7,9 +7,9 @@
 //! above it (tab strip, back, forward, up, refresh, the breadcrumb and its edit mode, the search
 //! box, the command bar) is drawn with Direct2D on a DirectComposition swap chain over Mica.
 //!
-//! `bus::Command::FilesOpen` (Win+E) opens a window on Home; `explorust-open.exe <path>` hands a
-//! path over with `WM_COPYDATA` (`handover`). A hidden window is kept ready so a new one shows in
-//! one frame.
+//! `bus::Command::FilesOpen` (Win+E) opens a window on the configured Windows starting folder;
+//! `explorust-open.exe <path>` hands a path over with `WM_COPYDATA` (`handover`). A hidden window
+//! is kept ready for the next request with no path.
 //!
 //! Contract with the shell (`crates/shell/src/components.rs`): `run()` is called on a thread of
 //! its own, creates its windows (its command window has the class `bus::class_of(Owner::Files)`),
@@ -25,6 +25,8 @@ pub mod layout;
 mod scope;
 #[cfg(any(test, target_os = "windows"))]
 mod search_delivery;
+#[cfg(any(test, target_os = "windows"))]
+mod start_folder;
 pub mod text;
 pub mod uri;
 #[cfg(any(test, target_os = "windows"))]
