@@ -74,7 +74,7 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
         return LRESULT(0);
     }
     if msg == WM_TIMER && wp.0 == T_MINIMIZE {
-        showdesktop::refresh();
+        showdesktop::refresh(progman::hwnd());
         // SAFETY: the timer belongs to this message-only window.
         if !showdesktop::has_pending() {
             let _ = unsafe { KillTimer(Some(hwnd), T_MINIMIZE) };

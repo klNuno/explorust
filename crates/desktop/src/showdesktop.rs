@@ -88,10 +88,18 @@ pub fn press(key: Shortcut, progman: Option<HWND>) {
         Shortcut::Minimize => shown(true),
         Shortcut::Restore => Vec::new(),
     };
-    match TOGGLE.with(|t| t.borrow_mut().shortcut(key, &list, foreground, window_state)) {
+    let action = TOGGLE.with(|t| t.borrow_mut().shortcut(key, &list, foreground, window_state));
+    if action == Action::Nothing {
+        log::line("show desktop: nothing to do");
+    }
+    apply(action, key, progman);
+}
+
+fn apply(action: Action, key: Shortcut, progman: Option<HWND>) {
+    match action {
         Action::Minimize(ws) => minimize(&ws, key, progman),
         Action::Restore(ws, preferred) => restore(&ws, preferred),
-        Action::Nothing => log::line("show desktop: nothing to do"),
+        Action::Nothing => {}
     }
 }
 
@@ -109,12 +117,10 @@ fn window_state(id: isize) -> WindowState {
     }
 }
 
-pub fn refresh() {
-    for action in TOGGLE.with(|t| t.borrow_mut().refresh(window_state)) {
-        if let Action::Restore(ws, preferred) = action {
-            restore(&ws, preferred);
-        }
-    }
+pub fn refresh(progman: Option<HWND>) {
+    let [toggle, explicit] = TOGGLE.with(|t| t.borrow_mut().refresh(window_state));
+    apply(toggle, Shortcut::Toggle, progman);
+    apply(explicit, Shortcut::Minimize, progman);
 }
 
 pub fn has_pending() -> bool {
