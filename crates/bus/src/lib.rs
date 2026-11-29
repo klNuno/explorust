@@ -11,6 +11,9 @@
 /// The message every component window accepts: `WM_APP + 0x100`.
 pub const MSG_COMMAND: u32 = 0x8000 + 0x100;
 
+pub const SWITCHER_BACK: isize = 1;
+pub const SWITCHER_PERSISTENT: isize = 2;
+
 #[cfg(any(target_os = "windows", test))]
 pub mod keys_pipe;
 
@@ -29,9 +32,9 @@ pub enum Command {
     QuickSettings = 5,
     /// Win+X.
     WinX = 6,
-    /// Alt+Tab pressed or Tab pressed again while Alt is held (lParam 1 when Shift is held).
+    /// Alt+Tab pressed (lParam holds the direction and persistence flags).
     SwitcherNext = 7,
-    /// Alt released: switch to the selected window.
+    /// Enter: switch to the selected window.
     SwitcherCommit = 8,
     /// Esc while the switcher is open.
     SwitcherCancel = 9,
@@ -75,6 +78,16 @@ pub enum Command {
     /// Restore a window without activating it and raise it to the top (lParam = its HWND), the
     /// second Win+D press for the same windows.
     Restore = 27,
+    /// Win+M: minimize the open windows.
+    DesktopMinimize = 28,
+    /// Win+Shift+M: restore windows minimized by Win+M.
+    DesktopRestore = 29,
+    /// Win+Shift+number: launch another instance of the app in the slot.
+    TaskbarNthNew = 30,
+    /// Win+Ctrl+number: activate the slot's most recently active window.
+    TaskbarNthRecent = 31,
+    /// Alt released: commit a transient switcher.
+    SwitcherAltUp = 32,
 }
 
 impl Command {
@@ -108,6 +121,11 @@ impl Command {
             25 => Activate,
             26 => Minimize,
             27 => Restore,
+            28 => DesktopMinimize,
+            29 => DesktopRestore,
+            30 => TaskbarNthNew,
+            31 => TaskbarNthRecent,
+            32 => SwitcherAltUp,
             _ => return None,
         })
     }
@@ -117,12 +135,12 @@ impl Command {
         use Command::*;
         match self {
             StartToggle | Search => Owner::Start,
-            TaskView | SwitcherNext | SwitcherCommit | SwitcherCancel | SwitcherMove | SwitcherClose
+            TaskView | SwitcherNext | SwitcherCommit | SwitcherCancel | SwitcherMove | SwitcherClose | SwitcherAltUp
             | DesktopNew | DesktopSwitch | DesktopClose | SnapLayouts => Owner::Switcher,
             NotificationCenter | QuickSettings | ClipboardHistory | EmojiPanel => Owner::Notify,
-            WinX | TaskbarNth | TaskbarFocus | TrayFocus => Owner::Taskbar,
+            WinX | TaskbarNth | TaskbarNthNew | TaskbarNthRecent | TaskbarFocus | TrayFocus => Owner::Taskbar,
             FilesOpen => Owner::Files,
-            ShowDesktop => Owner::Desktop,
+            ShowDesktop | DesktopMinimize | DesktopRestore => Owner::Desktop,
             ShellAction => Owner::Shell,
             Activate | Minimize | Restore => Owner::Keys,
             // Sent to each owner with `post_to`.

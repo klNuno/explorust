@@ -145,15 +145,20 @@ impl Model {
             let i = g.wins.iter().position(|w| *w == a).unwrap_or(0);
             return Action::Activate(g.wins[(i + 1) % g.wins.len()]);
         }
+        self.last_active(g).unwrap_or(Action::Launch)
+    }
+
+    pub(crate) fn last_active(&self, g: &Group) -> Option<Action> {
         let last = |h: &Hwnd| self.wins.iter().find(|w| w.hwnd == *h).map_or(0, |w| w.last_active);
         // The most recently active window of the group; the first one on a tie.
-        let mut best = g.wins[0];
-        for h in &g.wins {
+        let (&first, others) = g.wins.split_first()?;
+        let mut best = first;
+        for h in others {
             if last(h) > last(&best) {
                 best = *h;
             }
         }
-        Action::Activate(best)
+        Some(Action::Activate(best))
     }
 }
 
@@ -213,6 +218,18 @@ mod tests {
         // From another app, the last active window of the group comes back.
         m.set_active(Some(12));
         assert_eq!(m.click(&g[2], false), Action::Activate(13));
+    }
+
+    #[test]
+    fn last_active_keeps_the_foreground_and_never_launches_an_empty_slot() {
+        let mut m = model();
+        let g = m.groups();
+        m.set_active(Some(13));
+        assert_eq!(m.last_active(&g[2]), Some(Action::Activate(13)));
+        m.set_active(Some(11));
+        assert_eq!(m.last_active(&g[1]), Some(Action::Activate(11)));
+        assert_eq!(m.last_active(&g[2]), Some(Action::Activate(13)));
+        assert_eq!(m.last_active(&g[0]), None);
     }
 
     #[test]

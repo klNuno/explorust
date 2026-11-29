@@ -1015,12 +1015,16 @@ impl Bar {
             self.effects.push(Effect::Post(bus::Command::StartToggle));
             return;
         }
+        self.use_slot(i, |model, group| Some(model.click(group, new_instance)));
+    }
+
+    fn use_slot(&mut self, i: usize, action: impl FnOnce(&Model, &Group) -> Option<Action>) {
         let Some(g) = self.groups.get(i - 1).cloned() else { return };
         let pin = g.pin.and_then(|p| self.pins[p].item.as_ref());
         if g.pin.is_some() && pin.is_none() {
             return;
         }
-        let action = self.model.click(&g, new_instance);
+        let Some(action) = action(&self.model, &g) else { return };
         log::line(&format!("click {} {}: {action:?}", i, g.key));
         match action {
             Action::Activate(h) => self.effects.push(Effect::Activate(HWND(h as _))),
@@ -1399,11 +1403,11 @@ impl Bar {
     fn on_command(&mut self, cmd: bus::Command, arg: isize) {
         log::line(&format!("command {cmd:?} {arg}"));
         match cmd {
-            bus::Command::TaskbarNth => {
-                let n = arg.max(1) as usize;
-                if n <= self.groups.len() {
-                    self.activate_slot(n, false);
-                }
+            bus::Command::TaskbarNth | bus::Command::TaskbarNthNew if arg > 0 => {
+                self.activate_slot(arg as usize, cmd == bus::Command::TaskbarNthNew);
+            }
+            bus::Command::TaskbarNthRecent if arg > 0 => {
+                self.use_slot(arg as usize, Model::last_active);
             }
             bus::Command::WinX => self.effects.push(Effect::WinX),
             bus::Command::TrayFocus | bus::Command::TaskbarFocus => {

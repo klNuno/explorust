@@ -1,6 +1,5 @@
-//! Win+D and Win+M: the first press minimizes the open windows, the next one restores them in
-//! their Z-order, as long as the desktop is still shown. Pure logic over window ids; the Windows
-//! side lists the windows and applies the action.
+//! Win+D toggles the desktop. Win+M minimizes windows, and Win+Shift+M undoes that operation.
+//! The Windows side lists the windows and applies these decisions.
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Action {
@@ -11,28 +10,62 @@ pub enum Action {
     Nothing,
 }
 
+#[derive(Clone, Copy)]
+pub enum Shortcut {
+    Toggle,
+    Minimize,
+    Restore,
+}
+
 #[derive(Default)]
 pub struct Toggle {
-    /// What the last press hid, top of the Z-order first.
     hidden: Vec<isize>,
+    minimized: Vec<isize>,
 }
 
 impl Toggle {
+    pub fn shortcut(&mut self, key: Shortcut, shown: &[isize], minimized: impl Fn(isize) -> bool) -> Action {
+        match key {
+            Shortcut::Toggle => self.press(shown, minimized),
+            Shortcut::Minimize if shown.is_empty() => Action::Nothing,
+            Shortcut::Minimize => {
+                self.minimized.retain(|&h| minimized(h) && !shown.contains(&h));
+                self.minimized.splice(..0, shown.iter().copied());
+                Action::Minimize(shown.to_vec())
+            }
+            Shortcut::Restore => restore(&mut self.minimized, minimized),
+        }
+    }
+
     /// `shown`: the windows a press would hide, top first. `minimized`: whether a window id is
     /// still minimized (or still exists at all).
     pub fn press(&mut self, shown: &[isize], minimized: impl Fn(isize) -> bool) -> Action {
         if shown.is_empty() && !self.hidden.is_empty() {
-            let back: Vec<isize> = self.hidden.drain(..).rev().filter(|&h| minimized(h)).collect();
-            return if back.is_empty() { Action::Nothing } else { Action::Restore(back) };
+            return restore(&mut self.hidden, minimized);
         }
         self.hidden = shown.to_vec();
         if shown.is_empty() { Action::Nothing } else { Action::Minimize(shown.to_vec()) }
     }
 }
 
+fn restore(windows: &mut Vec<isize>, minimized: impl Fn(isize) -> bool) -> Action {
+    let back: Vec<_> = windows.drain(..).rev().filter(|&h| minimized(h)).collect();
+    if back.is_empty() { Action::Nothing } else { Action::Restore(back) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_minimize_preserves_the_batch_for_explicit_restore() {
+        let mut t = Toggle::default();
+        assert_eq!(t.shortcut(Shortcut::Minimize, &[3, 2, 1], |_| true), Action::Minimize(vec![3, 2, 1]));
+        assert_eq!(t.shortcut(Shortcut::Minimize, &[], |_| true), Action::Nothing);
+        assert_eq!(t.shortcut(Shortcut::Toggle, &[], |_| true), Action::Nothing);
+        assert_eq!(t.shortcut(Shortcut::Restore, &[9], |h| h != 2), Action::Restore(vec![1, 3]));
+        assert_eq!(t.shortcut(Shortcut::Restore, &[], |_| true), Action::Nothing);
+    }
 
     #[test]
     fn press_twice_restores_bottom_first() {

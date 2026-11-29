@@ -7,6 +7,23 @@ pub const SHOW_DELAY_MS: u32 = 100;
 /// The selection ring glides to its new tile in this time.
 pub const RING_MS: f32 = 150.0;
 
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Mode {
+    persistent: bool,
+}
+
+#[cfg(any(windows, test))]
+impl Mode {
+    pub(crate) fn next(&mut self, persistent: bool) {
+        self.persistent |= persistent;
+    }
+
+    pub(crate) fn commits_on_alt_up(self) -> bool {
+        !self.persistent
+    }
+}
+
 /// The selection when the switcher opens on `n` windows (the foreground one is index 0).
 pub fn first(n: usize, back: bool) -> usize {
     match n {
@@ -58,6 +75,17 @@ pub fn ease_out(t: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn persistent_switcher_survives_alt_release_and_further_tabs() {
+        let mut mode = Mode::default();
+        mode.next(false);
+        assert!(mode.commits_on_alt_up());
+        mode.next(true);
+        assert!(!mode.commits_on_alt_up());
+        mode.next(false);
+        assert!(!mode.commits_on_alt_up());
+    }
 
     #[test]
     fn first_selection() {

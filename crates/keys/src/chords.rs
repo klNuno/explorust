@@ -33,6 +33,16 @@ pub fn win_chord(vk: u32, ctrl: bool, shift: bool, alt: bool) -> Option<(Command
     if alt {
         return (vk == 0x44 && !ctrl && !shift).then_some((Command::NotificationCenter, 0));
     }
+    if (0x30..=0x39).contains(&vk) {
+        let command = match (ctrl, shift) {
+            (false, false) => Command::TaskbarNth,
+            (false, true) => Command::TaskbarNthNew,
+            (true, false) => Command::TaskbarNthRecent,
+            (true, true) => return None,
+        };
+        let slot = if vk == 0x30 { 10 } else { vk - 0x30 };
+        return Some((command, slot as isize));
+    }
     if ctrl {
         return Some(match vk {
             0x44 => (Command::DesktopNew, 0),     // Ctrl+Win+D
@@ -44,6 +54,7 @@ pub fn win_chord(vk: u32, ctrl: bool, shift: bool, alt: bool) -> Option<(Command
     }
     if shift {
         return match vk {
+            0x4D => Some((Command::DesktopRestore, 0)), // Win+Shift+M
             0x53 => Some(action(ShellAction::ScreenClip)), // Win+Shift+S
             _ => None,
         };
@@ -54,11 +65,11 @@ pub fn win_chord(vk: u32, ctrl: bool, shift: bool, alt: bool) -> Option<(Command
         0x4E => (Command::NotificationCenter, 0), // N
         // Win+A stays with Windows' own quick settings host until the notify part answers it.
         0x58 => (Command::WinX, 0),                             // X
-        0x31..=0x39 => (Command::TaskbarNth, (vk - 0x30) as isize), // 1..9
         0x54 => (Command::TaskbarFocus, 0),                     // T
         0x42 => (Command::TrayFocus, 0),                        // B
         0x45 => (Command::FilesOpen, 0),                        // E
-        0x44 | 0x4D => (Command::ShowDesktop, 0),               // D, M
+        0x44 => (Command::ShowDesktop, 0),                     // D
+        0x4D => (Command::DesktopMinimize, 0),                 // M
         0x5A => (Command::SnapLayouts, 0),                      // Z
         0x56 => (Command::ClipboardHistory, 0),                 // V
         0xBE | 0xBA => (Command::EmojiPanel, 0),                // . and ;
@@ -86,6 +97,16 @@ pub fn switcher_key(vk: u32) -> Option<(Command, isize)> {
     })
 }
 
+#[cfg(any(windows, test))]
+pub(crate) fn switcher_tab(vk: u32, alt_flag: bool, alt_tracked: bool, ctrl: bool, shift: bool) -> Option<isize> {
+    if vk != VK_TAB || !(alt_flag || ctrl && alt_tracked) {
+        return None;
+    }
+    let direction = if shift { bus::SWITCHER_BACK } else { 0 };
+    let mode = if ctrl { bus::SWITCHER_PERSISTENT } else { 0 };
+    Some(direction | mode)
+}
+
 /// Ctrl+Alt+Shift+F12: the guard's escape to plain explorer.
 pub fn is_escape(vk: u32, ctrl: bool, alt: bool, shift: bool) -> bool {
     vk == VK_F12 && ctrl && alt && shift
@@ -94,6 +115,29 @@ pub fn is_escape(vk: u32, ctrl: bool, alt: bool, shift: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_chords_distinguish_toggle_minimize_and_restore() {
+        assert_eq!(win_chord(0x44, false, false, false), Some((Command::ShowDesktop, 0)));
+        assert_eq!(win_chord(0x4D, false, false, false), Some((Command::DesktopMinimize, 0)));
+        assert_eq!(win_chord(0x4D, false, true, false), Some((Command::DesktopRestore, 0)));
+    }
+
+    #[test]
+    fn modified_taskbar_numbers_address_the_same_slot() {
+        assert_eq!(win_chord(0x35, false, true, false), Some((Command::TaskbarNthNew, 5)));
+        assert_eq!(win_chord(0x35, true, false, false), Some((Command::TaskbarNthRecent, 5)));
+        assert_eq!(win_chord(0x35, true, true, false), None);
+        assert_eq!(win_chord(0x35, false, true, true), None);
+        assert_eq!(win_chord(0x30, true, false, false), Some((Command::TaskbarNthRecent, 10)));
+    }
+
+    #[test]
+    fn ctrl_alt_tab_uses_tracked_alt_and_requests_a_persistent_switcher() {
+        assert_eq!(switcher_tab(VK_TAB, true, true, false, false), Some(0));
+        assert_eq!(switcher_tab(VK_TAB, false, true, true, true), Some(3));
+        assert_eq!(switcher_tab(VK_TAB, false, false, true, false), None);
+    }
 
     #[test]
     fn shell_actions_go_to_the_shell() {

@@ -1,8 +1,8 @@
-//! Win+D and Win+M on real windows: lists what a press hides (the windows Alt+Tab would show),
-//! minimizes them, and on the next press restores them bottom first so the Z-order comes back.
+//! Show, minimize and restore the desktop's windows. Restoration runs bottom first to recover
+//! their Z-order.
 
 use crate::log;
-use crate::toggle::{Action, Toggle};
+use crate::toggle::{Action, Shortcut, Toggle};
 use std::cell::RefCell;
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
@@ -73,10 +73,10 @@ fn hwnd(id: isize) -> HWND {
     HWND(id as _)
 }
 
-pub fn press(progman: Option<HWND>) {
-    let list = shown();
+pub fn press(key: Shortcut, progman: Option<HWND>) {
+    let list = if matches!(key, Shortcut::Restore) { Vec::new() } else { shown() };
     let action = TOGGLE.with(|t| {
-        t.borrow_mut().press(&list, |id| unsafe {
+        t.borrow_mut().shortcut(key, &list, |id| unsafe {
             // SAFETY: plain queries on a remembered handle (it may be gone).
             IsWindow(Some(hwnd(id))).as_bool() && IsIconic(hwnd(id)).as_bool()
         })

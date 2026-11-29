@@ -1,5 +1,6 @@
-//! explorust's Alt+Tab. The hotkey hook of the shell sends `SwitcherNext` (lParam 1 with Shift),
-//! `SwitcherCommit` on Alt release and `SwitcherCancel` on Esc to `explorust.switcher`. The first
+//! explorust's Alt+Tab. The hotkey hook sends `SwitcherNext` on Alt+Tab, `SwitcherAltUp` on
+//! Alt release and `SwitcherCancel` on Esc to `explorust.switcher`. Ctrl+Alt+Tab opens a
+//! persistent selector that takes the keyboard focus and waits for Enter, Escape or a click. The first
 //! Tab snapshots the Alt+Tab windows (taskbar-eligible, in Z-order, the foreground one first) and
 //! selects the next one; when Alt is still held 100 ms later a topmost panel shows, centered like
 //! Windows 11's: acrylic backdrop, one tile per window with its app icon, title and a live DWM

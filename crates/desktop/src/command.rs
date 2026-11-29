@@ -1,6 +1,6 @@
-//! The command window `explorust.desktop` (message-only): ShowDesktop (Win+D, Win+M) and
-//! Shutdown from the bus.
+//! The message-only window that receives the desktop's shortcuts and shutdown.
 
+use crate::toggle::Shortcut;
 use crate::{log, progman, showdesktop};
 use std::cell::Cell;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -77,7 +77,9 @@ fn command(wp: WPARAM, lp: LPARAM) {
     let Some((cmd, arg)) = bus::decode(wp, lp) else { return };
     log::line(&format!("command {cmd:?} {arg}"));
     match cmd {
-        bus::Command::ShowDesktop => showdesktop::press(progman::hwnd()),
+        bus::Command::ShowDesktop => showdesktop::press(Shortcut::Toggle, progman::hwnd()),
+        bus::Command::DesktopMinimize => showdesktop::press(Shortcut::Minimize, progman::hwnd()),
+        bus::Command::DesktopRestore => showdesktop::press(Shortcut::Restore, progman::hwnd()),
         bus::Command::Shutdown => {
             // SAFETY: ends this thread's windows and message loop.
             unsafe {

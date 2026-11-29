@@ -23,8 +23,9 @@ use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUn
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, TME_LEAVE,
-    TRACKMOUSEEVENT, TrackMouseEvent, VIRTUAL_KEY, VK_MENU,
+    GetAsyncKeyState, GetKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, TME_LEAVE,
+    TRACKMOUSEEVENT, TrackMouseEvent, VIRTUAL_KEY, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_MENU, VK_RETURN, VK_RIGHT,
+    VK_SHIFT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_core::{HSTRING, PCWSTR, w};
@@ -55,6 +56,7 @@ struct Sw {
     cmd: HWND,
     panel: HWND,
     phase: Phase,
+    mode: model::Mode,
     entries: Vec<Entry>,
     sel: usize,
     orig: HWND,
@@ -170,6 +172,7 @@ impl Sw {
             cmd,
             panel,
             phase: Phase::Idle,
+            mode: model::Mode::default(),
             entries: Vec::new(),
             sel: 0,
             orig: HWND::default(),
@@ -357,6 +360,7 @@ impl Sw {
     fn close(&mut self) -> bool {
         let shown = self.phase == Phase::Shown;
         self.phase = Phase::Idle;
+        self.mode = model::Mode::default();
         // SAFETY: timers and visibility of our own windows.
         unsafe {
             let _ = KillTimer(Some(self.cmd), T_SHOW);
@@ -430,11 +434,18 @@ pub(crate) fn spawn_icons(target: HWND, wanted: Vec<(String, Option<String>, Str
     });
 }
 
-fn on_next(back: bool) {
+fn on_next(back: bool, persistent: bool) {
+    let mut focus = None;
     let r = with(|s| {
+        let was_transient = s.mode.commits_on_alt_up();
+        s.mode.next(persistent);
         if s.phase != Phase::Idle {
             let n = model::step(s.sel, s.entries.len(), back);
             s.select(n);
+            if persistent && was_transient {
+                s.show();
+                focus = Some(s.panel);
+            }
             return None;
         }
         s.t0 = Instant::now();
@@ -447,14 +458,19 @@ fn on_next(back: bool) {
         s.phase = Phase::Pending;
         // SAFETY: timers on our own command window.
         unsafe {
-            SetTimer(Some(s.cmd), T_SHOW, model::SHOW_DELAY_MS, None);
-            // Over an elevated window GetAsyncKeyState reads Alt as up while it is held, which
-            // committed on the first Tab: there only the hook's Alt up commits.
-            if activate::key_state_readable(s.orig) {
-                SetTimer(Some(s.cmd), T_ALT, 50, None);
-            } else {
-                log::line("foreground above our integrity level: no Alt polling");
+            if !persistent {
+                SetTimer(Some(s.cmd), T_SHOW, model::SHOW_DELAY_MS, None);
+                // Over an elevated foreground window only the hook can detect Alt release.
+                if activate::key_state_readable(s.orig) {
+                    SetTimer(Some(s.cmd), T_ALT, 50, None);
+                } else {
+                    log::line("foreground above our integrity level: no Alt polling");
+                }
             }
+        }
+        if persistent {
+            s.show();
+            focus = Some(s.panel);
         }
         log::line(&format!(
             "next{}: {} windows in {:.1} ms: {}",
@@ -474,29 +490,29 @@ fn on_next(back: bool) {
         Some((s.panel, wanted, px))
     })
     .flatten();
+    if let Some(panel) = focus {
+        log::line(&format!("persistent switcher: focus via {}", activate::request(panel)));
+    }
     if let Some((panel, wanted, px)) = r {
         spawn_icons(panel, wanted, px);
     }
 }
 
-/// An arrow key while Alt is held: Left and Right step like Shift+Tab and Tab, Up and Down go to
-/// the nearest tile of the next row.
+/// Left and Right step through the list. Up and Down go to the nearest tile of the next row.
 fn on_move(dir: isize) {
-    match dir {
-        0 => on_next(true),
-        1 => on_next(false),
-        2 | 3 => {
-            with(|s| {
-                if s.phase == Phase::Idle {
-                    return;
-                }
-                if let Some(i) = s.layout.vertical(s.sel, dir == 3) {
-                    s.select(i);
-                }
-            });
+    with(|s| {
+        if s.phase == Phase::Idle {
+            return;
         }
-        _ => {}
-    }
+        let next = match dir {
+            0 | 1 => Some(model::step(s.sel, s.entries.len(), dir == 0)),
+            2 | 3 => s.layout.vertical(s.sel, dir == 3),
+            _ => None,
+        };
+        if let Some(i) = next {
+            s.select(i);
+        }
+    });
 }
 
 /// Delete while Alt is held: closes the selected window, as its close button does.
@@ -603,6 +619,12 @@ fn cancel() {
     verify(orig, "cancel");
 }
 
+fn alt_up(why: &str) {
+    if with(|s| s.mode.commits_on_alt_up()) == Some(true) {
+        commit(why);
+    }
+}
+
 unsafe extern "system" fn cmd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         bus::MSG_COMMAND => {
@@ -611,8 +633,11 @@ unsafe extern "system" fn cmd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 log::line(&format!("command {c:?} ({a})"));
             }
             match cmd {
-                Some((bus::Command::SwitcherNext, arg)) => on_next(arg == 1),
-                Some((bus::Command::SwitcherCommit, _)) => commit("alt up"),
+                Some((bus::Command::SwitcherNext, arg)) => {
+                    on_next(arg & bus::SWITCHER_BACK != 0, arg & bus::SWITCHER_PERSISTENT != 0)
+                }
+                Some((bus::Command::SwitcherCommit, _)) => commit("enter"),
+                Some((bus::Command::SwitcherAltUp, _)) => alt_up("alt up"),
                 Some((bus::Command::SwitcherCancel, _)) => cancel(),
                 Some((bus::Command::SwitcherMove, dir)) => on_move(dir),
                 Some((bus::Command::SwitcherClose, _)) => close_selected(),
@@ -647,7 +672,7 @@ unsafe extern "system" fn cmd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             // SAFETY: plain key state query.
             let alt = unsafe { GetAsyncKeyState(VK_MENU.0 as i32) } as u16 & 0x8000 != 0;
             if !alt {
-                commit("alt seen up");
+                alt_up("alt seen up");
             }
             LRESULT(0)
         }
@@ -747,6 +772,32 @@ fn on_refresh() {
 unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_ACTIVATE if (wp.0 & 0xffff) as u32 == WA_INACTIVE => {
+            with(|s| {
+                if !s.mode.commits_on_alt_up() {
+                    s.close();
+                }
+            });
+            LRESULT(0)
+        }
+        WM_KEYDOWN if with(|s| !s.mode.commits_on_alt_up()) == Some(true) => {
+            match VIRTUAL_KEY(wp.0 as u16) {
+                VK_ESCAPE => cancel(),
+                VK_RETURN => commit("enter"),
+                VK_DELETE => close_selected(),
+                VK_LEFT => on_move(0),
+                VK_RIGHT => on_move(1),
+                VK_UP => on_move(2),
+                VK_DOWN => on_move(3),
+                VK_TAB => {
+                    // SAFETY: reads Shift for this queued key message.
+                    let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+                    on_move(if shift { 0 } else { 1 });
+                }
+                _ => {}
+            }
+            LRESULT(0)
+        }
         WM_MOUSEMOVE => {
             on_mouse_move(hwnd, lp);
             LRESULT(0)
