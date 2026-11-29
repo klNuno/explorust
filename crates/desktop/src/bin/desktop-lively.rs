@@ -26,7 +26,12 @@ fn main() {
     let rgb = args.get(2).and_then(|s| u32::from_str_radix(s, 16).ok()).unwrap_or(0xC0_20_80);
     let mut log = Vec::new();
     let render = args.get(3).map_or("gdi", String::as_str);
-    win::run(&mode, secs, rgb, render, &mut log);
+    if render == "wpe" && mode != "workerw" {
+        // wpe rewrites its parent's extended style as Wallpaper Engine does the WorkerW's.
+        log.push("FAIL: wpe needs the workerw mode".into());
+    } else {
+        win::run(&mode, secs, rgb, render, &mut log);
+    }
     win::flush(&mut log);
 }
 
