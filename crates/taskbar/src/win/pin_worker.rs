@@ -24,7 +24,7 @@ pub struct PinData {
 }
 
 pub enum Update {
-    Slots(usize),
+    Slots(Vec<Vec<u8>>),
     Resolved(usize, Option<(String, PinData)>),
     FileExplorer(usize),
     Icon(usize, Image),
@@ -113,7 +113,7 @@ fn load_pins(
     read_icon: impl Fn(&IconJob, i32) -> Option<Image> + Send + Sync + 'static,
 ) {
     let count = pidls.len();
-    if !sink.post(Update::Slots(count)) || count == 0 {
+    if !sink.post(Update::Slots(pidls.clone())) || count == 0 {
         return;
     }
     log::line(&format!("published {count} pin slots"));

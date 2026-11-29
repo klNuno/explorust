@@ -43,6 +43,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_core::{HSTRING, PCWSTR, w};
 
+#[path = "bar_drag.rs"]
+mod drag;
+#[path = "bar_tray_drag.rs"]
+mod tray_drag;
+
 const WM_MOUSELEAVE: u32 = 0x02A3;
 /// Coalesced repaint after the model changed.
 const WM_APP_DIRTY: u32 = WM_APP + 1;
@@ -82,6 +87,7 @@ enum Effect {
     Launch(Launch),
     Post(bus::Command),
     Capture(bool),
+    CaptureWindow(HWND),
     FocusBar,
     WorkArea,
     Topmost(bool),
@@ -106,6 +112,9 @@ struct Bar {
     model: Model,
     pins: Vec<Pin<PinData>>,
     pin_inbox: pin_worker::Inbox,
+    pin_order: super::pin_order::PinOrder,
+    center_drag: drag::CenterDrag,
+    tray_drag: Option<tray_drag::TrayDrag>,
     task_lookup: task_lookup::Lookup,
     /// Exe path and original-case app id of each task window.
     exes: HashMap<isize, String>,
@@ -339,6 +348,9 @@ fn create(class: &HSTRING) -> windows_core::Result<()> {
             model,
             pins: Vec::new(),
             pin_inbox: pin_inbox.clone(),
+            pin_order: Default::default(),
+            center_drag: Default::default(),
+            tray_drag: None,
             task_lookup,
             exes: HashMap::new(),
             ids: HashMap::new(),
@@ -452,6 +464,7 @@ fn run_effect(e: Effect) {
                 let _ = ReleaseCapture();
             }
         },
+        Effect::CaptureWindow(hwnd) => unsafe { SetCapture(hwnd); },
         Effect::FocusBar => {
             let ok = actions::activate(hwnd);
             log::line(&format!("focus the bar: {ok}"));
@@ -617,7 +630,7 @@ impl Bar {
     }
 
     fn rebuild(&mut self) {
-        self.groups = self.model.groups();
+        self.center_rebuilt();
         if let Some(scene) = &mut self.scene {
             scene.keep_window_icons(&self.groups);
         }
@@ -646,8 +659,9 @@ impl Bar {
         let mut icons = Vec::new();
         for update in updates {
             match update {
-                Update::Slots(count) => {
-                    self.pins.splice(..0, pins::placeholders(count));
+                Update::Slots(pidls) => {
+                    self.pins.splice(..0, pins::placeholders(pidls.len()));
+                    self.pin_order = super::pin_order::PinOrder::new(pidls);
                     changed = true;
                 }
                 Update::Resolved(slot, item) => {
@@ -733,6 +747,7 @@ impl Bar {
 
     /// Lays the right side out for the current clock and icons, and loads new tray icon images.
     fn layout_right(&mut self) {
+        let dragged_icon = self.tray_drag_handle();
         let Some(scene) = self.scene.as_mut() else { return };
         let cw = scene.clock_width(&self.clock);
         self.side.relayout(scene.width, scene.width - G::CLOCK_RIGHT, cw);
@@ -742,6 +757,9 @@ impl Bar {
             if !scene.has_tray_icon(h) {
                 scene.set_tray_icon(h, trayhost::icon_image(h, px));
             }
+        }
+        if let Some(h) = dragged_icon && !scene.has_tray_icon(h) {
+            scene.set_tray_icon(h, trayhost::icon_image(h, px));
         }
         scene.keep_tray_icons(&all);
     }
@@ -759,9 +777,10 @@ impl Bar {
         let Some(scene) = self.scene.as_ref() else { return };
         let mut slots = Vec::with_capacity(self.groups.len() + 1);
         let focus = self.focus_slot();
-        slots.push(Slot { key: None, pinned: false, running: false, active: false, flashing: false, hover: self.hover_v[0], press: self.press_v[0], focused: focus == Some(0), progress: None, overlay: None });
+        slots.push(Slot { key: None, pinned: false, running: false, active: false, flashing: false, hover: self.hover_v[0], press: self.press_v[0], focused: focus == Some(0), progress: None, overlay: None, x_offset: 0.0, dragged: false });
         let phase = self.progress_t0.elapsed().as_secs_f32();
         for (i, g) in self.groups.iter().enumerate() {
+            let (x_offset, dragged) = self.center_drag.drawing(i + 1);
             let progress = g.wins.iter().find_map(|w| self.taskband.progress.get(w).filter(|p| p.shown()).copied());
             let overlay = g.wins.iter().rev().find(|w| self.taskband.overlays.contains_key(w)).copied();
             slots.push(Slot {
@@ -775,12 +794,14 @@ impl Bar {
                 hover: self.hover_v[i + 1],
                 press: self.press_v[i + 1],
                 focused: focus == Some(i + 1),
+                x_offset,
+                dragged,
             });
         }
         let hicons = self.side.visible_hicons();
         let glyphs = self.side.glyphs();
         let focus = self.tray_focus.and_then(|i| self.tray_hits().get(i).copied());
-        let right = RightView { layout: &self.side.layout, icons: &hicons, glyphs: &glyphs, hover: self.side.hover, pressed: self.side.pressed, focus };
+        let right = RightView { layout: &self.side.layout, icons: &hicons, glyphs: &glyphs, hover: self.side.hover, pressed: self.side.pressed, focus, drag: self.tray_visual() };
         let indeterminate = slots.iter().any(|s| s.progress.is_some_and(|(p, _)| p.state == crate::taskband::ProgressState::Indeterminate));
         let material = style::current(Part::Taskbar).material;
         let dark_theme = (self.theme.light && matches!(material, Material::Oled | Material::Mica)).then(|| {
@@ -962,7 +983,7 @@ impl Bar {
             moving |= G::fade(&mut self.hover_v[i], h, dt);
             moving |= G::fade(&mut self.press_v[i], p, dt);
         }
-        moving
+        self.center_drag.animate(dt, self.hover_v.len()) || self.tray_drag.is_some() || moving
     }
 
     fn set_hover(&mut self, slot: Option<usize>) {
@@ -1517,7 +1538,9 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             LRESULT(1)
         }),
         WM_APP_CLOSE_FLYOUT => with_bar(|b| {
-            b.side.close_flyout();
+            if b.tray_drag.is_none() {
+                b.side.close_flyout();
+            }
             LRESULT(0)
         }),
         WM_RBUTTONDOWN => with_bar(|b| {
@@ -1587,6 +1610,13 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             LRESULT(0)
         }),
         WM_MOUSEMOVE => with_bar(|b| {
+            if b.tray_move(hwnd, lp) {
+                return LRESULT(0);
+            }
+            if b.center_move(lp) {
+                b.paint();
+                return LRESULT(0);
+            }
             let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
             // SAFETY: tracks the pointer leaving our own window.
             let _ = unsafe { TrackMouseEvent(&mut tme) };
@@ -1608,6 +1638,7 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             LRESULT(0)
         }),
         WM_MOUSELEAVE => with_bar(|b| {
+            b.center_cancel();
             if b.settings.autohide {
                 // SAFETY: a timer on our own window.
                 unsafe { SetTimer(Some(hwnd), TIMER_HIDE, S::HIDE_DELAY_MS, None) };
@@ -1620,6 +1651,9 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             LRESULT(0)
         }),
         WM_LBUTTONDOWN => with_bar(|b| {
+            if b.tray_down(hwnd, lp) {
+                return LRESULT(0);
+            }
             let rh = b.right_hit(lp);
             if b.side.on_down(rh, false) {
                 b.effects.push(Effect::Capture(true));
@@ -1629,11 +1663,20 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             let (slot, _) = b.slot_at(lp);
             b.close_thumbs();
             b.pressed = slot;
+            if let Some(slot) = slot {
+                b.center_down(slot, lp);
+            }
             b.effects.push(Effect::Capture(true));
             b.animate();
             LRESULT(0)
         }),
         WM_LBUTTONUP | WM_MBUTTONUP => with_bar(|b| {
+            if msg == WM_LBUTTONUP && b.tray_up(hwnd, lp) {
+                return LRESULT(0);
+            }
+            if msg == WM_LBUTTONUP && b.center_up(lp) {
+                return LRESULT(0);
+            }
             if msg == WM_LBUTTONUP && b.side.pressed.is_some() {
                 let rh = b.right_hit(lp);
                 let (hw, m, k) = b.ctx();
@@ -1656,12 +1699,15 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                 }
             } else if slot.is_some() && slot == pressed {
                 b.activate_slot(slot.unwrap(), shift);
-            } else if slot.is_none() && clock {
+            } else if pressed.is_some() && slot.is_none() && clock {
                 b.effects.push(Effect::Post(bus::Command::NotificationCenter));
             }
             LRESULT(0)
         }),
-        WM_KEYDOWN => with_bar(|b| b.on_key(wp.0 as u16)).filter(|h| *h).map(|_| LRESULT(0)),
+        WM_KEYDOWN => with_bar(|b| {
+            (wp.0 as u16 == VK_ESCAPE.0 && b.cancel_drag()) || b.on_key(wp.0 as u16)
+        }).filter(|h| *h).map(|_| LRESULT(0)),
+        WM_CANCELMODE | WM_CAPTURECHANGED => with_bar(|b| b.cancel_drag()).filter(|h| *h).map(|_| LRESULT(0)),
         WM_ACTIVATE => {
             if (wp.0 & 0xffff) as u32 == WA_INACTIVE {
                 with_bar(|b| {
@@ -1675,6 +1721,7 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         WM_TIMER => with_bar(|b| {
             match wp.0 {
                 TIMER_ANIM => {
+                    b.drag_tick();
                     if !b.step() {
                         // SAFETY: our own timer.
                         let _ = unsafe { KillTimer(Some(hwnd), TIMER_ANIM) };
@@ -1787,7 +1834,13 @@ fn popup_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT
             let (x, y) = ((lp.0 & 0xffff) as i16 as i32, (lp.0 >> 16 & 0xffff) as i16 as i32);
             with_bar(|b| {
                 if b.side.is_flyout(hwnd) {
-                    if let Some((sx, _)) = b.side.flyout_mouse(msg, x, y, &b.theme) {
+                    let handled = match msg {
+                        WM_LBUTTONDOWN => b.tray_down(hwnd, lp),
+                        WM_MOUSEMOVE => b.tray_move(hwnd, lp),
+                        WM_LBUTTONUP => { b.tray_up(hwnd, lp); true }
+                        _ => false,
+                    };
+                    if !handled && let Some((sx, _)) = b.side.flyout_mouse(msg, x, y, &b.theme) {
                         let y = b.window_rect().top;
                         b.effects.push(Effect::Context(context::Kind::Explorust, sx, y));
                     }
@@ -1795,6 +1848,8 @@ fn popup_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT
                 LRESULT(0)
             })
         }
+        WM_CANCELMODE | WM_CAPTURECHANGED => with_bar(|b| b.cancel_drag()).filter(|h| *h).map(|_| LRESULT(0)),
+        WM_KEYDOWN if wp.0 as u16 == VK_ESCAPE.0 => with_bar(|b| b.cancel_drag()).filter(|h| *h).map(|_| LRESULT(0)),
         WM_ACTIVATE => {
             // SAFETY: a plain post to the bar.
             if (wp.0 & 0xffff) as u32 == WA_INACTIVE && with_bar(|b| b.side.is_flyout(hwnd)) == Some(true) {

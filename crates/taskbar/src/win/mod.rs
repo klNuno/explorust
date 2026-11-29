@@ -11,6 +11,7 @@ mod log;
 mod menu;
 mod notification_state;
 mod pin_worker;
+mod pin_order;
 mod popup;
 mod scene;
 mod side;
@@ -21,6 +22,7 @@ mod task_lookup;
 mod tasks;
 mod thumbs;
 mod trayhost;
+mod tray_settings;
 mod workarea;
 mod winx;
 

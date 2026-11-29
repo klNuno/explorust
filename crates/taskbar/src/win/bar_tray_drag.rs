@@ -1,0 +1,308 @@
+use super::{Bar, Ctx, Effect, LPARAM, drag};
+use crate::geom::BAR_H;
+use crate::right::{Hit, TRAY_SLOT};
+use crate::win::{context, scene::TrayDragView, tray_settings::Registration};
+use windows::Win32::Foundation::{HWND, POINT, RECT};
+use windows::Win32::Graphics::Gdi::ClientToScreen;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetCursorPos, GetWindowRect, WM_LBUTTONDOWN, WM_LBUTTONUP,
+};
+
+pub(super) struct TrayDrag {
+    from: Registration,
+    owner: HWND,
+    start: POINT,
+    active: bool,
+    temporary_flyout: bool,
+    target: Option<Target>,
+    last: POINT,
+    x: f32,
+}
+
+#[derive(Clone, Copy)]
+enum Target {
+    Row(usize),
+    Overflow,
+}
+
+impl Bar {
+    pub(super) fn tray_down(&mut self, hwnd: HWND, lp: LPARAM) -> bool {
+        let Some(i) = self.tray_at(hwnd, lp) else {
+            return false;
+        };
+        let Some(start) = screen_point(hwnd, lp) else {
+            return false;
+        };
+        self.center_cancel();
+        self.close_thumbs();
+        self.side
+            .hold_icon((hwnd == self.hwnd).then(|| self.right_hit(lp)).flatten());
+        self.tray_drag = Some(TrayDrag {
+            from: Registration::icon(&self.side.tray.tray.icons[i]),
+            owner: hwnd,
+            start,
+            active: false,
+            temporary_flyout: false,
+            target: None,
+            last: start,
+            x: 0.0,
+        });
+        self.effects.push(Effect::CaptureWindow(hwnd));
+        self.animate();
+        self.paint();
+        true
+    }
+
+    pub(super) fn tray_move(&mut self, hwnd: HWND, lp: LPARAM) -> bool {
+        if self.tray_drag.is_none() {
+            return false;
+        }
+        if let Some(point) = screen_point(hwnd, lp) {
+            self.update_tray_drag(point);
+            self.paint();
+        }
+        true
+    }
+
+    fn update_tray_drag(&mut self, point: POINT) {
+        let Some(mut movement) = self.tray_drag.take() else {
+            return;
+        };
+        let Some(i) = self.tray_registration(movement.from) else {
+            self.end_tray_drag(movement);
+            return;
+        };
+        if !movement.active
+            && !drag::past_threshold(point.x - movement.start.x, point.y - movement.start.y)
+        {
+            self.tray_drag = Some(movement);
+            return;
+        }
+        if movement.active && point == movement.last {
+            self.tray_drag = Some(movement);
+            return;
+        }
+        movement.last = point;
+        movement.active = true;
+        let is_visible = self.side.tray.tray.icons[i].promoted;
+        let rect = self.window_rect();
+        let scale = self.scale();
+        let x = (point.x - rect.left) as f32 / scale;
+        let y = (point.y - rect.top) as f32 / scale;
+        let l = &self.side.layout;
+        let hit = (0.0..BAR_H).contains(&y).then(|| l.hit(x, y)).flatten();
+        if is_visible
+            && self.side.flyout.is_none()
+            && (hit == Some(Hit::Chevron)
+                || ((-75.0..0.0).contains(&y) && (l.left() - TRAY_SLOT..l.quick.0).contains(&x)))
+        {
+            let (hwnd, monitor, scale) = self.ctx();
+            self.side.open_flyout(
+                &Ctx {
+                    hwnd,
+                    monitor,
+                    scale,
+                    theme: &self.theme,
+                },
+                false,
+            );
+            movement.temporary_flyout |= self.side.flyout.is_some();
+        }
+        let in_flyout = self.side.flyout.as_ref().is_some_and(|f| {
+            let mut rect = RECT::default();
+            unsafe { GetWindowRect(f.popup.hwnd, &mut rect) }.is_ok() && in_rect(point, rect)
+        });
+        movement.target = match hit {
+            Some(Hit::Icon(slot)) => Some(Target::Row(slot)),
+            Some(Hit::Chevron) if !is_visible => Some(Target::Row(0)),
+            _ if is_visible && (in_flyout || hit == Some(Hit::Chevron)) => Some(Target::Overflow),
+            _ => None,
+        };
+        if let Some(Target::Row(slot)) = movement.target {
+            let (left, right) = self.side.layout.icons.get(slot).copied().unwrap_or((
+                self.side.layout.quick.0 - TRAY_SLOT,
+                self.side.layout.quick.0,
+            ));
+            movement.x = if hit == Some(Hit::Chevron) {
+                (left + right) / 2.0
+            } else {
+                x
+            };
+        }
+        self.side.pressed = None;
+        self.side.on_leave();
+        self.tray_drag = Some(movement);
+    }
+
+    pub(super) fn tray_up(&mut self, hwnd: HWND, lp: LPARAM) -> bool {
+        if self.tray_drag.is_none() {
+            return false;
+        }
+        if let Some(point) = screen_point(hwnd, lp) {
+            self.update_tray_drag(point);
+            self.finish_tray_drag(point);
+        } else {
+            self.cancel_drag();
+        }
+        true
+    }
+
+    fn finish_tray_drag(&mut self, point: POINT) {
+        let Some(movement) = self.tray_drag.take() else {
+            return;
+        };
+        if movement.active {
+            if let Some(i) = self.tray_registration(movement.from)
+                && let Some(target) = movement.target
+            {
+                let to = match target {
+                    Target::Row(slot) => Some(slot),
+                    Target::Overflow => None,
+                };
+                self.side.tray.relocate(i, to);
+                self.side.close_flyout();
+            }
+        } else {
+            self.tray_click(&movement, point);
+        }
+        self.end_tray_drag(movement);
+    }
+
+    fn tray_click(&mut self, press: &TrayDrag, point: POINT) {
+        let mut rect = RECT::default();
+        if unsafe { GetWindowRect(press.owner, &mut rect) }.is_err() || !in_rect(point, rect) {
+            return;
+        }
+        let x = point.x - rect.left;
+        let y = point.y - rect.top;
+        let lp = LPARAM(((y as u16 as usize) << 16 | x as u16 as usize) as isize);
+        let Some(i) = self.tray_at(press.owner, lp) else {
+            return;
+        };
+        if Registration::icon(&self.side.tray.tray.icons[i]) != press.from {
+            return;
+        }
+        if press.owner == self.hwnd {
+            let hit = self.right_hit(lp);
+            let (hwnd, monitor, scale) = self.ctx();
+            self.side.on_down(hit, false);
+            let asks = self.side.on_up(
+                hit,
+                false,
+                &Ctx {
+                    hwnd,
+                    monitor,
+                    scale,
+                    theme: &self.theme,
+                },
+            );
+            self.asks(asks);
+        } else {
+            self.side.flyout_mouse(WM_LBUTTONDOWN, x, y, &self.theme);
+            if let Some((sx, _)) = self.side.flyout_mouse(WM_LBUTTONUP, x, y, &self.theme) {
+                self.effects.push(Effect::Context(
+                    context::Kind::Explorust,
+                    sx,
+                    self.window_rect().top,
+                ));
+            }
+        }
+    }
+
+    fn end_tray_drag(&mut self, press: TrayDrag) {
+        self.side.pressed = None;
+        if press.temporary_flyout {
+            self.side.close_flyout();
+        }
+        self.effects.push(Effect::Capture(false));
+        self.paint();
+    }
+
+    pub(super) fn cancel_drag(&mut self) -> bool {
+        if let Some(press) = self.tray_drag.take() {
+            self.end_tray_drag(press);
+            return true;
+        }
+        self.center_cancel()
+    }
+
+    pub(super) fn drag_tick(&mut self) {
+        if (self.tray_drag.is_some() || self.center_held())
+            && unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) } < 0
+        {
+            self.cancel_drag();
+            return;
+        }
+        // Background windows cannot capture globally. Keep tracking when the pointer goes
+        // between the bar and its independently hosted overflow flyout.
+        if self.tray_drag.is_some() || self.center_held() {
+            let mut pos = POINT::default();
+            if unsafe { GetCursorPos(&mut pos) }.is_ok() {
+                if self.tray_drag.is_some() {
+                    self.update_tray_drag(pos);
+                    if unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } >= 0 {
+                        self.finish_tray_drag(pos);
+                    }
+                } else if !in_rect(pos, self.window_rect()) {
+                    self.center_cancel();
+                }
+            }
+        }
+    }
+
+    fn tray_at(&self, hwnd: HWND, lp: LPARAM) -> Option<usize> {
+        if hwnd == self.hwnd {
+            return self.side.icon_at(self.right_hit(lp));
+        }
+        let f = self.side.flyout.as_ref().filter(|f| f.popup.hwnd == hwnd)?;
+        let (x, y) = drag::point(lp);
+        f.icons
+            .get(f.hit(x, y)?)
+            .copied()
+            .filter(|&i| self.side.tray.tray.icons.get(i).is_some())
+    }
+
+    fn tray_registration(&self, key: Registration) -> Option<usize> {
+        self.side
+            .tray
+            .tray
+            .icons
+            .iter()
+            .position(|icon| Registration::icon(icon) == key && !icon.hidden)
+    }
+
+    pub(super) fn tray_drag_handle(&self) -> Option<isize> {
+        let drag = self.tray_drag.as_ref().filter(|d| d.active)?;
+        let i = self.tray_registration(drag.from)?;
+        Some(self.side.tray.tray.icons[i].hicon)
+    }
+
+    pub(super) fn tray_visual(&self) -> Option<TrayDragView> {
+        let drag = self.tray_drag.as_ref().filter(|d| d.active)?;
+        let Some(Target::Row(to)) = drag.target else {
+            return None;
+        };
+        let i = self.tray_registration(drag.from)?;
+        let visible = self.side.tray.visible();
+        let from = visible.iter().position(|&slot| slot == i);
+        Some(TrayDragView {
+            from,
+            to,
+            x: drag.x,
+            icon: self.side.tray.tray.icons[i].hicon,
+        })
+    }
+}
+
+fn screen_point(hwnd: HWND, lp: LPARAM) -> Option<POINT> {
+    let (x, y) = drag::point(lp);
+    let mut pt = POINT { x, y };
+    unsafe { ClientToScreen(hwnd, &mut pt) }
+        .as_bool()
+        .then_some(pt)
+}
+
+fn in_rect(point: POINT, rect: RECT) -> bool {
+    (rect.left..rect.right).contains(&point.x) && (rect.top..rect.bottom).contains(&point.y)
+}

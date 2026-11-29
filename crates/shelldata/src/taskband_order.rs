@@ -1,0 +1,110 @@
+/// Reorders complete pin records while preserving the bytes around them.
+pub fn permute_favorites(blob: &[u8], order: &[usize]) -> Option<Vec<u8>> {
+    let (records, suffix) = split(blob, super::record);
+    if !matches!(suffix.first(), None | Some(0xff)) {
+        return None;
+    }
+    permute(blob, order, records, suffix)
+}
+
+/// Reorders FavoritesResolve's length-prefixed MS-SHLLINK records. Its slot order
+/// corresponds to Favorites; the stored links do not all contain the same PIDL bytes.
+pub fn permute_resolve(blob: &[u8], order: &[usize]) -> Option<Vec<u8>> {
+    let (records, suffix) = split(blob, resolve_record);
+    if !suffix.is_empty() {
+        return None;
+    }
+    permute(blob, order, records, suffix)
+}
+
+fn resolve_record(bytes: &[u8]) -> Option<&[u8]> {
+    const HEADER: [u8; 20] = [
+        76, 0, 0, 0, 1, 20, 2, 0, 0, 0, 0, 0, 192, 0, 0, 0, 0, 0, 0, 70,
+    ];
+    let len = u32::from_le_bytes(bytes.get(..4)?.try_into().ok()?) as usize;
+    let record = bytes.get(..4usize.checked_add(len)?)?;
+    (len >= 76 && record[4..].starts_with(&HEADER)).then_some(record)
+}
+
+fn split(mut rest: &[u8], record: fn(&[u8]) -> Option<&[u8]>) -> (Vec<Option<&[u8]>>, &[u8]) {
+    let mut records = Vec::new();
+    while let Some(entry) = record(rest) {
+        records.push(Some(entry));
+        rest = &rest[entry.len()..];
+    }
+    (records, rest)
+}
+
+fn permute(
+    blob: &[u8],
+    order: &[usize],
+    mut records: Vec<Option<&[u8]>>,
+    suffix: &[u8],
+) -> Option<Vec<u8>> {
+    if order.len() != records.len() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(blob.len());
+    for &index in order {
+        out.extend_from_slice(records.get_mut(index)?.take()?);
+    }
+    out.extend_from_slice(suffix);
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(tag: u8, id: u8) -> [u8; 10] {
+        [tag, 5, 0, 0, 0, 3, 0, id, 0, 0]
+    }
+
+    #[test]
+    fn moves_whole_records_and_round_trips_opaque_bytes() {
+        let a = record(0, 1);
+        let b = record(0x39, 2);
+        let suffix = [0xff, 0x91, 0x92];
+        let original = [&a[..], &b, &suffix].concat();
+        let swapped = permute_favorites(&original, &[1, 0]).unwrap();
+        assert_eq!(swapped, [&b[..], &a, &suffix].concat());
+        assert_eq!(permute_favorites(&swapped, &[1, 0]), Some(original));
+    }
+
+    #[test]
+    fn refuses_a_bad_record_or_invalid_permutation() {
+        let a = record(0, 1);
+        let b = record(0, 2);
+        let malformed = [&a[..], &b[..7]].concat();
+        assert_eq!(permute_favorites(&malformed, &[0, 1]), None);
+        assert_eq!(permute_favorites(&malformed, &[0]), None);
+        let good = [&a[..], &b].concat();
+        assert_eq!(permute_favorites(&good, &[0]), None);
+        assert_eq!(permute_favorites(&good, &[0, 0]), None);
+        assert_eq!(permute_favorites(&good, &[0, 2]), None);
+    }
+
+    #[test]
+    fn reorders_length_prefixed_shell_links_without_reencoding_them() {
+        fn link(payload: &[u8]) -> Vec<u8> {
+            let mut header = [0u8; 76];
+            header[..20].copy_from_slice(&[
+                76, 0, 0, 0, 1, 20, 2, 0, 0, 0, 0, 0, 192, 0, 0, 0, 0, 0, 0, 70,
+            ]);
+            let len = (header.len() + payload.len()) as u32;
+            [&len.to_le_bytes()[..], &header, payload].concat()
+        }
+        let a = link(b"payload for A");
+        let b = link(b"B\0\0");
+        let original = [&a[..], &b].concat();
+        assert_eq!(
+            permute_resolve(&original, &[1, 0]),
+            Some([&b[..], &a].concat())
+        );
+        assert_eq!(permute_resolve(&original, &[0]), None);
+        assert_eq!(
+            permute_resolve(&original[..original.len() - 1], &[0, 1]),
+            None
+        );
+    }
+}

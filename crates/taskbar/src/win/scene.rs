@@ -31,6 +31,8 @@ pub struct Slot<'a> {
     pub progress: Option<(crate::taskband::Progress, f32)>,
     /// The window whose overlay badge shows on this button.
     pub overlay: Option<isize>,
+    pub x_offset: f32,
+    pub dragged: bool,
 }
 
 /// The right side as drawn.
@@ -43,6 +45,14 @@ pub struct RightView<'a> {
     pub pressed: Option<Hit>,
     /// Keyboard focus (Win+B).
     pub focus: Option<Hit>,
+    pub drag: Option<TrayDragView>,
+}
+
+pub struct TrayDragView {
+    pub from: Option<usize>,
+    pub to: usize,
+    pub x: f32,
+    pub icon: isize,
 }
 
 pub struct Scene {
@@ -177,10 +187,22 @@ impl Scene {
                 text::draw(ctx, &self.text, &self.chevron_fmt, "\u{E70E}", a, b, G::CHEVRON_BASELINE, &ink, false);
             }
             for (i, (a, b)) in l.icons.iter().enumerate() {
+                let (a, b) = if let Some(drag) = &v.drag && let Some(from) = drag.from {
+                    if i == from {
+                        continue;
+                    }
+                    l.icons[crate::reorder::shifted_slot(i, from, drag.to)]
+                } else {
+                    (*a, *b)
+                };
                 let Some(Some(bmp)) = v.icons.get(i).and_then(|h| self.tray.get(h)) else { continue };
                 let s = right::TRAY_ICON;
                 let x = ((a + b) / 2.0 - s / 2.0).round();
                 ctx.DrawBitmap(bmp, Some(&rect(x, right::GLYPH_TOP, s, s)), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None);
+            }
+            if let Some(drag) = &v.drag && let Some(Some(bmp)) = self.tray.get(&drag.icon) {
+                let s = right::TRAY_ICON;
+                ctx.DrawBitmap(bmp, Some(&rect(drag.x - s / 2.0, right::GLYPH_TOP, s, s)), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None);
             }
             for (g, x) in v.glyphs.iter().zip(&l.glyphs) {
                 text::draw(ctx, &self.text, &self.glyph_fmt, &g.to_string(), *x, x + right::GLYPH, G::GLYPH_BASELINE, &ink, false);
@@ -240,8 +262,9 @@ impl Scene {
             let k = self.scale;
             ctx.SetTransform(&Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: 0.0, M32: 0.0 });
             ctx.FillRectangle(&rect(0.0, 0.0, self.width, 1.0 / k), &self.brush(theme.top_line)?);
-            for (i, b) in slots.iter().enumerate() {
-                let cx = row.cx(i);
+            let slots = slots.iter().enumerate();
+            for (i, b) in slots.clone().filter(|(_, b)| !b.dragged).chain(slots.filter(|(_, b)| b.dragged)) {
+                let cx = row.cx(i) + b.x_offset;
                 let (ox, y, w, h) = G::BUTTON_BG;
                 let bg = rect(cx + ox, y, w, h);
                 let rr = D2D1_ROUNDED_RECT { rect: bg, radiusX: G::BUTTON_RADIUS, radiusY: G::BUTTON_RADIUS };
@@ -250,6 +273,9 @@ impl Scene {
                     fill = theme.active_bg.3;
                 }
                 fill = fill.max(b.hover * theme.hover_bg.3);
+                if b.dragged {
+                    fill = fill.max(theme.hover_bg.3);
+                }
                 if b.press > 0.0 {
                     fill = fill * (1.0 - b.press) + theme.press_bg.3 * b.press;
                 }
