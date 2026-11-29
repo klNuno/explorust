@@ -55,24 +55,25 @@ pub fn filetime_to_unix(ft: FILETIME) -> i64 {
 }
 
 /// Every app of `shell:AppsFolder`, sorted as All apps lists them. COM (STA) must be up.
-pub fn load(icon_px: i32) -> Vec<App> {
+pub fn load(icon_px: i32) -> Option<Vec<App>> {
     let mut out = Vec::new();
     // SAFETY: shell namespace calls on this thread's apartment.
     unsafe {
         let Ok(folder) = SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from("shell:AppsFolder"), None) else {
             log::line("apps: shell:AppsFolder not found");
-            return out;
+            return None;
         };
         let Ok(items) = folder.BindToHandler::<_, IEnumShellItems>(None, &BHID_EnumItems) else {
             log::line("apps: shell:AppsFolder not enumerable");
-            return out;
+            return None;
         };
         let installed_key = install_time_key();
         let mut logged_props = false;
         loop {
             let mut one = [None];
             let mut n = 0u32;
-            if items.Next(&mut one, Some(&mut n)).is_err() || n == 0 {
+            items.Next(&mut one, Some(&mut n)).ok()?;
+            if n == 0 {
                 break;
             }
             let Some(item) = one[0].take() else { break };
@@ -100,7 +101,7 @@ pub fn load(icon_px: i32) -> Vec<App> {
         }
     }
     out.sort_by_key(|a| model::sort_key(&a.name));
-    out
+    Some(out)
 }
 
 /// The property Windows keeps an app's install time in, by name.

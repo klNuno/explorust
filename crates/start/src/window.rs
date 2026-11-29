@@ -2,12 +2,12 @@
 //! menu window, cloaked until a command shows it. Handlers compute what to do under a short borrow
 //! of the state and act after it, since SetForegroundWindow and menus re-enter the window procedure.
 
-use crate::apps::{self, App};
+use crate::apps;
 use crate::layout::{self as L, Hit};
 use crate::power::{self, Power};
-use crate::recent::{self, Recent};
 use crate::scene::{RecKind, Start, View};
-use crate::{index, log, menu, model, strings};
+use crate::{index, log, menu, model, shortcuts, strings};
+use shortcuts::{Key, Shortcut};
 use render::style::{self, Part, WindowStyle};
 use std::cell::{Cell, RefCell};
 use std::time::Instant;
@@ -16,34 +16,29 @@ use windows::Win32::Globalization::GetUserDefaultUILanguage;
 use windows::Win32::Graphics::Dwm::{
     DWMWA_CLOAK, DwmFlush, DwmSetWindowAttribute,
 };
-use windows::Win32::Graphics::Gdi::{ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint};
+use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::Security::Authentication::Identity::{GetUserNameExW, NameDisplay};
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, INPUT, INPUT_MOUSE, ReleaseCapture, SendInput, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_APPS, VK_DOWN, VK_ESCAPE, VK_LEFT,
-    VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP,
+    GetKeyState, INPUT, INPUT_MOUSE, ReleaseCapture, SendInput, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_APPS, VK_DOWN, VK_ESCAPE, VK_F10, VK_LEFT,
+    VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_core::{HSTRING, PCWSTR, PWSTR, w};
 
+mod data;
 mod field;
+mod position;
 mod search;
 
-const WM_LOADED: u32 = WM_APP + 1;
 const WM_SETTINGS: u32 = WM_APP + 3;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const MENU_CLASS: PCWSTR = w!("explorust.start.menu");
 /// Acrylic tint, ABGR: Windows 11's dark Start base (#202020) at about 75%.
 const TINT: u32 = 0xC020_2020;
-
-struct Loaded {
-    apps: Vec<App>,
-    recents: Vec<Recent>,
-}
 
 thread_local! {
     static ST: RefCell<Option<Start>> = const { RefCell::new(None) };
@@ -63,6 +58,7 @@ fn menu_hwnd() -> HWND {
 }
 
 pub fn run() {
+    let previous_dpi = position::enter_dpi_context();
     // SAFETY: COM for this thread only (STA, the UI thread).
     let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
     log::line("start: run");
@@ -74,7 +70,12 @@ pub fn run() {
         // SAFETY: a plain message loop on this thread.
         while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
             unsafe {
-                let _ = TranslateMessage(&msg);
+                // Space on a focused control invokes it, so it must not also queue search text.
+                if !(msg.hwnd == menu_hwnd() && msg.message == WM_KEYDOWN
+                    && msg.wParam.0 as u16 == VK_SPACE.0 && space_activates())
+                {
+                    let _ = TranslateMessage(&msg);
+                }
                 DispatchMessageW(&msg);
             }
         }
@@ -88,6 +89,8 @@ pub fn run() {
         }
     }
     MENU.with(|m| m.set(0));
+    data::reset();
+    position::restore_dpi_context(previous_dpi);
     log::line("start: stopped");
     if com {
         // SAFETY: balances the CoInitializeEx above.
@@ -131,14 +134,14 @@ fn create() -> windows_core::Result<()> {
                 }
             });
         }));
-        let scale = GetDpiForWindow(hwnd) as f32 / 96.0;
+        let scale = position::window_scale(hwnd, 1.0);
         let (x, y, w, h) = L::place(0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN), scale);
         let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
         let s = strings::for_langid(GetUserDefaultUILanguage());
         let start = Start::new(hwnd, scale, s, user_name())?;
         ST.with(|c| *c.borrow_mut() = Some(start));
         log::line(&format!("start: resident window ready, cloaked, scale {scale}, {}", if s.french { "fr" } else { "en" }));
-        spawn_loader(hwnd, (L::TILE_ICON * scale).round() as i32);
+        data::request();
         search::start(hwnd, (L::LIST_ICON * scale).round() as i32);
     }
     Ok(())
@@ -152,63 +155,6 @@ fn user_name() -> String {
         return String::from_utf16_lossy(&buf[..n as usize]);
     }
     std::env::var("USERNAME").unwrap_or_default()
-}
-
-fn spawn_loader(hwnd: HWND, px: i32) {
-    let target = hwnd.0 as isize;
-    let _ = std::thread::Builder::new().name("start-apps".into()).spawn(move || {
-        // SAFETY: COM for this worker thread; the boxed result is handed to the UI thread or freed.
-        unsafe {
-            let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
-            let t = Instant::now();
-            let apps = apps::load(px);
-            let apps_ms = t.elapsed().as_millis();
-            let recents = recent::load(px, L::REC_COLS * L::REC_ROWS);
-            log::line(&format!(
-                "apps: {} from shell:AppsFolder in {apps_ms} ms ({} with icons), {} recent files",
-                apps.len(),
-                apps.iter().filter(|a| a.icon.is_some()).count(),
-                recents.len()
-            ));
-            let b = Box::into_raw(Box::new(Loaded { apps, recents }));
-            if PostMessageW(Some(HWND(target as _)), WM_LOADED, WPARAM(0), LPARAM(b as isize)).is_err() {
-                drop(Box::from_raw(b));
-            }
-            if com {
-                CoUninitialize();
-            }
-        }
-    });
-}
-
-fn now_unix() -> i64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
-}
-
-fn on_loaded(l: Loaded) {
-    with(|s| {
-        s.usage = crate::sources::load_usage();
-        s.set_apps(l.apps, l.recents, now_unix());
-        let (pins, defaults) = apps::load_pins();
-        if defaults {
-            s.pins = pins.into_iter().filter(|p| s.apps.iter().any(|a| a.aumid.eq_ignore_ascii_case(p))).collect();
-            log::line(&format!("pins: no pins file, Windows' default pins installed here: {}", s.pins.len()));
-            apps::save_pins(&s.pins);
-        } else {
-            s.pins = pins;
-        }
-        log::line(&format!(
-            "pins: {} pinned, {} on the grid, {} pages; recommended {}",
-            s.pins.len(),
-            s.pinned().len(),
-            s.pages(),
-            s.recs.len()
-        ));
-        s.warm();
-        if s.shown {
-            let _ = s.draw();
-        }
-    });
 }
 
 /// Class and process of a window, for the deactivation log.
@@ -277,37 +223,33 @@ fn open(search: bool, msg_time: i32) {
     search::reset_input();
     // SAFETY: tick count and window queries.
     let (queued, prev) = unsafe { ((GetTickCount() as i32).wrapping_sub(msg_time), GetForegroundWindow()) };
-    let Some(Some((hwnd, scale))) = with(|s| {
+    let hwnd = menu_hwnd();
+    let Some(bounds) = position::prepare_open(hwnd) else { return };
+    if with(|s| {
         s.reset();
-        let w = (L::W * s.scale).round() as u32;
-        let h = (L::H * s.scale).round() as u32;
-        if let Err(e) = s.resize_surface(w, h) {
+        if let Err(e) = s.resize_surface(bounds.w as u32, bounds.h as u32) {
             log::line(&format!("start resize: {e}"));
-            return None;
+            return false;
         }
+        s.scale = bounds.scale;
         if search {
             s.search_focus = true;
             s.focus = Hit::Search;
         }
         if let Err(e) = s.draw() {
             log::line(&format!("start draw: {e}"));
-            return None;
+            return false;
         }
         s.shown = true;
         s.prev_fg = prev;
-        Some((s.hwnd, s.scale))
-    }) else {
+        true
+    }) != Some(true) {
         return;
-    };
+    }
+    data::request();
+    let position::Bounds { x, y, w, h, scale } = bounds;
     // SAFETY: positions, uncloaks and focuses our own window.
     unsafe {
-        let mut pt = POINT::default();
-        let _ = GetCursorPos(&mut pt);
-        let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY);
-        let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-        let _ = GetMonitorInfoW(mon, &mut mi);
-        let rc = mi.rcMonitor;
-        let (x, y, w, h) = L::place(rc.left, rc.right, rc.bottom, scale);
         let slide = (L::SLIDE * scale).round();
         let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y + slide as i32, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
         cloak(hwnd, false);
@@ -428,6 +370,7 @@ fn end_search_drag() -> bool {
     }
     // SAFETY: releases this thread's capture after dropping the state borrow.
     let _ = unsafe { ReleaseCapture() };
+    data::apply();
     true
 }
 
@@ -449,12 +392,24 @@ fn activate(hit: Hit) {
             Hit::AllApps => {
                 s.view = View::AllApps;
                 s.scroll = 0.0;
+                s.focus = Hit::Back;
+                s.search_focus = false;
                 s.dirty = true;
                 Act::None
             }
             Hit::Back => {
-                s.view = View::Main;
-                s.dirty = true;
+                if s.view == View::Letters {
+                    s.close_letters();
+                } else {
+                    s.view = View::Main;
+                    s.focus = Hit::AllApps;
+                    s.search_focus = false;
+                    s.dirty = true;
+                }
+                Act::None
+            }
+            Hit::Letter(letter) => {
+                s.select_letter(letter);
                 Act::None
             }
             Hit::PageDot(p) => {
@@ -510,6 +465,7 @@ fn popup(x: f32, y: f32, items: &[(u32, &str)], up: bool) -> u32 {
     let (sx, sy) = screen_point(hwnd, x, y, scale);
     let id = menu::pick(hwnd, sx, sy, items, up);
     with(|s| s.menu_open = false);
+    data::after_menu(hwnd);
     id
 }
 
@@ -591,7 +547,28 @@ fn context_on(hit: Hit, x: f32, y: f32) {
     });
 }
 
-fn key(vk: u16) {
+fn space_activates() -> bool {
+    with(|s| {
+        s.shown && shortcuts::shortcut(Key::Space, false, s.focus, s.view == View::Search).is_some()
+    }) == Some(true)
+}
+
+fn control_key(vk: u16) -> Option<Key> {
+    match vk {
+        v if v == VK_RETURN.0 => Some(Key::Enter),
+        v if v == VK_SPACE.0 => Some(Key::Space),
+        v if v == VK_APPS.0 => Some(Key::Menu),
+        v if v == VK_F10.0 => Some(Key::F10),
+        _ => None,
+    }
+}
+
+fn shift_down() -> bool {
+    // SAFETY: reads the Shift state of this key event.
+    unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 }
+}
+
+fn key(vk: u16, repeat: bool) {
     if field::key(vk) {
         return;
     }
@@ -607,16 +584,23 @@ fn key(vk: u16) {
         if !s.shown {
             return Act::None;
         }
+        if let Some(shortcut) = control_key(vk).and_then(|key| {
+            shortcuts::shortcut(key, matches!(key, Key::F10) && shift_down(), s.focus, s.view == View::Search)
+        }) {
+            return match shortcut {
+                Shortcut::Activate(_) if vk == VK_SPACE.0 && repeat => Act::None,
+                Shortcut::Activate(hit) => Act::Activate(hit),
+                Shortcut::Context(hit) => Act::Context(hit),
+                Shortcut::SearchContext => Act::SearchContext,
+            };
+        }
         match vk {
+            v if v == VK_ESCAPE.0 && s.view == View::Letters => Act::Activate(Hit::Back),
             v if v == VK_ESCAPE.0 => Act::Hide,
             v if v == VK_TAB.0 => {
-                // SAFETY: reads the Shift state of this key event.
-                let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
-                s.tab(shift);
+                s.tab(shift_down());
                 Act::None
             }
-            v if v == VK_RETURN.0 && !matches!(s.focus, Hit::None | Hit::Search) => Act::Activate(s.focus),
-            v if v == VK_APPS.0 && matches!(s.focus, Hit::Tile(_) | Hit::Row(_)) => Act::Context(s.focus),
             v if (v == VK_LEFT.0 || v == VK_RIGHT.0 || v == VK_UP.0 || v == VK_DOWN.0) && s.view != View::Search => {
                 let (dx, dy) = match v {
                     _ if v == VK_LEFT.0 => (-1, 0),
@@ -631,7 +615,6 @@ fn key(vk: u16) {
                 Hit::Action(i) => i,
                 _ => 0,
             }),
-            v if v == VK_APPS.0 && s.view == View::Search => Act::SearchContext,
             v if (v == VK_DOWN.0 || v == VK_UP.0) && s.view == View::Search => {
                 s.focus = Hit::None;
                 s.move_selection(if v == VK_DOWN.0 { 1 } else { -1 });
@@ -748,10 +731,23 @@ unsafe extern "system" fn menu_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
             search::settings_loaded(*b);
             return LRESULT(0);
         }
-        WM_LOADED => {
-            // SAFETY: the pointer was made by Box::into_raw in the loader and is posted once.
-            let l = unsafe { Box::from_raw(lp.0 as *mut Loaded) };
-            on_loaded(*l);
+        data::WM_LOADED => {
+            // SAFETY: the pointer was made by Box::into_raw and posted once by the loader.
+            data::loaded(unsafe { Box::from_raw(lp.0 as *mut data::Snapshot) });
+            return LRESULT(0);
+        }
+        data::WM_APPLY_DATA => {
+            data::apply();
+            return LRESULT(0);
+        }
+        WM_DPICHANGED => {
+            if with(|s| s.shown) == Some(true) {
+                position::queue_rescale(h);
+            }
+            return LRESULT(0);
+        }
+        position::WM_RESCALE => {
+            position::rescale(h);
             return LRESULT(0);
         }
         WM_ACTIVATE => {
@@ -760,7 +756,13 @@ unsafe extern "system" fn menu_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
             }
         }
         WM_KEYDOWN => {
-            key(wp.0 as u16);
+            key(wp.0 as u16, lp.0 & (1 << 30) != 0);
+            return LRESULT(0);
+        }
+        WM_SYSKEYDOWN | WM_SYSKEYUP if wp.0 as u16 == VK_F10.0 && shift_down() => {
+            if msg == WM_SYSKEYDOWN {
+                key(VK_F10.0, lp.0 & (1 << 30) != 0);
+            }
             return LRESULT(0);
         }
         WM_CHAR => {

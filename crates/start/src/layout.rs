@@ -128,6 +128,11 @@ pub fn place(mon_left: i32, mon_right: i32, mon_bottom: i32, scale: f32) -> (i32
     (x, y, w, h)
 }
 
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn scale_for_dpi(dpi: u32, current: f32) -> f32 {
+    if dpi == 0 { current } else { dpi as f32 / 96.0 }
+}
+
 /// What the pointer is over in the main view.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Hit {
@@ -139,6 +144,7 @@ pub enum Hit {
     PageDot(usize),
     Rec(usize),
     Row(usize),
+    Letter(char),
     /// An action of the search preview panel.
     Action(usize),
     User,
@@ -220,5 +226,14 @@ mod tests {
         assert_eq!(place(0, 1280, 800, 1.0), (319, 14, 642, 726));
         assert_eq!(pages(0), 1);
         assert_eq!(pages(19), 2);
+    }
+
+    #[test]
+    fn placement_uses_the_destination_monitor_dpi_before_drawing() {
+        let scale = scale_for_dpi(144, 1.0);
+        assert_eq!(place(-1920, 0, 1440, scale), (-1442, 261, 963, 1089));
+        let scale = scale_for_dpi(96, scale);
+        assert_eq!(place(0, 1280, 800, scale), (319, 14, 642, 726));
+        assert_eq!(scale_for_dpi(0, 1.25), 1.25);
     }
 }

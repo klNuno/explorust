@@ -99,8 +99,7 @@ impl Start {
     /// Ranks apps and settings and runs the calculator for `q`, all in memory; files come later.
     /// Returns the new generation for the index query.
     pub fn set_query(&mut self, q: String) -> u64 {
-        let uses = &self.app_uses;
-        let apps = search::rank(&self.app_index, |i| search::use_bonus(uses.get(i).copied().unwrap_or(0)), &q, 12);
+        let apps = self.rank_apps(&q);
         let settings = search::rank(&self.settings_index, |_| 0, &q, 12);
         let calc = search::calc(&q).map(|v| (q.trim().to_string(), search::format_number(v, self.s.french)));
         let f = &mut self.found;
@@ -126,6 +125,16 @@ impl Start {
         self.rebuild_rows(None);
         self.dirty = true;
         self.found.generation
+    }
+
+    fn rank_apps(&self, query: &str) -> Vec<(usize, u32)> {
+        search::rank(&self.app_index, |i| search::use_bonus(self.app_uses.get(i).copied().unwrap_or(0)), query, 12)
+    }
+
+    pub fn refresh_app_results(&mut self) {
+        self.found.apps = self.rank_apps(&self.query);
+        self.rebuild_rows(None);
+        self.scroll = 0.0;
     }
 
     /// Adds a batch of files from the index; false when it belongs to an older query.
