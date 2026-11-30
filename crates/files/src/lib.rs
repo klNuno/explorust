@@ -16,12 +16,18 @@
 //! runs its message loop and returns on `bus::Command::Shutdown` or `WM_QUIT`.
 
 #[cfg(any(test, target_os = "windows"))]
+mod address;
+#[cfg(any(test, target_os = "windows"))]
 mod cut;
 pub mod edit;
+#[cfg(any(test, target_os = "windows"))]
+mod file_commands;
 pub mod handler;
 pub mod handover;
 pub mod history;
 pub mod layout;
+#[cfg(any(test, target_os = "windows"))]
+mod panes;
 mod scope;
 #[cfg(any(test, target_os = "windows"))]
 mod search_delivery;

@@ -1,6 +1,8 @@
 //! The Files part on its UI thread: the command window `explorust.files` (bus commands and the
 //! `WM_COPYDATA` handover) and the message loop.
 
+mod address;
+mod breadcrumb;
 mod chrome;
 mod clipboard;
 mod details;

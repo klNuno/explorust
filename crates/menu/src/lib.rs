@@ -18,7 +18,7 @@ pub use model::CommandItem;
 mod win;
 
 #[cfg(target_os = "windows")]
-pub use win::{ClipboardRoute, TrackingTip, hook, hook_with_clipboard, prewarm, show, track_commands};
+pub use win::{ClipboardRoute, TrackingTip, hook, hook_with_clipboard, new_item, prewarm, show, track_commands};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClipboardVerb {

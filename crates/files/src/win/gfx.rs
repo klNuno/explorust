@@ -202,7 +202,7 @@ impl Canvas {
 
     /// Width of `s` in `f`.
     pub fn measure(&self, f: &Format, s: &str) -> f32 {
-        let Some(l) = self.layout(f, s, 4000.0) else { return 0.0 };
+        let Some(l) = self.layout(f, s, 1_000_000.0) else { return 0.0 };
         let mut m = DWRITE_TEXT_METRICS::default();
         let _ = unsafe { l.GetMetrics(&mut m) };
         m.widthIncludingTrailingWhitespace
@@ -210,11 +210,28 @@ impl Canvas {
 
     /// X offset of the UTF-16 position `pos` in `s`.
     pub fn caret_x(&self, f: &Format, s: &str, pos: usize) -> f32 {
-        let Some(l) = self.layout(f, s, 4000.0) else { return 0.0 };
+        let Some(l) = self.layout(f, s, 1_000_000.0) else { return 0.0 };
         let (mut x, mut y) = (0.0, 0.0);
         let mut m = DWRITE_HIT_TEST_METRICS::default();
         let _ = unsafe { l.HitTestTextPosition(pos as u32, false, &mut x, &mut y, &mut m) };
         x
+    }
+
+    pub fn hit_text(&self, f: &Format, s: &str, x: f32) -> usize {
+        let Some(layout) = self.layout(f, s, 1_000_000.0) else { return 0 };
+        let mut trailing = windows::core::BOOL(0);
+        let mut inside = windows::core::BOOL(0);
+        let mut metrics = DWRITE_HIT_TEST_METRICS::default();
+        if unsafe { layout.HitTestPoint(x, 0.0, &mut trailing, &mut inside, &mut metrics) }.is_err() {
+            return 0;
+        }
+        (metrics.textPosition + if trailing.as_bool() { metrics.length } else { 0 }) as usize
+    }
+
+    pub fn with_clip(&self, bounds: D2D_RECT_F, draw: impl FnOnce()) {
+        unsafe { self.ctx.PushAxisAlignedClip(&bounds, D2D1_ANTIALIAS_MODE_ALIASED) };
+        draw();
+        unsafe { self.ctx.PopAxisAlignedClip() };
     }
 
     /// A Segoe Fluent Icons glyph centered on (cx, cy).

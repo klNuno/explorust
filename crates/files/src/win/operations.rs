@@ -14,6 +14,7 @@ pub const MSG_OPERATION: u32 = WM_APP + 0x12B;
 
 pub enum Action {
     Address { text: String, request: usize },
+    BreadcrumbChildren { parent: Pidl, request: usize },
     Delete { items: Vec<Pidl>, results: Option<usize> },
     Paste(PasteTarget, clipboard::Pending),
     NewFolder(Pidl, &'static str),
@@ -28,6 +29,7 @@ impl Action {
 
 pub enum Response {
     Address { tab: usize, request: usize, destination: Result<Option<Pidl>> },
+    BreadcrumbChildren { tab: usize, request: usize, entries: Vec<(String, Pidl)> },
     Refresh { tab: usize, folder: Pidl },
     Deleted { tab: usize, results: usize, items: Vec<Pidl> },
     ClipboardTimedOut,
@@ -276,8 +278,14 @@ fn perform(owner: HWND, job: Job) -> Option<Response> {
             });
             if let Err(error) = &destination {
                 log::line(&format!("address: navigation failed for {text:?} (HRESULT {:#010x}): {error}", error.code().0 as u32));
+            } else {
+                super::address::record(text);
             }
             return Some(Response::Address { tab, request, destination });
+        }
+        Action::BreadcrumbChildren { parent, request } => {
+            let entries = super::breadcrumb::children(&parent);
+            return Some(Response::BreadcrumbChildren { tab, request, entries });
         }
         Action::Delete { items, results } => {
             let result = with_dialog_owner(owner, || shell::delete_items(owner, &items));

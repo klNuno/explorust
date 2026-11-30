@@ -3,6 +3,7 @@
 //! and the history of the places it showed.
 
 use crate::history::{History, Move};
+use crate::panes::show_navigation;
 use crate::view_mode;
 use crate::win::{frame, log};
 use crate::win::shell::{self, Pidl};
@@ -127,6 +128,7 @@ struct Site {
     hwnd: HWND,
     id: usize,
     searching: bool,
+    navigation_pane: bool,
 }
 
 impl IServiceProvider_Impl for Site_Impl {
@@ -176,7 +178,7 @@ impl IExplorerPaneVisibility_Impl for Site_Impl {
         let ep = unsafe { *ep };
         let on = (EPS_DEFAULT_ON.0 | EPS_FORCE.0) as u32;
         let off = (EPS_DEFAULT_OFF.0 | EPS_FORCE.0) as u32;
-        Ok(if ep == EP_NavPane && !self.searching {
+        Ok(if ep == EP_StatusBar || ep == EP_NavPane && show_navigation(self.navigation_pane, self.searching) {
             on
         } else {
             // Commands bar, ribbon, preview pane, the Windows 7 query pane: ours or none.
@@ -194,14 +196,14 @@ pub struct Browser {
 }
 
 impl Browser {
-    fn new(hwnd: HWND, rc: RECT, searching: bool) -> Result<Self> {
+    fn new(hwnd: HWND, rc: RECT, searching: bool, navigation_pane: bool) -> Result<Self> {
         static NEXT_BROWSER: AtomicUsize = AtomicUsize::new(1);
         let id = NEXT_BROWSER.fetch_add(1, Ordering::Relaxed);
         let results = searching.then(|| Rc::new(ResultsNavigation::default()));
         let search_active = Rc::new(Cell::new(false));
         unsafe {
             let eb: IExplorerBrowser = CoCreateInstance(&ExplorerBrowser, None, CLSCTX_INPROC_SERVER)?;
-            let site: IServiceProvider = Site { hwnd, id, searching }.into();
+            let site: IServiceProvider = Site { hwnd, id, searching, navigation_pane }.into();
             eb.SetOptions(EBO_SHOWFRAMES | EBO_NOBORDER | EBO_NOTRAVELLOG)?;
             // Column headers only in Details, as File Explorer shows them (none over tiles or icons).
             let flags = FWF_NOWEBVIEW.0 | FWF_NOHEADERINALLVIEWS.0;
@@ -309,11 +311,11 @@ pub struct Tab {
 }
 
 impl Tab {
-    pub fn new(hwnd: HWND, id: usize, rc: RECT) -> Result<Self> {
+    pub fn new(hwnd: HWND, id: usize, rc: RECT, navigation_pane: bool) -> Result<Self> {
         Ok(Self {
             id,
             hwnd,
-            host: Browser::new(hwnd, rc, false)?,
+            host: Browser::new(hwnd, rc, false, navigation_pane)?,
             results: None,
             history: History::new(),
             title: String::new(),
@@ -374,7 +376,7 @@ impl Tab {
 
     pub fn search_browser(&mut self, index: bool) -> Result<&Browser> {
         if self.results.as_ref().is_none_or(|(mode, _)| *mode != index) {
-            let browser = Browser::new(self.hwnd, self.results_rect(), true)?;
+            let browser = Browser::new(self.hwnd, self.results_rect(), true, false)?;
             self.results = Some((index, browser));
         }
         Ok(&self.results.as_ref().unwrap().1)
@@ -457,6 +459,22 @@ impl Tab {
         self.rect.set(rc);
         self.host.set_rect(rc);
         self.layout_results();
+    }
+
+    pub fn navigation_browser(&self, visible: bool) -> Result<Browser> {
+        // ExplorerBrowser reads the navigation pane policy when it builds its frames.
+        let host = Browser::new(self.hwnd, self.rect.get(), false, visible)?;
+        host.show(false);
+        if let Some(place) = self.history.current() {
+            unsafe { host.eb.BrowseToIDList(place.as_ptr(), SBSP_SAMEBROWSER | SBSP_ACTIVATE_NOFOCUS)?; }
+        }
+        host.search_active.set(self.host.search_active.get());
+        Ok(host)
+    }
+
+    pub fn replace_navigation_browser(&mut self, host: Browser, active: bool) {
+        self.host = host;
+        self.show(active);
     }
 
     pub fn layout_results(&self) {
