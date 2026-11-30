@@ -20,6 +20,7 @@ use super::log;
 use super::notification_state;
 use crate::geom::{self as G, Row};
 use crate::model::{Action, Group, Model};
+use crate::native_pins::NativePins;
 use crate::pins::{self, Pin};
 use crate::theme::Theme;
 use render::style::{self, Material, Native, Part, WindowStyle};
@@ -114,6 +115,7 @@ struct Bar {
     model: Model,
     pins: Vec<Pin<PinData>>,
     pin_inbox: pin_worker::Inbox,
+    native_pins: NativePins,
     pin_order: super::pin_order::PinOrder,
     center_drag: drag::CenterDrag,
     tray_drag: Option<tray_drag::TrayDrag>,
@@ -364,6 +366,7 @@ fn create(class: &HSTRING) -> windows_core::Result<()> {
             model,
             pins: Vec::new(),
             pin_inbox: pin_inbox.clone(),
+            native_pins: NativePins::default(),
             pin_order: Default::default(),
             center_drag: Default::default(),
             tray_drag: None,
@@ -681,21 +684,20 @@ impl Bar {
         let n = self.groups.len() + 1;
         self.hover_v.resize(n, 0.0);
         self.press_v.resize(n, 0.0);
-        if let Some(slot) = self.focus_slot() {
-            // Refresh the key as well as the slot when a pin learns its app identity.
-            self.focus = Some(pins::Focus::at(slot, &self.groups, &self.pins));
-        } else {
-            self.focus = None;
-        }
+        pins::Focus::reconcile(&mut self.focus, &self.groups, &self.pins, self.native_pins.pidls());
         self.load_icons();
     }
 
     fn focus_slot(&self) -> Option<usize> {
-        self.focus.as_ref()?.slot(&self.groups, &self.pins)
+        self.focus.as_ref()?.slot(&self.groups, &self.pins, self.native_pins.pidls())
+    }
+
+    fn reload_native_pins(&mut self) {
+        pin_worker::start(self.hwnd, (G::ICON * self.scale()).round() as i32, &self.pin_inbox);
     }
 
     fn receive_pins(&mut self) {
-        let updates = std::mem::take(&mut *self.pin_inbox.lock().unwrap());
+        let updates = self.pin_inbox.lock().unwrap().take();
         if updates.is_empty() {
             return;
         }
@@ -704,8 +706,10 @@ impl Bar {
         for update in updates {
             match update {
                 Update::Slots(pidls) => {
-                    self.pins.splice(..0, pins::placeholders(pidls.len()));
-                    self.pin_order = super::pin_order::PinOrder::new(pidls);
+                    self.center_drag.remap(self.native_pins.pidls(), &pidls);
+                    pins::replace_native(&mut self.pins, &mut self.focus, self.native_pins.pidls(), pidls.len());
+                    self.pin_order = super::pin_order::PinOrder::new(pidls.clone());
+                    self.native_pins.replace(pidls);
                     changed = true;
                 }
                 Update::Resolved(slot, item) => {
@@ -731,6 +735,16 @@ impl Bar {
             }
         }
         if changed {
+            let native = &self.native_pins;
+            self.pins.retain(|p| {
+                // A session unpin of File Explorer covers every shortcut that merges into its group.
+                let key = if p.item.as_ref().is_some_and(|item| item.file_explorer) {
+                    crate::task_windows::EXPLORER_KEY
+                } else {
+                    p.key.as_str()
+                };
+                !p.source.is_some_and(|source| native.hides(source, key))
+            });
             self.model.pins = pins::model_keys(
                 &mut self.pins,
                 self.focus.as_mut(),
@@ -1417,13 +1431,16 @@ impl Bar {
             }
             jump::Pick::Pin => {
                 if let Some(pi) = g.pin {
-                    self.pins.remove(pi);
+                    if let Some(source) = self.pins.remove(pi).source {
+                        self.native_pins.hide(source, g.key.clone());
+                    }
                     self.model.pins.remove(pi);
                     log::line(&format!("unpinned {} (this session; Taskband not written)", g.key));
                 } else {
                     let id = self.ids.get(&g.key).cloned().unwrap_or_else(|| g.key.clone());
                     let exe = g.wins.first().and_then(|h| self.exes.get(h)).cloned().unwrap_or_default();
                     if let Some(item) = jumplist::pin_item(&g.key, &id, &exe) {
+                        self.native_pins.unhide(&g.key);
                         let icon = pin_worker::image(&item, (G::ICON * self.scale()).round() as i32);
                         self.pins.push(Pin {
                             source: None,
@@ -1543,16 +1560,21 @@ impl Bar {
         }
         self.keep_focus_shown();
         let n = self.row().buttons;
-        // With every button hidden only Escape, handled above, still applies.
-        let Some(f) = self.focus_slot().filter(|&f| f < n) else { return false };
-        if vk == VK_APPS.0 {
-            self.effects.push(if f == 0 { Effect::WinX } else { Effect::JumpList(f) });
-            return true;
-        }
-        match vk {
-            v if v == VK_LEFT.0 => self.focus = Some(pins::Focus::at((f + n - 1) % n, &self.groups, &self.pins)),
-            v if v == VK_RIGHT.0 => self.focus = Some(pins::Focus::at((f + 1) % n, &self.groups, &self.pins)),
-            v if v == VK_RETURN.0 || v == VK_SPACE.0 => {
+        let slot = self.focus_slot().filter(|&f| f < n);
+        match (vk, slot) {
+            (v, Some(f)) if v == VK_APPS.0 => {
+                self.effects.push(if f == 0 { Effect::WinX } else { Effect::JumpList(f) });
+                return true;
+            }
+            (v, f) if v == VK_LEFT.0 && n > 0 && self.focus.is_some() => {
+                let next = f.map_or(n - 1, |f| (f + n - 1) % n);
+                self.focus = Some(pins::Focus::at(next, &self.groups, &self.pins));
+            }
+            (v, f) if v == VK_RIGHT.0 && n > 0 && self.focus.is_some() => {
+                let next = f.map_or(0, |f| (f + 1) % n);
+                self.focus = Some(pins::Focus::at(next, &self.groups, &self.pins));
+            }
+            (v, Some(f)) if v == VK_RETURN.0 || v == VK_SPACE.0 => {
                 self.focus = None;
                 self.activate_slot(f, false);
             }
@@ -1588,6 +1610,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 }
 
 fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+    if msg == bus::MSG_TASKBAR_BEFORE_PIN {
+        with_bar(|b| {
+            // Capture any native removal before the next action can put its PIDL back.
+            if let Some(pidls) = pin_worker::read_snapshot() {
+                b.native_pins.observe(&pidls);
+            }
+        })?;
+        return Some(LRESULT(0));
+    }
+    if msg == bus::MSG_TASKBAR_PINS_CHANGED {
+        with_bar(|b| b.reload_native_pins())?;
+        return Some(LRESULT(0));
+    }
     if msg == bus::MSG_COMMAND {
         let (cmd, arg) = bus::decode(wp, lp)?;
         with_bar(|b| b.on_command(cmd, arg))?;

@@ -1,4 +1,5 @@
 use super::{actions::Launch, log};
+use crate::pin_updates::PinUpdates;
 use crate::pins::{Read, ReadUpdate, Reads};
 use shelldata::{
     Image, icons,
@@ -32,12 +33,13 @@ pub enum Update {
     Icon(usize, Image),
 }
 
-pub type Inbox = Arc<Mutex<Vec<Update>>>;
+pub type Inbox = Arc<Mutex<PinUpdates<Update>>>;
 
 #[derive(Clone)]
 struct Sink {
     hwnd: isize,
-    inbox: Weak<Mutex<Vec<Update>>>,
+    inbox: Weak<Mutex<PinUpdates<Update>>>,
+    generation: u64,
 }
 
 impl Sink {
@@ -45,23 +47,47 @@ impl Sink {
         let Some(inbox) = self.inbox.upgrade() else {
             return false;
         };
-        inbox.lock().unwrap().push(update);
+        inbox.lock().unwrap().publish(self.generation, update) && self.wake()
+    }
+
+    fn wake(&self) -> bool {
+        // SAFETY: wakes the taskbar to drain its inbox. A stale window handle fails the post.
         unsafe { PostMessageW(Some(HWND(self.hwnd as _)), MESSAGE, WPARAM(0), LPARAM(0)).is_ok() }
+    }
+
+    fn is_current(&self) -> bool {
+        self.inbox.upgrade().is_some_and(|inbox| inbox.lock().unwrap().is_current(self.generation))
     }
 }
 
 pub fn start(hwnd: HWND, px: i32, inbox: &Inbox) {
-    let sink = Sink {
-        hwnd: hwnd.0 as isize,
-        inbox: Arc::downgrade(inbox),
-    };
+    let hwnd = hwnd.0 as isize;
+    let inbox = Arc::downgrade(inbox);
     spawn_sta("taskbar-pin-list", move || {
-        let pidls = taskband::pin_pidls(&items::taskband_blob());
-        load_pins(sink, pidls, px, items::resolve_taskbar_pin, |job, px| {
-            let item = items::item_from_pidl(&job.pidl)?;
-            image_for_key(&item, &job.key, px)
-        });
+        let Some(current) = inbox.upgrade() else { return };
+        let (generation, pidls) = {
+            // Serialize the registry read with publication, so snapshots reach the bar in read order.
+            let mut pending = current.lock().unwrap();
+            let Some(pidls) = read_snapshot() else { return };
+            (pending.publish_snapshot(Update::Slots(pidls.clone())), pidls)
+        };
+        drop(current);
+        let sink = Sink { hwnd, inbox, generation };
+        if sink.wake() && sink.is_current() {
+            load_pins(sink, pidls, px, items::resolve_taskbar_pin, |job, px| {
+                let item = items::item_from_pidl(&job.pidl)?;
+                image_for_key(&item, &job.key, px)
+            });
+        }
     });
+}
+
+pub fn read_snapshot() -> Option<Vec<Vec<u8>>> {
+    let snapshot = items::read_taskband_blob().ok().and_then(|blob| taskband::pin_snapshot(&blob));
+    if snapshot.is_none() {
+        log::line("could not read a complete Taskband Favorites snapshot");
+    }
+    snapshot
 }
 
 struct IconJob {
@@ -115,7 +141,7 @@ fn load_pins(
     read_icon: impl Fn(&IconJob, i32) -> Option<Image> + Send + Sync + 'static,
 ) {
     let count = pidls.len();
-    if !sink.post(Update::Slots(pidls.clone())) || count == 0 {
+    if count == 0 {
         return;
     }
     log::line(&format!("published {count} pin slots"));
@@ -135,7 +161,7 @@ fn load_pins(
         let receive = receive.clone();
         let read_icon = read_icon.clone();
         spawn_sta("taskbar-pin-icon", move || {
-            while icon_sink.inbox.strong_count() > 0 {
+            while icon_sink.is_current() {
                 let Ok(job): Result<IconJob, _> = receive.lock().unwrap().recv() else {
                     break;
                 };
@@ -216,7 +242,7 @@ fn run_readers(
     for _ in 0..jobs.len().min(READERS) {
         let (sink, jobs, next, read) = (sink.clone(), jobs.clone(), next.clone(), read.clone());
         spawn_sta(name, move || {
-            while sink.inbox.strong_count() > 0 {
+            while sink.is_current() {
                 let slot = next.fetch_add(1, Ordering::Relaxed);
                 let Some(job) = jobs.get(slot) else { break };
                 if !read(&sink, slot, job) {
@@ -464,6 +490,7 @@ mod tests {
         let sink = Sink {
             hwnd: hwnd.0.0 as isize,
             inbox: Arc::downgrade(&inbox),
+            generation: 0,
         };
         let second = pidls[1].clone();
         spawn_sta("taskbar-held-shortcut-test", move || {
@@ -588,6 +615,7 @@ mod tests {
         let sink = Sink {
             hwnd: hwnd.0.0 as isize,
             inbox: Arc::downgrade(&inbox),
+            generation: 0,
         };
         let hold_identity = Arc::new(Hold::default());
         let hold_icons = Arc::new(Hold::default());

@@ -1,7 +1,7 @@
 //! Mouse and keyboard interaction with the Start search field.
 
 use super::{redraw, search, with};
-use crate::{layout::{self as L, Hit}, sources};
+use crate::{layout as L, sources};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, VK_BACK, VK_CONTROL, VK_DELETE, VK_END, VK_HOME, VK_LEFT, VK_MENU, VK_RIGHT, VK_SHIFT,
 };
@@ -23,9 +23,7 @@ pub fn press(x: f32, y: f32, word: bool) -> bool {
             s.edit.place(at, shift);
         }
         s.search_drag = !word;
-        s.search_focus = true;
-        s.focus = Hit::Search;
-        s.dirty = true;
+        s.focus_search();
         true
     }) == Some(true);
     if pressed {

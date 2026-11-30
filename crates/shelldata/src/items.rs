@@ -3,7 +3,7 @@
 //! AppsFolder item of an AUMID. COM must be initialised on the calling thread.
 
 use crate::wide;
-use windows::Win32::Foundation::{CloseHandle, HWND};
+use windows::Win32::Foundation::{CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, HWND};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Storage::EnhancedStorage::{PKEY_AppUserModel_ID, PKEY_Link_TargetParsingPath};
 use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
@@ -251,6 +251,11 @@ pub fn link_target(item: &IShellItem2) -> Option<String> {
 
 /// The raw Taskband `Favorites` value (empty when absent).
 pub fn taskband_blob() -> Vec<u8> {
+    read_taskband_blob().unwrap_or_default()
+}
+
+/// Distinguish an absent Favorites value from a failed read during a refresh.
+pub fn read_taskband_blob() -> windows_core::Result<Vec<u8>> {
     let key = wide(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Taskband");
     let val = wide("Favorites");
     // SAFETY: registry reads into a buffer of the size the first call returns.
@@ -258,15 +263,15 @@ pub fn taskband_blob() -> Vec<u8> {
         let mut len = 0u32;
         let k = PCWSTR(key.as_ptr());
         let v = PCWSTR(val.as_ptr());
-        if RegGetValueW(HKEY_CURRENT_USER, k, v, RRF_RT_REG_BINARY, None, None, Some(&mut len)).is_err() {
-            return Vec::new();
+        let status = RegGetValueW(HKEY_CURRENT_USER, k, v, RRF_RT_REG_BINARY, None, None, Some(&mut len));
+        if matches!(status, ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND) {
+            return Ok(Vec::new());
         }
+        status.ok()?;
         let mut buf = vec![0u8; len as usize];
-        if RegGetValueW(HKEY_CURRENT_USER, k, v, RRF_RT_REG_BINARY, None, Some(buf.as_mut_ptr().cast()), Some(&mut len)).is_err() {
-            return Vec::new();
-        }
+        RegGetValueW(HKEY_CURRENT_USER, k, v, RRF_RT_REG_BINARY, None, Some(buf.as_mut_ptr().cast()), Some(&mut len)).ok()?;
         buf.truncate(len as usize);
-        buf
+        Ok(buf)
     }
 }
 

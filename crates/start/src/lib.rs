@@ -15,6 +15,18 @@ pub mod strings;
 
 #[cfg(any(target_os = "windows", test))]
 mod edit;
+#[cfg(any(target_os = "windows", test))]
+mod refresh;
+#[cfg(any(target_os = "windows", test))]
+mod all_apps;
+#[cfg(any(target_os = "windows", test))]
+mod shortcuts;
+#[cfg(any(target_os = "windows", test))]
+mod recommendations;
+#[cfg(any(target_os = "windows", test))]
+mod pointer;
+#[cfg(any(target_os = "windows", test))]
+mod app_actions;
 
 #[cfg(target_os = "windows")]
 mod apps;

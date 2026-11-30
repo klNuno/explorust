@@ -193,9 +193,7 @@ pub(super) fn answer(key: &str, edit: impl FnOnce(&mut crate::edit::Edit, &str) 
             return None;
         }
         let q = edit(&mut s.edit, &s.query);
-        s.search_focus = true;
-        s.focus = crate::layout::Hit::Search;
-        s.dirty = true;
+        s.focus_search();
         (q != s.query).then_some((q, s.found.generation + 1, s.hwnd))
     }).flatten() else {
         super::redraw();

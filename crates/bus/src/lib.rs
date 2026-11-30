@@ -10,6 +10,10 @@
 
 /// The message every component window accepts: `WM_APP + 0x100`.
 pub const MSG_COMMAND: u32 = 0x8000 + 0x100;
+/// Windows updated the persistent Taskband pins.
+pub const MSG_TASKBAR_PINS_CHANGED: u32 = 0x8000 + 0x101;
+/// Observe the current Taskband list before Start invokes a native taskbar pin.
+pub const MSG_TASKBAR_BEFORE_PIN: u32 = 0x8000 + 0x102;
 
 pub const SWITCHER_BACK: isize = 1;
 pub const SWITCHER_PERSISTENT: isize = 2;

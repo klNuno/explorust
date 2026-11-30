@@ -1,10 +1,11 @@
 //! Start's state and its drawing: Direct2D on the composition swap chain of `render`, DirectWrite
 //! text in Segoe UI Variable, Segoe Fluent Icons glyphs, shell icons as D2D bitmaps.
 
-use crate::{apps::App, edit::Edit};
+use crate::{all_apps, apps::App, edit::Edit};
 use crate::layout::{self as L, Hit, Rect};
 use crate::model::{self, Line};
 use crate::recent::Recent;
+use crate::recommendations::RecentKey;
 use crate::strings::Strings;
 use render::text::{self, Align, Text};
 use render::{Color, Surface, rgba};
@@ -21,6 +22,7 @@ use windows::Win32::Graphics::DirectWrite::{
 use windows_core::{Interface, Result};
 use windows_numerics::{Matrix3x2, Vector2};
 
+mod letters;
 mod results;
 mod search_field;
 pub use results::{Act, FileEntry, Found};
@@ -42,6 +44,7 @@ const GLYPH_DOC: &str = "\u{E8A5}";
 pub enum View {
     Main,
     AllApps,
+    Letters,
     Search,
 }
 
@@ -52,8 +55,9 @@ pub struct AppEntry {
     pub installed: Option<i64>,
 }
 
+#[derive(Clone, PartialEq, Eq)]
 pub enum RecKind {
-    File(String),
+    File(RecentKey),
     App(String),
 }
 
@@ -67,6 +71,7 @@ pub struct RecEntry {
 pub struct Start {
     pub hwnd: HWND,
     pub scale: f32,
+    pub geometry: L::Geometry,
     surface: Surface,
     text: Text,
     brush: ID2D1SolidColorBrush,
@@ -92,6 +97,7 @@ pub struct Start {
     pub view: View,
     pub page: usize,
     pub scroll: f32,
+    list_scroll: f32,
     pub query: String,
     pub edit: Edit,
     pub search_drag: bool,
@@ -113,6 +119,7 @@ pub struct Start {
     pub prev_fg: HWND,
     pub dirty: bool,
     pub loaded: bool,
+    app_icon_px: i32,
 }
 
 fn trimmed(text: &Text, f: IDWriteTextFormat) -> Result<IDWriteTextFormat> {
@@ -151,6 +158,7 @@ impl Start {
         Ok(Self {
             hwnd,
             scale,
+            geometry: L::Geometry::default(),
             surface,
             text,
             brush,
@@ -176,6 +184,7 @@ impl Start {
             view: View::Main,
             page: 0,
             scroll: 0.0,
+            list_scroll: 0.0,
             query: String::new(),
             edit: Edit::default(),
             search_drag: false,
@@ -194,6 +203,7 @@ impl Start {
             prev_fg: HWND::default(),
             dirty: true,
             loaded: false,
+            app_icon_px: 0,
         })
     }
 
@@ -205,7 +215,22 @@ impl Start {
         self.surface.resize(width, height)
     }
 
-    pub fn set_apps(&mut self, apps: Vec<App>, recents: Vec<Recent>, now: i64) {
+    pub fn focus_search(&mut self) {
+        self.search_focus = true;
+        self.focus = Hit::Search;
+        self.dirty = true;
+    }
+
+    pub fn set_apps(&mut self, apps: Vec<App>, icon_px: i32) {
+        if self.app_icon_px == icon_px && self.apps.len() == apps.len()
+            && self.apps.iter().zip(&apps).all(|(old, new)| {
+                old.name == new.name && old.aumid == new.aumid && old.installed == new.installed
+                    && old.icon.is_some() == new.icon.is_some()
+            })
+        {
+            return;
+        }
+        self.app_icon_px = icon_px;
         self.apps = apps
             .into_iter()
             .map(|a| AppEntry {
@@ -219,6 +244,19 @@ impl Start {
         self.lines = model::all_apps_lines(&names);
         self.app_index = self.apps.iter().map(|a| crate::search::Entry::new(&a.name, &crate::sources::app_keywords(&a.aumid))).collect();
         self.refresh_uses();
+        self.page = self.page.min(self.pages() - 1);
+        self.scroll = self.scroll.min(self.max_scroll());
+        self.hover = Hit::None;
+        if matches!(self.focus, Hit::Row(_) | Hit::Tile(_) | Hit::Action(_)) {
+            self.focus = Hit::None;
+        }
+        if self.view == View::Search {
+            self.refresh_app_results();
+        }
+        self.dirty = true;
+    }
+
+    pub fn set_recommended(&mut self, recents: Vec<Recent>, now: i64) {
         // Recommended: apps installed in the last 7 days and recent files, newest first.
         let mut recs: Vec<(i64, RecEntry)> = Vec::new();
         for a in &self.apps {
@@ -236,12 +274,19 @@ impl Start {
                 subtitle: model::ago(now - f.when, self.s.french),
                 icon: f.icon.as_ref().and_then(|i| self.bitmap(i)),
                 title: f.name,
-                kind: RecKind::File(f.link),
+                kind: RecKind::File(f.key),
             }));
         }
         recs.sort_by(|a, b| b.0.cmp(&a.0));
-        self.recs = recs.into_iter().take(L::REC_COLS * L::REC_ROWS).map(|(_, e)| e).collect();
-        self.loaded = true;
+        let new: Vec<_> = recs.into_iter().take(L::REC_COLS * L::REC_ROWS).map(|(_, e)| e).collect();
+        for hit in [&mut self.focus, &mut self.hover] {
+            if let Hit::Rec(i) = *hit
+                && self.recs.get(i).map(|r| &r.kind) != new.get(i).map(|r| &r.kind)
+            {
+                *hit = Hit::None;
+            }
+        }
+        self.recs = new;
         self.dirty = true;
     }
 
@@ -281,6 +326,10 @@ impl Start {
                     v.push(Hit::Row(i));
                 }
             }
+            View::Letters => {
+                v.push(Hit::Back);
+                v.extend(self.enabled_letters().map(Hit::Letter));
+            }
             View::Search => {
                 for i in 0..self.actions().len() {
                     v.push(Hit::Action(i));
@@ -303,6 +352,9 @@ impl Start {
             (Some(i), true) => (i + n - 1) % n,
         };
         self.focus = stops[next];
+        if let (View::Letters, Hit::Letter(letter)) = (self.view, self.focus) {
+            self.scroll_to_letter(letter);
+        }
         self.search_focus = self.focus == Hit::Search;
         self.dirty = true;
     }
@@ -321,6 +373,10 @@ impl Start {
 
     /// Arrow keys: dx, dy in -1..1.
     pub fn arrow(&mut self, dx: isize, dy: isize) {
+        if self.view == View::Letters {
+            self.letter_arrow(dx, dy);
+            return;
+        }
         let tiles = self.tiles_on_page() as isize;
         let recs = self.recs.len() as isize;
         let cols = L::COLS as isize;
@@ -364,11 +420,12 @@ impl Start {
     }
 
     fn scroll_into_view(&mut self, line: usize) {
-        if let Some(&(top, h, _)) = self.line_boxes().get(line) {
+        let bounds = self.line_boxes().nth(line);
+        if let Some((top, h, _)) = bounds {
             if top < self.scroll {
                 self.scroll = top;
-            } else if top + h > self.scroll + L::LIST.h {
-                self.scroll = top + h - L::LIST.h;
+            } else if top + h > self.scroll + self.geometry.list().h {
+                self.scroll = top + h - self.geometry.list().h;
             }
             self.scroll = self.scroll.clamp(0.0, self.max_scroll());
         }
@@ -378,22 +435,23 @@ impl Start {
     pub fn box_of(&self, h: Hit) -> Option<Rect> {
         Some(match h {
             Hit::Search => L::SEARCH,
-            Hit::AllApps => L::header_button(L::PINNED_BASELINE, L::ALL_BTN_W),
-            Hit::Back => L::header_button(L::PINNED_BASELINE, L::BACK_BTN_W),
+            Hit::AllApps => L::header_button(self.geometry.pinned_baseline(), L::ALL_BTN_W),
+            Hit::Back => L::header_button(self.geometry.pinned_baseline(), L::BACK_BTN_W),
             Hit::Tile(i) => {
-                let t = L::tile(i);
+                let t = self.geometry.tile(i);
                 Rect::new(t.x + 2.0, t.y + 2.0, t.w - 4.0, t.h - 4.0)
             }
-            Hit::Rec(i) => L::rec(i),
+            Hit::Rec(i) => self.geometry.rec(i),
             Hit::Action(i) => L::action(i),
+            Hit::Letter(letter) => self.letter_box(letter)?,
             Hit::Row(i) if self.view == View::Search => self.result_box(i)?,
             Hit::Row(i) => {
-                let (top, _, _) = *self.line_boxes().get(i)?;
-                let y = L::LIST.y + top - self.scroll;
+                let (top, _, _) = self.line_boxes().nth(i)?;
+                let y = self.geometry.list().y + top - self.scroll;
                 Rect::new(L::LIST_X - 12.0, y + 2.0, L::W - 2.0 * (L::LIST_X - 12.0), L::ROW_H - 4.0)
             }
-            Hit::User => L::USER,
-            Hit::Power => L::POWER,
+            Hit::User => self.geometry.user(),
+            Hit::Power => self.geometry.power(),
             Hit::PageDot(_) | Hit::None => return None,
         })
     }
@@ -408,24 +466,18 @@ impl Start {
     }
 
     /// (top, height, line) of All apps' lines, before scrolling.
-    pub fn line_boxes(&self) -> Vec<(f32, f32, usize)> {
-        let mut y = 0.0;
-        let mut out = Vec::with_capacity(self.lines.len());
-        for (i, l) in self.lines.iter().enumerate() {
-            let h = if matches!(l, Line::Letter(_)) { L::LETTER_H } else { L::ROW_H };
-            out.push((y, h, i));
-            y += h;
-        }
-        out
+    fn line_boxes(&self) -> impl Iterator<Item = (f32, f32, usize)> + '_ {
+        all_apps::line_boxes(&self.lines)
     }
 
     pub fn max_scroll(&self) -> f32 {
         let content = match self.view {
             View::AllApps => self.line_boxes().last().map(|(y, h, _)| y + h).unwrap_or(0.0),
+            View::Letters => all_apps::picker_height(all_apps::letters(&self.lines).len()),
             View::Search => return self.results_max_scroll(),
             View::Main => 0.0,
         };
-        (content - L::LIST.h).max(0.0)
+        (content - self.geometry.list().h).max(0.0)
     }
 
     /// The app of a list row in All apps or Search.
@@ -439,34 +491,32 @@ impl Start {
                 crate::search::Row::Item(h) if h.kind == crate::search::Kind::App => Some(h.index),
                 _ => None,
             },
-            View::Main => None,
+            View::Main | View::Letters => None,
         }
     }
 
     pub fn hit(&self, x: f32, y: f32) -> Hit {
         if self.view == View::Main {
             let on_page = self.pinned().len().saturating_sub(self.page * L::PER_PAGE).min(L::PER_PAGE);
-            return L::hit_main(x, y, on_page, self.pages(), self.recs.len());
+            return self.geometry.hit_main(x, y, on_page, self.pages(), self.recs.len());
         }
         if L::SEARCH.contains(x, y) {
             return Hit::Search;
         }
         if self.view == View::Search {
-            return self.hit_results(x, y).unwrap_or_else(|| L::hit_band(x, y));
+            return self.hit_results(x, y).unwrap_or_else(|| self.geometry.hit_band(x, y));
         }
-        if self.view == View::AllApps && L::header_button(L::PINNED_BASELINE, L::BACK_BTN_W).contains(x, y) {
+        if L::header_button(self.geometry.pinned_baseline(), L::BACK_BTN_W).contains(x, y) {
             return Hit::Back;
         }
-        if L::LIST.contains(x, y) {
-            let ly = y - L::LIST.y + self.scroll;
-            for (top, h, i) in self.line_boxes() {
-                if ly >= top && ly < top + h {
-                    return if matches!(self.lines[i], Line::App(_)) { Hit::Row(i) } else { Hit::None };
-                }
-            }
-            return Hit::None;
+        if self.geometry.list().contains(x, y) {
+            return if self.view == View::Letters {
+                self.hit_letter(x, y)
+            } else {
+                all_apps::list_hit(&self.lines, self.geometry.list(), self.scroll, x, y)
+            };
         }
-        L::hit_band(x, y)
+        self.geometry.hit_band(x, y)
     }
 
     /// Back to the main view, as Start opens every time.
@@ -541,6 +591,7 @@ impl Start {
         match self.view {
             View::Main => self.draw_main(),
             View::AllApps => self.draw_all_apps(),
+            View::Letters => self.draw_letters(),
             View::Search => self.draw_results(),
         }
         self.draw_band();
@@ -573,40 +624,40 @@ impl Start {
 
     fn draw_main(&self) {
         let s = self.s;
-        self.txt(&self.header, s.pinned, L::HEADER_X, 400.0, L::PINNED_BASELINE, WHITE);
-        self.header_button(L::PINNED_BASELINE, L::ALL_BTN_W, s.all, false, self.hot(Hit::AllApps));
+        self.txt(&self.header, s.pinned, L::HEADER_X, 400.0, self.geometry.pinned_baseline(), WHITE);
+        self.header_button(self.geometry.pinned_baseline(), L::ALL_BTN_W, s.all, false, self.hot(Hit::AllApps));
         let pinned = self.pinned();
         let first = self.page * L::PER_PAGE;
         for (slot, &ai) in pinned.iter().skip(first).take(L::PER_PAGE).enumerate() {
-            let t = L::tile(slot);
+            let t = self.geometry.tile(slot);
             if self.hot(Hit::Tile(slot)) {
                 self.fill(&Rect::new(t.x + 2.0, t.y + 2.0, t.w - 4.0, t.h - 4.0), 4.0, HOVER);
             }
             let a = &self.apps[ai];
-            self.icon(&a.icon, t.x + (t.w - L::TILE_ICON) / 2.0, t.y + L::TILE_ICON_TOP, L::TILE_ICON);
-            self.wrapped(&a.name, t.x + 4.0, t.y + L::TILE_LABEL_TOP, t.w - 8.0, 32.0, WHITE);
+            self.icon(&a.icon, t.x + (t.w - L::TILE_ICON) / 2.0, t.y + self.geometry.tile_icon_top(), L::TILE_ICON);
+            self.wrapped(&a.name, t.x + 4.0, t.y + self.geometry.tile_icon_top() + L::TILE_LABEL_TOP - L::TILE_ICON_TOP, t.w - 8.0, 32.0, WHITE);
         }
         let pages = self.pages();
         if pages > 1 {
             for p in 0..pages {
-                let (cx, cy) = L::page_dot(p, pages);
+                let (cx, cy) = self.geometry.page_dot(p, pages);
                 let (rad, c) = if p == self.page { (3.0, SECONDARY) } else { (2.0, TERTIARY) };
                 let e = D2D1_ELLIPSE { point: Vector2 { X: cx, Y: cy }, radiusX: rad, radiusY: rad };
                 // SAFETY: as in fill.
                 unsafe { self.surface.ctx.FillEllipse(&e, self.color(c)) };
             }
         }
-        self.txt(&self.header, s.recommended, L::HEADER_X, 400.0, L::REC_BASELINE, WHITE);
+        self.txt(&self.header, s.recommended, L::HEADER_X, 400.0, self.geometry.rec_baseline(), WHITE);
         if self.recs.is_empty() && self.loaded {
             let f = &self.label_left;
             // Two lines, as Windows wraps its empty-state text.
             let words: Vec<&str> = s.empty_rec.split(' ').collect();
             let half = words.len() / 2;
-            self.txt(f, &words[..half].join(" "), L::HEADER_X, L::W - 52.0, L::REC_Y + 22.0, SECONDARY);
-            self.txt(f, &words[half..].join(" "), L::HEADER_X, L::W - 52.0, L::REC_Y + 40.0, SECONDARY);
+            self.txt(f, &words[..half].join(" "), L::HEADER_X, L::W - 52.0, self.geometry.rec(0).y + 22.0, SECONDARY);
+            self.txt(f, &words[half..].join(" "), L::HEADER_X, L::W - 52.0, self.geometry.rec(0).y + 40.0, SECONDARY);
         }
         for (i, e) in self.recs.iter().enumerate() {
-            let b = L::rec(i);
+            let b = self.geometry.rec(i);
             if self.hot(Hit::Rec(i)) {
                 self.fill(&b, 4.0, HOVER);
             }
@@ -616,14 +667,14 @@ impl Start {
             } else {
                 self.txt(&self.glyph, GLYPH_DOC, b.x + 12.0, b.x + 44.0, iy + 23.0, SECONDARY);
             }
-            self.txt(&self.label_left, &e.title, b.x + 56.0, b.right() - 8.0, b.y + 26.0, WHITE);
-            self.txt(&self.label_left, &e.subtitle, b.x + 56.0, b.right() - 8.0, b.y + 42.0, SECONDARY);
+            self.txt(&self.label_left, &e.title, b.x + 56.0, b.right() - 8.0, b.y + b.h / 2.0 - 3.0, WHITE);
+            self.txt(&self.label_left, &e.subtitle, b.x + 56.0, b.right() - 8.0, b.y + b.h / 2.0 + 13.0, SECONDARY);
         }
     }
 
     fn list_clip<F: FnOnce()>(&self, f: F) {
         // SAFETY: a clip pushed and popped around the list.
-        unsafe { self.surface.ctx.PushAxisAlignedClip(&r(&L::LIST), D2D1_ANTIALIAS_MODE_ALIASED) };
+        unsafe { self.surface.ctx.PushAxisAlignedClip(&r(&self.geometry.list()), D2D1_ANTIALIAS_MODE_ALIASED) };
         f();
         unsafe { self.surface.ctx.PopAxisAlignedClip() };
     }
@@ -640,16 +691,21 @@ impl Start {
 
     fn draw_all_apps(&self) {
         let s = self.s;
-        self.txt(&self.header, s.all_apps, L::HEADER_X, 400.0, L::PINNED_BASELINE, WHITE);
-        self.header_button(L::PINNED_BASELINE, L::BACK_BTN_W, s.back, true, self.hot(Hit::Back));
+        self.txt(&self.header, s.all_apps, L::HEADER_X, 400.0, self.geometry.pinned_baseline(), WHITE);
+        self.header_button(self.geometry.pinned_baseline(), L::BACK_BTN_W, s.back, true, self.hot(Hit::Back));
         self.list_clip(|| {
             for (top, h, i) in self.line_boxes() {
-                let y = L::LIST.y + top - self.scroll;
-                if y + h < L::LIST.y || y > L::LIST.bottom() {
+                let y = self.geometry.list().y + top - self.scroll;
+                if y + h < self.geometry.list().y || y > self.geometry.list().bottom() {
                     continue;
                 }
                 match self.lines[i] {
-                    Line::Letter(c) => self.txt(&self.header, &c.to_string(), L::LIST_X, 200.0, y + 24.0, WHITE),
+                    Line::Letter(c) => {
+                        if self.hot(Hit::Letter(c)) {
+                            self.fill(&Rect::new(L::LIST_X - 12.0, y + 2.0, L::W - 2.0 * (L::LIST_X - 12.0), h - 4.0), 4.0, HOVER);
+                        }
+                        self.txt(&self.header, &c.to_string(), L::LIST_X, 200.0, y + 24.0, WHITE);
+                    }
                     Line::App(ai) => self.row(y, ai, self.hot(Hit::Row(i)), false),
                 }
             }
@@ -657,28 +713,28 @@ impl Start {
     }
 
     fn draw_band(&self) {
-        let b = L::BAND;
+        let b = self.geometry.band();
         // SAFETY: as in fill.
         unsafe {
-            let band = D2D_RECT_F { left: 0.0, top: b.y, right: L::W, bottom: L::H };
+            let band = D2D_RECT_F { left: 0.0, top: b.y, right: L::W, bottom: b.bottom() };
             self.surface.ctx.FillRectangle(&band, self.color(rgba(0, 0, 0, 0.22)));
             let line = D2D_RECT_F { left: 0.0, top: b.y, right: L::W, bottom: b.y + 1.0 };
             self.surface.ctx.FillRectangle(&line, self.color(rgba(255, 255, 255, 0.06)));
         }
         if self.hot(Hit::User) {
-            self.fill(&L::USER, 4.0, HOVER);
+            self.fill(&self.geometry.user(), 4.0, HOVER);
         }
         if self.hot(Hit::Power) {
-            self.fill(&L::POWER, 4.0, HOVER);
+            self.fill(&self.geometry.power(), 4.0, HOVER);
         }
-        let u = L::USER;
+        let u = self.geometry.user();
         let (cx, cy) = (u.x + 11.0 + L::AVATAR / 2.0, u.y + u.h / 2.0);
         let e = D2D1_ELLIPSE { point: Vector2 { X: cx, Y: cy }, radiusX: L::AVATAR / 2.0, radiusY: L::AVATAR / 2.0 };
         // SAFETY: as in fill.
         unsafe { self.surface.ctx.FillEllipse(&e, self.color(rgba(255, 255, 255, 0.10))) };
         self.txt(&self.glyph, GLYPH_USER, cx - 12.0, cx + 12.0, cy + 8.0, SECONDARY);
         self.txt(&self.label_left, &self.user, u.x + 56.0, u.right() - 4.0, cy + 4.0, WHITE);
-        let p = L::POWER;
+        let p = self.geometry.power();
         self.txt(&self.glyph, GLYPH_POWER, p.x, p.right(), p.y + p.h / 2.0 + 8.0, WHITE);
     }
 }

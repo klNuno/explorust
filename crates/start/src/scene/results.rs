@@ -99,8 +99,7 @@ impl Start {
     /// Ranks apps and settings and runs the calculator for `q`, all in memory; files come later.
     /// Returns the new generation for the index query.
     pub fn set_query(&mut self, q: String) -> u64 {
-        let uses = &self.app_uses;
-        let apps = search::rank(&self.app_index, |i| search::use_bonus(uses.get(i).copied().unwrap_or(0)), &q, 12);
+        let apps = self.rank_apps(&q);
         let settings = search::rank(&self.settings_index, |_| 0, &q, 12);
         let calc = search::calc(&q).map(|v| (q.trim().to_string(), search::format_number(v, self.s.french)));
         let f = &mut self.found;
@@ -126,6 +125,16 @@ impl Start {
         self.rebuild_rows(None);
         self.dirty = true;
         self.found.generation
+    }
+
+    fn rank_apps(&self, query: &str) -> Vec<(usize, u32)> {
+        search::rank(&self.app_index, |i| search::use_bonus(self.app_uses.get(i).copied().unwrap_or(0)), query, 12)
+    }
+
+    pub fn refresh_app_results(&mut self) {
+        self.found.apps = self.rank_apps(&self.query);
+        self.rebuild_rows(None);
+        self.scroll = 0.0;
     }
 
     /// Adds a batch of files from the index; false when it belongs to an older query.
@@ -228,8 +237,8 @@ impl Start {
                 let first = if i == 2 || i == 1 { 0.0 } else { top };
                 if first < self.scroll {
                     self.scroll = first;
-                } else if top + h > self.scroll + L::RESULTS.h {
-                    self.scroll = top + h - L::RESULTS.h;
+                } else if top + h > self.scroll + self.geometry.results().h {
+                    self.scroll = top + h - self.geometry.results().h;
                 }
             }
         }
@@ -254,18 +263,18 @@ impl Start {
 
     pub fn results_max_scroll(&self) -> f32 {
         let total = self.result_boxes().last().map_or(0.0, |(y, h)| y + h);
-        (total - L::RESULTS.h).max(0.0)
+        (total - self.geometry.results().h).max(0.0)
     }
 
     /// The on-screen box of result row `i`.
     pub fn result_box(&self, i: usize) -> Option<Rect> {
         let (top, h) = *self.result_boxes().get(i)?;
-        Some(Rect::new(L::RESULTS.x, L::RESULTS.y + top - self.scroll, L::RESULTS.w, h))
+        Some(Rect::new(self.geometry.results().x, self.geometry.results().y + top - self.scroll, self.geometry.results().w, h))
     }
 
     pub fn hit_results(&self, x: f32, y: f32) -> Option<Hit> {
-        if L::RESULTS.contains(x, y) {
-            let ly = y - L::RESULTS.y + self.scroll;
+        if self.geometry.results().contains(x, y) {
+            let ly = y - self.geometry.results().y + self.scroll;
             for (i, (top, h)) in self.result_boxes().into_iter().enumerate() {
                 if ly >= top && ly < top + h && matches!(self.found.rows[i], Row::Item(_)) {
                     return Some(Hit::Row(i));
@@ -361,17 +370,17 @@ impl Start {
         let rows = &self.found.rows;
         if rows.is_empty() {
             let msg = if self.found.files_done { self.s.no_results } else { self.s.searching };
-            self.txt(&self.label_left, msg, L::RESULTS.x + 12.0, L::RESULTS.right(), L::RESULTS.y + 24.0, SECONDARY);
+            self.txt(&self.label_left, msg, self.geometry.results().x + 12.0, self.geometry.results().right(), self.geometry.results().y + 24.0, SECONDARY);
             return;
         }
         // SAFETY: a clip pushed and popped around the list, inside BeginDraw.
-        unsafe { self.surface.ctx.PushAxisAlignedClip(&r(&L::RESULTS), D2D1_ANTIALIAS_MODE_ALIASED) };
+        unsafe { self.surface.ctx.PushAxisAlignedClip(&r(&self.geometry.results()), D2D1_ANTIALIAS_MODE_ALIASED) };
         for (i, (top, h)) in self.result_boxes().into_iter().enumerate() {
-            let y = L::RESULTS.y + top - self.scroll;
-            if y + h < L::RESULTS.y || y > L::RESULTS.bottom() {
+            let y = self.geometry.results().y + top - self.scroll;
+            if y + h < self.geometry.results().y || y > self.geometry.results().bottom() {
                 continue;
             }
-            let b = Rect::new(L::RESULTS.x, y, L::RESULTS.w, h);
+            let b = Rect::new(self.geometry.results().x, y, self.geometry.results().w, h);
             match rows[i] {
                 Row::BestHeader => self.txt(&self.header, self.s.best_match, b.x + 12.0, b.right(), y + 24.0, WHITE),
                 Row::Header(k) => self.txt(&self.header, self.kind_header(k), b.x + 12.0, b.right(), y + 24.0, WHITE),
@@ -415,7 +424,7 @@ impl Start {
     }
 
     fn draw_preview(&self, h: search::Hit) {
-        let p = L::PREVIEW;
+        let p = self.geometry.preview();
         self.fill(&p, 8.0, rgba(255, 255, 255, 0.04));
         self.stroke(&p, 8.0, rgba(255, 255, 255, 0.06));
         let (title, sub, icon, glyph) = self.describe(h);
