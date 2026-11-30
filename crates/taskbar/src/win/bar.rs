@@ -23,6 +23,7 @@ use crate::model::{Action, Group, Model};
 use crate::native_pins::NativePins;
 use crate::pins::{self, Pin};
 use crate::theme::Theme;
+use crate::tray::Event as TrayEvent;
 use render::style::{self, Material, Native, Part, WindowStyle};
 use shelldata::items;
 use std::cell::{Cell, RefCell};
@@ -60,6 +61,7 @@ const WM_APP_STATUS: u32 = WM_APP + 3;
 /// The flyout lost the activation: close it outside its own message.
 const WM_APP_CLOSE_FLYOUT: u32 = WM_APP + 4;
 const WM_APP_EMBEDDED: u32 = WM_APP + 7;
+const WM_APP_AUDIO_OUTPUT: u32 = WM_APP + 8;
 const WM_COPYGLOBALDATA: u32 = 0x0049;
 const TIMER_ANIM: usize = 1;
 const TIMER_CLOCK: usize = 2;
@@ -72,6 +74,8 @@ const TIMER_SLIDE: usize = 7;
 const TIMER_HIDE: usize = 8;
 const TIMER_PROGRESS: usize = 9;
 const TIMER_REVEAL: usize = 10;
+const TIMER_THUMB_PEEK: usize = 11;
+const THUMB_PEEK_MS: u32 = 400;
 const REVEAL_CHECK_MS: u32 = 50;
 const HSHELL_RUDEAPPACTIVATED: usize = 0x8004;
 const HSHELL_FLASH: usize = 0x8006;
@@ -119,6 +123,7 @@ struct Bar {
     pin_order: super::pin_order::PinOrder,
     center_drag: drag::CenterDrag,
     tray_drag: Option<tray_drag::TrayDrag>,
+    last_tray_click: Option<(HWND, super::tray_settings::Registration)>,
     task_lookup: task_lookup::Lookup,
     /// Exe path and original-case app id of each task window.
     exes: HashMap<isize, String>,
@@ -268,7 +273,7 @@ fn create(class: &HSTRING) -> windows_core::Result<()> {
         let inst = GetModuleHandleW(None)?;
         let cursor = LoadCursorW(None, IDC_ARROW)?;
         for name in [w!("Shell_TrayWnd"), PCWSTR(class.as_ptr())] {
-            let wc = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: inst.into(), lpszClassName: name, hCursor: cursor, ..Default::default() };
+            let wc = WNDCLASSW { style: CS_DBLCLKS, lpfnWndProc: Some(wndproc), hInstance: inst.into(), lpszClassName: name, hCursor: cursor, ..Default::default() };
             RegisterClassW(&wc);
         }
         let monitor = primary_monitor();
@@ -370,6 +375,7 @@ fn create(class: &HSTRING) -> windows_core::Result<()> {
             pin_order: Default::default(),
             center_drag: Default::default(),
             tray_drag: None,
+            last_tray_click: None,
             task_lookup,
             exes: HashMap::new(),
             ids: HashMap::new(),
@@ -385,7 +391,7 @@ fn create(class: &HSTRING) -> windows_core::Result<()> {
             hooks,
             dirty_posted: false,
             effects: Vec::new(),
-            side: Side::new(hwnd, WM_APP_STATUS),
+            side: Side::new(hwnd, WM_APP_STATUS, WM_APP_AUDIO_OUTPUT),
             embedded,
             thumbs: None,
             thumb_want: None,
@@ -678,6 +684,13 @@ impl Bar {
 
     fn rebuild(&mut self) {
         self.center_rebuilt();
+        if self.thumbs.as_ref().is_some_and(|flyout| {
+            self.groups.get(flyout.slot - 1).is_none_or(|group| {
+                group.wins.iter().copied().ne(flyout.wins.iter().map(|h| h.0 as isize))
+            })
+        }) {
+            self.close_thumbs();
+        }
         if let Some(scene) = &mut self.scene {
             scene.keep_window_icons(&self.groups);
         }
@@ -833,6 +846,26 @@ impl Bar {
         let x = (lp.0 & 0xffff) as i16 as f32 / k;
         let y = (lp.0 >> 16 & 0xffff) as i16 as f32 / k;
         (0.0..G::BAR_H).contains(&y).then(|| self.side.layout.hit(x, y)).flatten()
+    }
+
+    fn closed_pin_name(&self, slot: usize) -> Option<&str> {
+        let group = self.groups.get(slot.checked_sub(1)?)?;
+        let pin = self.pins.get(group.pin?)?.item.as_ref()?;
+        (group.wins.is_empty() && !pin.name.is_empty()).then_some(pin.name.as_str())
+    }
+
+    fn task_tip(&self) -> Option<(String, f32)> {
+        let slot = self.hover?;
+        let row = self.row();
+        if slot >= row.buttons {
+            return None;
+        }
+        let name = match slot {
+            0 if menu::french() => "Démarrer",
+            0 => "Start",
+            _ => self.closed_pin_name(slot)?,
+        };
+        Some((name.to_owned(), row.cx(slot)))
     }
 
     fn paint(&mut self) {
@@ -1057,7 +1090,7 @@ impl Bar {
         }
     }
 
-    /// What a click (or Win+number, or Enter) on slot `i` does.
+    /// What a pointer click on slot `i` does.
     fn activate_slot(&mut self, i: usize, new_instance: bool) {
         if i == 0 {
             self.effects.push(Effect::Post(bus::Command::StartToggle));
@@ -1079,6 +1112,7 @@ impl Bar {
         match action {
             Action::Activate(h) => self.effects.push(Effect::Activate(HWND(h as _))),
             Action::Minimize(h) => self.effects.push(Effect::Minimize(HWND(h as _))),
+            Action::ChooseWindow => self.open_thumbs(i),
             Action::Launch => {
                 let explorer = g.key == crate::task_windows::EXPLORER_KEY || g.key.ends_with("\\explorer.exe")
                     || pin.is_some_and(|pin| pin.file_explorer);
@@ -1114,6 +1148,7 @@ impl Bar {
     }
 
     fn reposition(&mut self) {
+        self.side.leave_tip();
         self.monitor = primary_monitor();
         self.scene = None;
         match place(self.hwnd, self.monitor, &self.theme) {
@@ -1248,6 +1283,7 @@ impl Bar {
         unsafe {
             let _ = KillTimer(Some(self.hwnd), TIMER_THUMB_OPEN);
             let _ = KillTimer(Some(self.hwnd), TIMER_THUMB_CLOSE);
+            let _ = KillTimer(Some(self.hwnd), TIMER_THUMB_PEEK);
         }
     }
 
@@ -1288,13 +1324,13 @@ impl Bar {
         self.menu_up = self.menu_depth > 0;
         if up {
             self.close_thumbs();
+            self.side.leave_tip();
         }
     }
 
     fn open_thumbs(&mut self, i: usize) {
-        self.thumbs = None;
-        // SAFETY: our own timer.
-        let _ = unsafe { KillTimer(Some(self.hwnd), TIMER_THUMB_CLOSE) };
+        self.close_thumbs();
+        self.side.leave_tip();
         let row = self.row();
         if i >= row.buttons {
             return;
@@ -1332,26 +1368,45 @@ impl Bar {
                 }
                 let h = f.hit(x, y);
                 if h != f.hover {
+                    if h.map(|(i, _)| i) != f.hover.map(|(i, _)| i) {
+                        f.end_peek();
+                        // SAFETY: restart the dwell timer for the new thumbnail, if any.
+                        unsafe {
+                            let _ = KillTimer(Some(hwnd), TIMER_THUMB_PEEK);
+                            if h.is_some() {
+                                SetTimer(Some(hwnd), TIMER_THUMB_PEEK, THUMB_PEEK_MS, None);
+                            }
+                        }
+                    }
                     f.hover = h;
                     f.draw(&self.theme);
                 }
             }
             WM_MOUSELEAVE => {
+                f.end_peek();
                 f.hover = None;
                 f.draw(&self.theme);
-                // SAFETY: a timer on our own window.
-                unsafe { SetTimer(Some(hwnd), TIMER_THUMB_CLOSE, THUMB_CLOSE_MS, None) };
+                // SAFETY: timers on our own window.
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), TIMER_THUMB_PEEK);
+                    SetTimer(Some(hwnd), TIMER_THUMB_CLOSE, THUMB_CLOSE_MS, None);
+                }
             }
-            WM_LBUTTONUP => {
-                let Some((i, close)) = f.hit(x, y) else { return };
-                let Some(&w) = f.wins.get(i) else { return };
-                if close {
-                    log::line(&format!("thumbnail close {:?}", w.0));
-                    // SAFETY: asks the window to close, like its own close button.
-                    let _ = unsafe { PostMessageW(Some(w), WM_SYSCOMMAND, WPARAM(SC_CLOSE as usize), LPARAM(0)) };
-                } else {
-                    log::line(&format!("thumbnail click {:?}", w.0));
-                    self.effects.push(Effect::Activate(w));
+            WM_LBUTTONUP | WM_MBUTTONUP => {
+                use crate::thumbs::Release;
+                match crate::thumbs::release(f.hit(x, y), msg == WM_MBUTTONUP) {
+                    Some(Release::Close(i)) => {
+                        let w = f.wins[i];
+                        log::line(&format!("thumbnail close {:?}", w.0));
+                        // SAFETY: asks the window to close, like its own close button.
+                        let _ = unsafe { PostMessageW(Some(w), WM_SYSCOMMAND, WPARAM(SC_CLOSE as usize), LPARAM(0)) };
+                    }
+                    Some(Release::Activate(i)) => {
+                        let w = f.wins[i];
+                        log::line(&format!("thumbnail click {:?}", w.0));
+                        self.effects.push(Effect::Activate(w));
+                    }
+                    None => return,
                 }
                 self.close_thumbs();
             }
@@ -1480,7 +1535,9 @@ impl Bar {
         log::line(&format!("command {cmd:?} {arg}"));
         match cmd {
             bus::Command::TaskbarNth | bus::Command::TaskbarNthNew if arg > 0 => {
-                self.activate_slot(arg as usize, cmd == bus::Command::TaskbarNthNew);
+                self.use_slot(arg as usize, |model, group| {
+                    Some(model.shortcut(group, cmd == bus::Command::TaskbarNthNew))
+                });
             }
             bus::Command::TaskbarNthRecent if arg > 0 => {
                 self.use_slot(arg as usize, Model::last_active);
@@ -1530,7 +1587,7 @@ impl Bar {
                 log::line(&format!("tray key select {hit:?}"));
                 let (hw, m, k) = self.ctx();
                 let cx = Ctx { hwnd: hw, monitor: m, scale: k, theme: &self.theme };
-                self.side.on_down(hit, false);
+                self.side.on_down(hit, TrayEvent::LeftDown);
                 let a = self.side.on_up(hit, false, &cx);
                 self.asks(a);
             }
@@ -1576,7 +1633,11 @@ impl Bar {
             }
             (v, Some(f)) if v == VK_RETURN.0 || v == VK_SPACE.0 => {
                 self.focus = None;
-                self.activate_slot(f, false);
+                if f == 0 {
+                    self.activate_slot(f, false);
+                } else {
+                    self.use_slot(f, |model, group| Some(model.shortcut(group, false)));
+                }
             }
             _ => return false,
         }
@@ -1670,9 +1731,14 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             b.asks(a);
             LRESULT(r)
         }),
-        WM_APP_STATUS | WM_POWERBROADCAST => with_bar(|b| {
+        WM_APP_STATUS | WM_APP_AUDIO_OUTPUT | WM_POWERBROADCAST => with_bar(|b| {
+            if msg == WM_APP_AUDIO_OUTPUT {
+                b.side.output_changed();
+            }
             if b.side.refresh_status() {
                 b.paint();
+                let (hwnd, monitor, scale) = b.ctx();
+                b.side.refresh_status_tip(&Ctx { hwnd, monitor, scale, theme: &b.theme });
             }
             LRESULT(1)
         }),
@@ -1684,7 +1750,7 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         }),
         WM_RBUTTONDOWN => with_bar(|b| {
             let h = b.right_hit(lp);
-            if b.side.on_down(h, true) {
+            if b.side.on_down(h, TrayEvent::RightDown) {
                 b.effects.push(Effect::Capture(true));
                 b.paint();
             }
@@ -1780,9 +1846,13 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             let task_slot = if rh.is_some() { None } else { slot };
             b.set_hover(task_slot);
             b.thumb_hover(task_slot);
-            let (hw, m, k) = b.ctx();
-            let cx = Ctx { hwnd: hw, monitor: m, scale: k, theme: &b.theme };
-            if b.side.on_move(rh, &cx) {
+            let closed = task_slot.and_then(|i| b.closed_pin_name(i)).is_some();
+            let tip = if b.menu_up || b.pressed.is_some() || b.side.pressed.is_some() {
+                None
+            } else {
+                crate::right::tip(rh, task_slot, closed)
+            };
+            if b.side.on_move(rh, tip, hwnd) {
                 b.paint();
             }
             LRESULT(0)
@@ -1800,17 +1870,27 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             }
             LRESULT(0)
         }),
-        WM_LBUTTONDOWN => with_bar(|b| {
-            if b.tray_down(hwnd, lp) {
+        WM_MOUSEWHEEL => with_bar(|b| {
+            let rect = b.window_rect();
+            let x = ((lp.0 as i16 as i32 - rect.left) as f32) / b.scale();
+            let y = (((lp.0 >> 16) as i16 as i32 - rect.top) as f32) / b.scale();
+            b.side.layout.speaker_at(x, y).then(|| {
+                b.side.volume_wheel((wp.0 >> 16) as i16);
+                LRESULT(0)
+            })
+        }).flatten(),
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => with_bar(|b| {
+            if b.tray_down(hwnd, lp, msg == WM_LBUTTONDBLCLK) {
                 return LRESULT(0);
             }
             let rh = b.right_hit(lp);
-            if b.side.on_down(rh, false) {
+            if b.side.on_down(rh, TrayEvent::LeftDown) {
                 b.effects.push(Effect::Capture(true));
                 b.paint();
                 return LRESULT(0);
             }
             let (slot, _) = b.slot_at(lp);
+            b.side.leave_tip();
             b.close_thumbs();
             b.pressed = slot;
             if let Some(slot) = slot {
@@ -1908,10 +1988,18 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                     }
                     b.close_thumbs();
                 }
+                TIMER_THUMB_PEEK => {
+                    // SAFETY: a one-shot timer on our own window.
+                    let _ = unsafe { KillTimer(Some(hwnd), TIMER_THUMB_PEEK) };
+                    if let Some(f) = &mut b.thumbs {
+                        f.peek();
+                    }
+                }
                 side::TIMER_TIP => {
+                    let task_tip = b.task_tip();
                     let (hw, m, k) = b.ctx();
                     let cx = Ctx { hwnd: hw, monitor: m, scale: k, theme: &b.theme };
-                    b.side.on_tip_timer(&cx);
+                    b.side.on_tip_timer(&cx, task_tip);
                 }
                 TIMER_CLOCK => {
                     let a = b.side.prune();
@@ -1978,24 +2066,24 @@ fn popup_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT
     if is_thumbs {
         return match msg {
             WM_MOUSEACTIVATE => Some(LRESULT(MA_NOACTIVATE as isize)),
-            WM_MOUSEMOVE | WM_MOUSELEAVE | WM_LBUTTONUP => {
+            WM_MOUSEMOVE | WM_MOUSELEAVE | WM_LBUTTONUP | WM_MBUTTONUP => {
                 let (x, y) = ((lp.0 & 0xffff) as i16 as i32, (lp.0 >> 16 & 0xffff) as i16 as i32);
                 with_bar(|b| {
                     b.thumbs_mouse(msg, x, y);
                     LRESULT(0)
                 })
             }
-            WM_LBUTTONDOWN => Some(LRESULT(0)),
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_MBUTTONDOWN => Some(LRESULT(0)),
             _ => None,
         };
     }
     match msg {
-        WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP => {
+        WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP => {
             let (x, y) = ((lp.0 & 0xffff) as i16 as i32, (lp.0 >> 16 & 0xffff) as i16 as i32);
             with_bar(|b| {
                 if b.side.is_flyout(hwnd) {
                     let handled = match msg {
-                        WM_LBUTTONDOWN => b.tray_down(hwnd, lp),
+                        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => b.tray_down(hwnd, lp, msg == WM_LBUTTONDBLCLK),
                         WM_MOUSEMOVE => b.tray_move(hwnd, lp),
                         WM_LBUTTONUP => { b.tray_up(hwnd, lp); true }
                         _ => false,

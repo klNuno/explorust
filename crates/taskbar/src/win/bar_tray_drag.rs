@@ -1,6 +1,7 @@
 use super::{Bar, Ctx, Effect, LPARAM, drag};
 use crate::geom::BAR_H;
 use crate::right::{Hit, TRAY_SLOT};
+use crate::tray::{self, Event};
 use crate::win::{context, scene::TrayDragView, tray_settings::Registration};
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
@@ -8,12 +9,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON, VK_RBUTTON,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetSystemMetrics, GetWindowRect, SM_SWAPBUTTON, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    GetCursorPos, GetSystemMetrics, GetWindowRect, SM_SWAPBUTTON, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
 };
 
 pub(super) struct TrayDrag {
     from: Registration,
     owner: HWND,
+    down: Event,
     start: POINT,
     active: bool,
     temporary_flyout: bool,
@@ -29,7 +31,8 @@ enum Target {
 }
 
 impl Bar {
-    pub(super) fn tray_down(&mut self, hwnd: HWND, lp: LPARAM) -> bool {
+    pub(super) fn tray_down(&mut self, hwnd: HWND, lp: LPARAM, double_click: bool) -> bool {
+        let last = self.last_tray_click.take();
         let Some(i) = self.tray_at(hwnd, lp) else {
             return false;
         };
@@ -40,9 +43,11 @@ impl Bar {
         self.close_thumbs();
         self.side
             .hold_icon((hwnd == self.hwnd).then(|| self.right_hit(lp)).flatten());
+        let from = Registration::icon(&self.side.tray.tray.icons[i]);
         self.tray_drag = Some(TrayDrag {
-            from: Registration::icon(&self.side.tray.tray.icons[i]),
+            from,
             owner: hwnd,
+            down: tray::left_press(double_click, last == Some((hwnd, from))),
             start,
             active: false,
             temporary_flyout: false,
@@ -186,10 +191,11 @@ impl Bar {
         if Registration::icon(&self.side.tray.tray.icons[i]) != press.from {
             return;
         }
+        self.last_tray_click = Some((press.owner, press.from));
         if press.owner == self.hwnd {
             let hit = self.right_hit(lp);
             let (hwnd, monitor, scale) = self.ctx();
-            self.side.on_down(hit, false);
+            self.side.on_down(hit, press.down);
             let asks = self.side.on_up(
                 hit,
                 false,
@@ -202,7 +208,8 @@ impl Bar {
             );
             self.asks(asks);
         } else {
-            self.side.flyout_mouse(WM_LBUTTONDOWN, x, y, &self.theme);
+            let down = if press.down == Event::LeftDouble { WM_LBUTTONDBLCLK } else { WM_LBUTTONDOWN };
+            self.side.flyout_mouse(down, x, y, &self.theme);
             if let Some((sx, _)) = self.side.flyout_mouse(WM_LBUTTONUP, x, y, &self.theme) {
                 self.effects.push(Effect::Context(
                     context::Kind::Explorust,

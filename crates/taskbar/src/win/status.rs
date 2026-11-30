@@ -3,12 +3,8 @@
 //! connectivity events, and the adapter type) and the battery (GetSystemPowerStatus, refreshed on
 //! WM_POWERBROADCAST). Callbacks post `msg` to the bar, which reads the state again.
 
-use super::log;
+use super::{audio::Audio, log};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::Media::Audio::Endpoints::{
-    IAudioEndpointVolume, IAudioEndpointVolumeCallback, IAudioEndpointVolumeCallback_Impl,
-};
-use windows::Win32::Media::Audio::{AUDIO_VOLUME_NOTIFICATION_DATA, IMMDeviceEnumerator, MMDeviceEnumerator, eConsole, eRender};
 use windows::Win32::NetworkManagement::IpHelper::{GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_MULTICAST, GetAdaptersAddresses, IP_ADAPTER_ADDRESSES_LH};
 use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
 use windows::Win32::Networking::NetworkListManager::{
@@ -65,20 +61,6 @@ impl Status {
     }
 }
 
-#[implement(IAudioEndpointVolumeCallback)]
-struct VolumeSink {
-    hwnd: isize,
-    msg: u32,
-}
-
-impl IAudioEndpointVolumeCallback_Impl for VolumeSink_Impl {
-    fn OnNotify(&self, _: *mut AUDIO_VOLUME_NOTIFICATION_DATA) -> windows_core::Result<()> {
-        // SAFETY: posts to the bar from the audio thread.
-        let _ = unsafe { PostMessageW(Some(HWND(self.hwnd as _)), self.msg, WPARAM(0), LPARAM(0)) };
-        Ok(())
-    }
-}
-
 #[implement(INetworkListManagerEvents)]
 struct NetSink {
     hwnd: isize,
@@ -94,28 +76,21 @@ impl INetworkListManagerEvents_Impl for NetSink_Impl {
 }
 
 pub struct Watch {
-    volume: Option<(IAudioEndpointVolume, IAudioEndpointVolumeCallback)>,
+    pub audio: Option<Audio>,
     nlm: Option<INetworkListManager>,
     advise: Option<(IConnectionPoint, u32)>,
 }
 
 impl Watch {
     /// Opens the sources and registers the callbacks; COM must be up on this thread.
-    pub fn new(hwnd: HWND, msg: u32) -> Watch {
+    pub fn new(hwnd: HWND, msg: u32, output_msg: u32) -> Watch {
         let h = hwnd.0 as isize;
+        let audio = Audio::new(hwnd, msg, output_msg);
+        if let Err(e) = &audio {
+            log::line(&format!("volume: {e}"));
+        }
         // SAFETY: COM calls on this STA thread; the interfaces are kept and released in Drop.
         unsafe {
-            let volume = (|| -> windows_core::Result<_> {
-                let e: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-                let dev = e.GetDefaultAudioEndpoint(eRender, eConsole)?;
-                let v: IAudioEndpointVolume = dev.Activate(CLSCTX_ALL, None)?;
-                let cb: IAudioEndpointVolumeCallback = VolumeSink { hwnd: h, msg }.into();
-                v.RegisterControlChangeNotify(&cb)?;
-                Ok((v, cb))
-            })();
-            if let Err(e) = &volume {
-                log::line(&format!("volume: no endpoint ({e})"));
-            }
             let nlm: Option<INetworkListManager> = CoCreateInstance(&NetworkListManager, None, CLSCTX_ALL).ok();
             let advise = nlm.as_ref().and_then(|n| {
                 let c: IConnectionPointContainer = n.cast().ok()?;
@@ -124,19 +99,15 @@ impl Watch {
                 let cookie = cp.Advise(&sink).ok()?;
                 Some((cp, cookie))
             });
-            log::line(&format!("status watch: volume {}, network events {}", volume.is_ok(), advise.is_some()));
-            Watch { volume: volume.ok(), nlm, advise }
+            log::line(&format!("status watch: audio {}, network events {}", audio.is_ok(), advise.is_some()));
+            Watch { audio: audio.ok(), nlm, advise }
         }
     }
 
     pub fn read(&self) -> Status {
         // SAFETY: COM reads on this thread and a plain power query.
         unsafe {
-            let volume = self.volume.as_ref().and_then(|(v, _)| {
-                let level = v.GetMasterVolumeLevelScalar().ok()?;
-                let mute = v.GetMute().ok()?.as_bool();
-                Some((level, mute))
-            });
+            let volume = self.audio.as_ref().and_then(Audio::read);
             let conn = self.nlm.as_ref().and_then(|n| n.GetConnectivity().ok()).unwrap_or_default();
             let internet = conn.0 & (NLM_CONNECTIVITY_IPV4_INTERNET.0 | NLM_CONNECTIVITY_IPV6_INTERNET.0) != 0;
             let (wired, wifi) = adapters_up();
@@ -160,9 +131,6 @@ impl Drop for Watch {
     fn drop(&mut self) {
         // SAFETY: unregisters what `new` registered.
         unsafe {
-            if let Some((v, cb)) = &self.volume {
-                let _ = v.UnregisterControlChangeNotify(cb);
-            }
             if let Some((cp, cookie)) = &self.advise {
                 let _ = cp.Unadvise(*cookie);
             }

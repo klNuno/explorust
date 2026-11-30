@@ -121,6 +121,17 @@ pub fn hover_step(open: Option<usize>, want: Option<usize>, slot: Option<usize>,
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum Release {
+    Activate(usize),
+    Close(usize),
+}
+
+pub fn release(hit: Option<(usize, bool)>, middle: bool) -> Option<Release> {
+    let (index, close) = hit?;
+    Some(if middle || close { Release::Close(index) } else { Release::Activate(index) })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -174,6 +185,15 @@ mod tests {
         assert_eq!(hit(&l, c.thumb.x + 5.0, c.thumb.y + 5.0), Some((0, false)));
         assert_eq!(hit(&l, c.close.x + 2.0, c.close.y + 2.0), Some((0, true)));
         assert_eq!(hit(&l, 0.5, 0.5), None);
+    }
+
+    #[test]
+    fn middle_click_closes_the_hovered_thumbnail() {
+        assert_eq!(release(Some((1, false)), true), Some(Release::Close(1)));
+        assert_eq!(release(Some((1, true)), true), Some(Release::Close(1)));
+        assert_eq!(release(None, true), None);
+        assert_eq!(release(Some((2, false)), false), Some(Release::Activate(2)));
+        assert_eq!(release(Some((2, true)), false), Some(Release::Close(2)));
     }
 
     #[test]

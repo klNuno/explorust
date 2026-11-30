@@ -50,6 +50,7 @@ pub enum Action {
     Launch,
     Activate(Hwnd),
     Minimize(Hwnd),
+    ChooseWindow,
 }
 
 /// A running window can supply a launcher when its app identity cannot be opened.
@@ -150,8 +151,16 @@ impl Model {
         self.active.is_some_and(|a| g.wins.contains(&a))
     }
 
-    /// Left click (or Win+number) on a group; `new_instance` for middle or Shift+click.
+    /// Left click on a button; `new_instance` for middle or Shift+click.
     pub fn click(&self, g: &Group, new_instance: bool) -> Action {
+        if !new_instance && g.wins.len() > 1 {
+            return Action::ChooseWindow;
+        }
+        self.shortcut(g, new_instance)
+    }
+
+    /// Keyboard shortcuts keep direct activation and cycling.
+    pub(crate) fn shortcut(&self, g: &Group, new_instance: bool) -> Action {
         if new_instance || g.wins.is_empty() {
             return Action::Launch;
         }
@@ -257,17 +266,28 @@ mod tests {
     }
 
     #[test]
-    fn click_cycles_a_group() {
+    fn shortcut_cycles_a_group() {
         let mut m = model();
         let g = m.groups();
-        assert_eq!(m.click(&g[2], false), Action::Activate(10));
+        assert_eq!(m.shortcut(&g[2], false), Action::Activate(10));
         m.set_active(Some(10));
-        assert_eq!(m.click(&g[2], false), Action::Activate(13));
+        assert_eq!(m.shortcut(&g[2], false), Action::Activate(13));
         m.set_active(Some(13));
-        assert_eq!(m.click(&g[2], false), Action::Activate(10));
+        assert_eq!(m.shortcut(&g[2], false), Action::Activate(10));
         // From another app, the last active window of the group comes back.
         m.set_active(Some(12));
-        assert_eq!(m.click(&g[2], false), Action::Activate(13));
+        assert_eq!(m.shortcut(&g[2], false), Action::Activate(13));
+    }
+
+    #[test]
+    fn left_click_on_a_combined_button_chooses_a_window() {
+        let mut m = model();
+        let g = m.groups();
+        for active in [Some(10), Some(13), Some(12), None] {
+            m.set_active(active);
+            assert_eq!(m.click(&g[2], false), Action::ChooseWindow);
+        }
+        assert_eq!(m.click(&g[2], true), Action::Launch);
     }
 
     #[test]

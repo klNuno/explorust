@@ -37,6 +37,7 @@ pub struct ThumbFlyout {
     thumbs: Vec<isize>,
     layout: Layout,
     scale: f32,
+    peeking: bool,
 }
 
 fn title_of(h: HWND) -> String {
@@ -118,7 +119,7 @@ impl ThumbFlyout {
             let glyph_fmt = text.format("Segoe Fluent Icons", 10.0, DWRITE_FONT_WEIGHT_NORMAL, Align::Center)?;
             let icon = icon.and_then(|i| surface.bitmap(i.width, i.height, &i.to_premultiplied_bgra()).ok());
             let titles = wins.iter().map(|h| title_of(*h)).collect();
-            let f = ThumbFlyout { hwnd, slot, wins, hover: None, surface, text, title_fmt, glyph_fmt, titles, icon, thumbs, layout, scale };
+            let f = ThumbFlyout { hwnd, slot, wins, hover: None, surface, text, title_fmt, glyph_fmt, titles, icon, thumbs, layout, scale, peeking: false };
             f.place_thumbs();
             f.draw(theme);
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -150,6 +151,19 @@ impl ThumbFlyout {
     /// The card and close button under a client point in px.
     pub fn hit(&self, x_px: i32, y_px: i32) -> Option<(usize, bool)> {
         T::hit(&self.layout, x_px as f32 / self.scale, y_px as f32 / self.scale)
+    }
+
+    pub fn peek(&mut self) {
+        let Some(&window) = self.hover.and_then(|(i, _)| self.wins.get(i)) else { return };
+        self.peeking = super::peek::set(self.hwnd, Some(window));
+        super::log::line(&format!("thumbnail peek {:?}: {}", window.0, self.peeking));
+    }
+
+    pub fn end_peek(&mut self) {
+        if self.peeking {
+            super::peek::set(self.hwnd, None);
+            self.peeking = false;
+        }
     }
 
     pub fn draw(&self, theme: &Theme) {
@@ -216,6 +230,7 @@ impl ThumbFlyout {
 
 impl Drop for ThumbFlyout {
     fn drop(&mut self) {
+        self.end_peek();
         // SAFETY: thumbnails and the window this flyout owns.
         unsafe {
             for id in self.thumbs.drain(..) {

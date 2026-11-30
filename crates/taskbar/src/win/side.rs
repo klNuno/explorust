@@ -4,12 +4,12 @@
 //! hands it its mouse events, WM_COPYDATA and status messages.
 
 use super::appbars::{AppBarHost, to_rect};
-use super::{context, fullscreen, log};
+use super::{context, fullscreen, log, menu, tips};
 use super::popup::{self, Flyout, Popup};
 use super::status::{Status, Watch};
 use super::trayhost::{self, TrayHost};
 use crate::appbar::Rect;
-use crate::right::{Hit, Layout};
+use crate::right::{Hit, Layout, Tip};
 use crate::theme::Theme;
 use crate::tray::Event;
 use std::time::Instant;
@@ -37,6 +37,7 @@ pub struct Side {
     pub tray: TrayHost,
     pub appbars: AppBarHost,
     watch: Option<Watch>,
+    wheel: crate::volume::Wheel,
     pub status: Status,
     pub layout: Layout,
     pub hover: Option<Hit>,
@@ -44,6 +45,7 @@ pub struct Side {
     pub flyout: Option<Flyout>,
     flyout_closed: Option<Instant>,
     tip: Option<Popup>,
+    tip_hover: Option<Tip>,
     /// The tray icon told NIN_POPUPOPEN, to tell it NIN_POPUPCLOSE.
     popup_open: Option<usize>,
     logo: Option<context::Logo>,
@@ -72,8 +74,8 @@ impl Ctx<'_> {
 }
 
 impl Side {
-    pub fn new(hwnd: HWND, status_msg: u32) -> Side {
-        let watch = Watch::new(hwnd, status_msg);
+    pub fn new(hwnd: HWND, status_msg: u32, output_msg: u32) -> Side {
+        let watch = Watch::new(hwnd, status_msg, output_msg);
         let status = watch.read();
         log::line(&format!("status: {status:?}"));
         let mut tray = TrayHost::new();
@@ -88,6 +90,7 @@ impl Side {
             tray,
             appbars: AppBarHost::new(),
             watch: Some(watch),
+            wheel: Default::default(),
             status,
             layout: Layout::new(1280.0, 1261.0, 60.0, 0, false, 2),
             hover: None,
@@ -95,6 +98,7 @@ impl Side {
             flyout: None,
             flyout_closed: None,
             tip: None,
+            tip_hover: None,
             popup_open: None,
             logo,
         }
@@ -109,6 +113,27 @@ impl Side {
             self.status = s;
         }
         changed
+    }
+
+    pub fn output_changed(&mut self) {
+        self.wheel = Default::default();
+        if let Some(audio) = self.watch.as_mut().and_then(|watch| watch.audio.as_mut()) {
+            audio.rebind();
+        }
+    }
+
+    pub fn volume_wheel(&mut self, delta: i16) {
+        let steps = self.wheel.push(delta);
+        if steps != 0 && let Some(audio) = self.watch.as_ref().and_then(|watch| watch.audio.as_ref()) {
+            audio.step(steps);
+        }
+    }
+
+    pub fn refresh_status_tip(&mut self, cx: &Ctx) {
+        if self.tip.is_some() && self.tip_hover == Some(Tip::Status) {
+            self.tip = None;
+            self.show_right_tip(&tips::status(self.status, menu::french()), Hit::QuickSettings, cx);
+        }
     }
 
     pub fn glyphs(&self) -> Vec<char> {
@@ -201,24 +226,29 @@ impl Side {
     }
 
     /// Pointer over the bar at DIP (x, y); None when it left the right side.
-    pub fn on_move(&mut self, hit: Option<Hit>, cx: &Ctx) -> bool {
+    pub fn on_move(&mut self, hit: Option<Hit>, tip: Option<Tip>, hwnd: HWND) -> bool {
         if let Some(i) = self.icon_at(hit) {
             let (x, y) = Self::cursor();
             trayhost::forward(&self.tray.tray.icons[i], Event::Move, x, y);
         }
-        if hit == self.hover {
-            return false;
-        }
-        self.leave_tip();
-        self.hover = hit;
-        if self.icon_at(hit).is_some() {
+        if tip != self.tip_hover {
+            self.leave_tip();
+            self.tip_hover = tip;
             // SAFETY: a timer on our own window.
-            unsafe { SetTimer(Some(cx.hwnd), TIMER_TIP, TIP_DELAY_MS, None) };
+            unsafe {
+                let _ = KillTimer(Some(hwnd), TIMER_TIP);
+                if tip.is_some() {
+                    SetTimer(Some(hwnd), TIMER_TIP, TIP_DELAY_MS, None);
+                }
+            }
         }
-        true
+        let changed = self.hover != hit;
+        self.hover = hit;
+        changed
     }
 
-    fn leave_tip(&mut self) {
+    pub fn leave_tip(&mut self) {
+        self.tip_hover = None;
         self.tip = None;
         if let Some(i) = self.popup_open.take() {
             if let Some(icon) = self.tray.tray.icons.get(i) {
@@ -228,23 +258,46 @@ impl Side {
         }
     }
 
-    /// The hover delay ran out: show the icon's tip, or tell a version 4 icon to show its own.
-    pub fn on_tip_timer(&mut self, cx: &Ctx) {
+    /// The hover delay ran out: show the tip, or tell a version 4 icon to show its own.
+    pub fn on_tip_timer(&mut self, cx: &Ctx, task_tip: Option<(String, f32)>) {
         // SAFETY: our own timer.
         let _ = unsafe { KillTimer(Some(cx.hwnd), TIMER_TIP) };
-        let Some(i) = self.icon_at(self.hover) else { return };
-        let icon = self.tray.tray.icons[i].clone();
-        let Some(Hit::Icon(v)) = self.hover else { return };
-        let (a, b) = self.layout.icons[v];
-        let anchor = cx.screen_x((a + b) / 2.0);
-        if icon.version >= 4 && !icon.show_tip {
-            let (x, y) = Self::cursor();
-            trayhost::forward(&icon, Event::Hover(true), x, y);
-            self.popup_open = Some(i);
-        } else if !icon.tip.is_empty() {
-            self.tip = popup::tooltip(&icon.tip, anchor, cx.bar_rect().top, cx.scale, cx.theme);
-            log::line(&format!("tooltip [{}]: {}", icon.tip, self.tip.is_some()));
+        let Some(target) = self.tip_hover else { return };
+        match target {
+            Tip::Start | Tip::Pin(_) => {
+                if let Some((label, anchor)) = task_tip {
+                    self.show_tip(&label, anchor, cx);
+                }
+            }
+            Tip::Clock => self.show_right_tip(&tips::date(), Hit::Clock, cx),
+            Tip::Status => self.show_right_tip(&tips::status(self.status, menu::french()), Hit::QuickSettings, cx),
+            Tip::Tray(slot) => {
+                let hit = Hit::Icon(slot);
+                let Some(i) = self.icon_at(Some(hit)) else { return };
+                let icon = self.tray.tray.icons[i].clone();
+                if icon.version >= 4 && !icon.show_tip {
+                    let (x, y) = Self::cursor();
+                    trayhost::forward(&icon, Event::Hover(true), x, y);
+                    self.popup_open = Some(i);
+                } else {
+                    self.show_right_tip(&icon.tip, hit, cx);
+                }
+            }
         }
+    }
+
+    fn show_right_tip(&mut self, label: &str, hit: Hit, cx: &Ctx) {
+        if let Some((left, right)) = self.layout.span(hit) {
+            self.show_tip(label, (left + right) / 2.0, cx);
+        }
+    }
+
+    fn show_tip(&mut self, label: &str, anchor: f32, cx: &Ctx) {
+        if label.is_empty() {
+            return;
+        }
+        self.tip = popup::tooltip(label, cx.screen_x(anchor), cx.bar_rect().top, cx.scale, cx.theme, cx.monitor);
+        log::line(&format!("tooltip [{label}]: {}", self.tip.is_some()));
     }
 
     pub fn on_leave(&mut self) -> bool {
@@ -255,12 +308,12 @@ impl Side {
     }
 
     /// A button went down on the right side.
-    pub fn on_down(&mut self, hit: Option<Hit>, right_button: bool) -> bool {
+    pub fn on_down(&mut self, hit: Option<Hit>, event: Event) -> bool {
         self.leave_tip();
         self.pressed = hit;
         if let Some(i) = self.icon_at(hit) {
             let (x, y) = Self::cursor();
-            trayhost::forward(&self.tray.tray.icons[i], if right_button { Event::RightDown } else { Event::LeftDown }, x, y);
+            trayhost::forward(&self.tray.tray.icons[i], event, x, y);
         }
         hit.is_some()
     }
@@ -381,7 +434,7 @@ impl Side {
 
     /// Mouse input in the flyout (client px); returns the anchor of the explorust menu.
     pub fn flyout_mouse(&mut self, msg: u32, x: i32, y: i32, theme: &Theme) -> Option<(i32, i32)> {
-        use windows::Win32::UI::WindowsAndMessaging::{WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP};
+        use windows::Win32::UI::WindowsAndMessaging::{WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP};
         let f = self.flyout.as_mut()?;
         let cell = f.hit(x, y);
         let Some(i) = cell.and_then(|c| f.icons.get(c).copied()) else {
@@ -403,6 +456,7 @@ impl Side {
                 Event::Move
             }
             WM_LBUTTONDOWN => Event::LeftDown,
+            WM_LBUTTONDBLCLK => Event::LeftDouble,
             WM_LBUTTONUP => Event::LeftUp,
             WM_RBUTTONDOWN => Event::RightDown,
             WM_RBUTTONUP => Event::RightUp,
@@ -415,9 +469,6 @@ impl Side {
         trayhost::forward(&icon, ev, sx, sy);
         if matches!(ev, Event::LeftUp | Event::RightUp) {
             log::line(&format!("flyout click {ev:?} on {:#x}/{}", icon.hwnd, icon.uid));
-            if ev == Event::LeftUp {
-                self.close_flyout();
-            }
         }
         None
     }
