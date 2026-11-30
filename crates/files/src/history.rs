@@ -8,6 +8,26 @@ pub enum Move {
     Forward,
 }
 
+#[cfg(any(test, target_os = "windows"))]
+impl Move {
+    pub fn from_xbutton(button: u16) -> Option<Self> {
+        match button {
+            1 => Some(Self::Back),    // XBUTTON1
+            2 => Some(Self::Forward), // XBUTTON2
+            _ => None,
+        }
+    }
+
+    pub fn from_app_command(command: u16) -> Option<Self> {
+        const FAPPCOMMAND_MASK: u16 = 0xf000;
+        match command & !FAPPCOMMAND_MASK {
+            1 => Some(Self::Back),    // APPCOMMAND_BROWSER_BACKWARD
+            2 => Some(Self::Forward), // APPCOMMAND_BROWSER_FORWARD
+            _ => None,
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct History<T> {
     back: Vec<T>,
@@ -77,6 +97,16 @@ impl<T: Clone + PartialEq> History<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mouse_history_buttons_and_app_commands_move_in_both_directions() {
+        assert_eq!(Move::from_xbutton(1), Some(Move::Back));
+        assert_eq!(Move::from_xbutton(2), Some(Move::Forward));
+        assert_eq!(Move::from_xbutton(0), None);
+        assert_eq!(Move::from_app_command(0x8001), Some(Move::Back));
+        assert_eq!(Move::from_app_command(0x1002), Some(Move::Forward));
+        assert_eq!(Move::from_app_command(0x8003), None);
+    }
 
     #[test]
     fn back_and_forward() {

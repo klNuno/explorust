@@ -7,6 +7,7 @@ mod details;
 mod frame;
 mod gfx;
 mod inbox;
+mod input;
 mod log;
 mod menus;
 mod move_progress;
@@ -94,9 +95,9 @@ unsafe extern "system" fn cmd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 match bus::decode(wp, lp) {
                     Some((bus::Command::FilesOpen, arg)) => {
                         if arg != 0 {
-                            log::line(&format!("FilesOpen lParam {arg}: no path protocol yet, opening Home"));
+                            log::line(&format!("FilesOpen lParam {arg}: no path protocol yet, using the default folder"));
                         }
-                        request_open(Destination::Home, t0, queued);
+                        request_open(Destination::Start(shell::start_folder()), t0, queued);
                         let _ = SetTimer(Some(hwnd), TIMER_SPARE, SPARE_DELAY_MS, None);
                     }
                     Some((bus::Command::Shutdown, _)) => {
