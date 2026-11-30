@@ -1,4 +1,4 @@
-use super::reserve_append;
+use super::Halves;
 use std::collections::BTreeMap;
 
 const NOISY: u32 = 1 << 31;
@@ -12,13 +12,22 @@ pub(super) const META_NOISY: u64 = 1 << 63;
 /// past 2106) exactly so they still sort and display correctly.
 #[derive(Default)]
 pub(super) struct Metadata {
-    pub words: Vec<u32>,
+    /// Rotate the noisy flag to the low half to share only the high time bits of a group.
+    pub words: Halves<true>,
     pub outliers: BTreeMap<usize, u64>,
 }
 
 impl Metadata {
     pub fn get(&self, i: usize) -> u64 {
-        let word = self.words[i];
+        self.decode(i, (self.words.at(i) as u32).rotate_right(1))
+    }
+
+    pub fn reader(&self) -> impl Fn(usize) -> u64 + '_ {
+        let words = self.words.reader();
+        move |i| self.decode(i, (words.at(i) as u32).rotate_right(1))
+    }
+
+    fn decode(&self, i: usize, word: u32) -> u64 {
         let time = match word & TIME {
             0 => 0,
             OUTLIER => self.outliers[&i],
@@ -29,14 +38,12 @@ impl Metadata {
 
     pub fn push(&mut self, modified: u64, noisy: bool, compact: bool) {
         let i = self.words.len();
-        reserve_append(&mut self.words, 1, compact);
-        self.words.push(0);
+        self.words.push(0, compact);
         self.set(i, modified, noisy);
     }
 
     pub fn set(&mut self, i: usize, modified: u64, noisy: bool) {
-        let word = &mut self.words[i];
-        if *word & TIME == OUTLIER {
+        if self.word(i) & TIME == OUTLIER {
             self.outliers.remove(&i);
         }
         let time = if modified == 0 {
@@ -49,41 +56,48 @@ impl Metadata {
             self.outliers.insert(i, modified);
             OUTLIER
         };
-        *word = time | if noisy { NOISY } else { 0 };
+        self.set_word(i, time | if noisy { NOISY } else { 0 });
     }
 
     pub fn noisy(&self, i: usize) -> bool {
-        self.words[i] & NOISY != 0
+        self.word(i) & NOISY != 0
     }
 
     pub fn needs_modified(&self, i: usize) -> bool {
-        self.words[i] & TIME == 0
+        self.word(i) & TIME == 0
     }
 
     pub fn set_noisy(&mut self, i: usize, noisy: bool) {
-        self.words[i] = (self.words[i] & TIME) | if noisy { NOISY } else { 0 };
+        self.set_word(i, (self.word(i) & TIME) | if noisy { NOISY } else { 0 });
     }
 
     pub fn clear(&mut self, i: usize) {
-        if self.words[i] & TIME == OUTLIER {
+        if self.word(i) & TIME == OUTLIER {
             self.outliers.remove(&i);
         }
-        self.words[i] = 0;
+        self.set_word(i, 0);
     }
 
     pub fn compact(&mut self, src: usize, dst: usize) {
         if src != dst {
             self.clear(dst);
-            self.words[dst] = self.words[src];
+            self.set_word(dst, self.word(src));
             if let Some(modified) = self.outliers.remove(&src) {
                 self.outliers.insert(dst, modified);
             }
-            self.words[src] = 0;
+            self.set_word(src, 0);
         }
     }
 
     pub fn bytes(&self) -> usize {
-        self.words.capacity() * size_of::<u32>()
-            + self.outliers.len() * size_of::<(usize, u64)>()
+        self.words.bytes() + self.outliers.len() * size_of::<(usize, u64)>()
+    }
+
+    fn word(&self, i: usize) -> u32 {
+        (self.words.at(i) as u32).rotate_right(1)
+    }
+
+    fn set_word(&mut self, i: usize, word: u32) {
+        self.words.set(i, word.rotate_left(1) as usize, true);
     }
 }

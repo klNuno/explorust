@@ -1,7 +1,7 @@
 //! Versioned copy of the settled MFT, before journal updates and background metadata work.
 //! Only the volume worker's private cache uses this format.
 
-use super::{PREFIX_WORDS, Records, SEP, Slots, Table};
+use super::{Halves, Names, PREFIX_WORDS, Records, SEP, Slots, Table};
 use bytemuck::{Pod, cast_slice, cast_slice_mut};
 use crc32fast::Hasher;
 use std::io::{self, Read, Write};
@@ -57,6 +57,24 @@ impl<W: Write> Output<W> {
         self.count(data.len())?;
         self.bytes(cast_slice(data))
     }
+
+    fn words<const MISSING: bool>(
+        &mut self,
+        words: &Halves<MISSING>,
+        decode: impl Fn(u32) -> u32,
+    ) -> io::Result<()> {
+        self.count(words.len())?;
+        let reader = words.reader();
+        let mut buffer = [0u32; 1024];
+        for start in (0..words.len()).step_by(buffer.len()) {
+            let len = buffer.len().min(words.len() - start);
+            for (i, offset) in buffer[..len].iter_mut().enumerate() {
+                *offset = decode(reader.at(start + i) as u32);
+            }
+            self.bytes(cast_slice(&buffer[..len]))?;
+        }
+        Ok(())
+    }
 }
 
 struct Input<R> {
@@ -99,6 +117,27 @@ impl<R: Read> Input<R> {
         Ok(values)
     }
 
+    fn words<const MISSING: bool>(
+        &mut self,
+        encode: impl Fn(u32) -> u32,
+    ) -> io::Result<Halves<MISSING>> {
+        let count = self.count()?;
+        if count as u64 * size_of::<u32>() as u64 > self.remaining {
+            return Err(invalid());
+        }
+        let mut words = Halves::with_capacity(count)?;
+        let mut buffer = [0u32; 1024];
+        for start in (0..count).step_by(buffer.len()) {
+            let len = buffer.len().min(count - start);
+            self.bytes(cast_slice_mut(&mut buffer[..len]))?;
+            for &word in &buffer[..len] {
+                words.push(encode(word) as usize, false);
+            }
+        }
+        words.shrink_to_fit();
+        Ok(words)
+    }
+
     fn finish(mut self) -> io::Result<()> {
         let mut checksum = [0; 4];
         self.reader.read_exact(&mut checksum)?;
@@ -139,9 +178,10 @@ impl Snapshot {
             }
         }
         out.arena(&names.case.marks)?;
-        out.arena(&names.fold)?;
+        out.count(names.fold.len())?;
+        names.fold.write(|bytes| out.bytes(bytes))?;
         out.arena(&names.prefixes)?;
-        out.arena(&names.starts)?;
+        out.words(&names.starts, |offset| offset)?;
         match &names.recs {
             Records::Packed(records) => {
                 out.bytes(&[0])?;
@@ -152,7 +192,7 @@ impl Snapshot {
                 out.arena(records)?;
             }
         }
-        out.arena(&names.meta.words)?;
+        out.words(&names.meta.words, |word| word.rotate_right(1))?;
         out.count(names.meta.outliers.len())?;
         for (&i, &time) in &names.meta.outliers {
             out.count(i)?;
@@ -188,30 +228,34 @@ impl Snapshot {
         let cursor = SnapshotCursor {
             journal: u64::from_le_bytes(input.word()?),
             next: i64::from_le_bytes(input.word()?),
-            boot: if &version == VERSION { input.word()? } else { [0; 16] },
+            boot: if &version == VERSION {
+                input.word()?
+            } else {
+                [0; 16]
+            },
         };
         if !usable(cursor) {
             return Ok(None);
         }
         let mut names = Table::new();
         names.slots = match input.word()? {
-            [0] => Slots::Packed(input.arena()?),
-            [1] => Slots::Wide(input.arena()?),
+            [0] => Slots::Packed(input.arena()?.into()),
+            [1] => Slots::Wide(input.arena()?.into()),
             _ => return Err(invalid()),
         };
-        names.case.marks = input.arena()?;
-        names.fold = input.arena()?;
+        names.case.marks = input.arena()?.into();
+        names.fold = Names::raw(input.arena()?);
         names.prefixes = input.arena()?;
         if !names.prefixes.is_empty() && names.prefixes.len() != PREFIX_WORDS {
             return Err(invalid());
         }
-        names.starts = input.arena()?;
+        names.starts = input.words(|offset| offset)?;
         names.recs = match input.word()? {
-            [0] => Records::Packed(input.arena()?),
-            [1] => Records::Wide(input.arena()?),
+            [0] => Records::Packed(input.arena()?.into()),
+            [1] => Records::Wide(input.arena()?.into()),
             _ => return Err(invalid()),
         };
-        names.meta.words = input.arena()?;
+        names.meta.words = input.words(|word| word.rotate_left(1))?;
         let outliers = input.count()?;
         if outliers > names.meta.words.len() {
             return Err(invalid());
@@ -221,7 +265,10 @@ impl Snapshot {
             if i >= names.meta.words.len() {
                 return Err(invalid());
             }
-            names.meta.outliers.insert(i, u64::from_le_bytes(input.word()?));
+            names
+                .meta
+                .outliers
+                .insert(i, u64::from_le_bytes(input.word()?));
         }
         names.prune_roots = input.arena()?;
         let external = input.count()?;
@@ -243,11 +290,33 @@ impl Snapshot {
         if names.starts.len() != count
             || names.case.marks.len() != count
             || names.meta.words.len() != count
-            || names.fold.first() != Some(&SEP)
-            || names.fold.last() != Some(&SEP)
+            || names.fold.tail.first() != Some(&SEP)
+            || names.fold.tail.last() != Some(&SEP)
         {
             return Err(invalid());
         }
+        // Derive the prefix scan's first-byte column to keep existing snapshots readable.
+        let mut initials = Vec::new();
+        initials
+            .try_reserve_exact(count)
+            .map_err(io::Error::other)?;
+        let offsets = names.starts.reader();
+        let mut previous = 0;
+        for i in 0..count {
+            let offset = offsets.at(i);
+            if offset <= previous || names.fold.tail.get(offset - 1) != Some(&SEP) {
+                return Err(invalid());
+            }
+            let first = names
+                .fold
+                .tail
+                .get(offset)
+                .filter(|&&b| b != SEP)
+                .ok_or_else(invalid)?;
+            initials.push(*first);
+            previous = offset;
+        }
+        names.initials = initials.into();
         names.live = count;
         names.compact_growth = true;
         Ok(Some(Self {
@@ -263,6 +332,68 @@ impl Snapshot {
 mod tests {
     use super::*;
     use crate::table::ROOT;
+
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn live_mapped_edits_and_compaction_can_be_saved_and_replayed() {
+        let root = "C:\\";
+        let mut names = Table::new();
+        names.upsert(16, ROOT, "Work", true, false, 0);
+        let mut seed = 0x4a92_a167u32;
+        for rec in 17..16_401 {
+            let suffix: String = (0..90)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 17;
+                    seed ^= seed << 5;
+                    char::from(b'a' + (seed % 26) as u8)
+                })
+                .collect();
+            names.upsert(
+                rec,
+                16,
+                &format!("Report {rec} {suffix}.txt"),
+                false,
+                false,
+                0,
+            );
+        }
+        names.shrink();
+        names.compress_names();
+        names.back_arenas(&std::env::temp_dir()).unwrap();
+        assert_ne!(names.fold.mapped_bytes(), 0);
+
+        names.upsert(
+            17,
+            16,
+            "ÉTÉ Updated.TXT",
+            false,
+            false,
+            116_444_736_400_000_000,
+        );
+        names.remove(18);
+        assert!(names.compact_slice(17).more);
+        assert_eq!(names.query("été", 2).len(), 1);
+        names.compact();
+        assert_eq!(names.len(), 16_384);
+        assert_ne!(names.fold.mapped_bytes(), 0);
+        let cursor = SnapshotCursor {
+            journal: 7,
+            next: 42,
+            boot: [42; 16],
+        };
+        let mut bytes = Vec::new();
+        Snapshot::write(&mut bytes, &names, cursor, &[], &[]).unwrap();
+        let snapshot = Snapshot::read_if(bytes.as_slice(), bytes.len() as u64, |_| true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(snapshot.names.query("été", 2), names.query("été", 2));
+        assert_eq!(
+            snapshot.names.path(17, root).as_deref(),
+            Some("C:\\Work\\ÉTÉ Updated.TXT")
+        );
+        assert!(snapshot.names.path(18, root).is_none());
+    }
 
     #[test]
     fn snapshot_restores_case_ranking_and_pruned_records() {
@@ -284,7 +415,13 @@ mod tests {
         assert_eq!(snapshot.cursor, cursor);
         assert!(snapshot.cursor.verified_in(cursor.boot));
         assert!(!snapshot.cursor.verified_in([43; 16]));
-        assert!(!SnapshotCursor { boot: [0; 16], ..cursor }.verified_in([0; 16]));
+        assert!(
+            !SnapshotCursor {
+                boot: [0; 16],
+                ..cursor
+            }
+            .verified_in([0; 16])
+        );
         assert_eq!(snapshot.sequences, [7; 21]);
         assert_eq!(snapshot.pruned, [20]);
         assert_eq!(snapshot.names.state(20), crate::table::RecState::Pruned);
@@ -305,7 +442,9 @@ mod tests {
         legacy[..8].copy_from_slice(PREVIOUS_VERSION);
         legacy.drain(24..40);
         legacy.extend_from_slice(&crc32fast::hash(&legacy).to_le_bytes());
-        let previous = Snapshot::read_if(&legacy[..], legacy.len() as u64, |_| true).unwrap().unwrap();
+        let previous = Snapshot::read_if(&legacy[..], legacy.len() as u64, |_| true)
+            .unwrap()
+            .unwrap();
         assert!(!previous.cursor.verified_in(cursor.boot));
         assert_eq!(previous.names.path(18, "C:\\"), names.path(18, "C:\\"));
     }

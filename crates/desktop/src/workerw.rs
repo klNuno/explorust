@@ -21,7 +21,7 @@
 //! that pass through the view. A wallpaper child retains its own input and the desktop also gets
 //! a right-click on blank background over that child.
 
-use crate::view_layer::{ViewLayer, view_layer};
+use crate::view_layer::{attributes, holds, keep_layered, view_layer};
 use crate::{log, progman, screen};
 use std::sync::atomic::{AtomicU32, Ordering};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -31,11 +31,12 @@ use windows::Win32::System::SystemInformation::{GetVersionExW, OSVERSIONINFOW};
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowExW, GWL_EXSTYLE, GWL_STYLE,
-    GetClientRect, GetWindowLongPtrW, HWND_BOTTOM, IDC_ARROW, LWA_ALPHA, LWA_COLORKEY, LoadCursorW,
+    GetClientRect, GetWindowLongPtrW, HWND_BOTTOM, IDC_ARROW, LWA_ALPHA, LoadCursorW,
     RegisterClassExW, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
     SendMessageW, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, WINDOWPOS, WM_ERASEBKGND,
     WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP,
     WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT, WM_PRINTCLIENT, WM_RBUTTONDBLCLK,
+    GetLayeredWindowAttributes, LAYERED_WINDOW_ATTRIBUTES_FLAGS, STYLESTRUCT, SetTimer, WM_STYLECHANGING, WM_TIMER,
     WM_RBUTTONDOWN, WM_RBUTTONUP, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WM_XBUTTONDBLCLK,
     WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_EX_LAYERED, WS_VISIBLE,
 };
@@ -51,6 +52,12 @@ pub const KEY: COLORREF = COLORREF(0x0001_0101);
 const CLASS: PCWSTR = w!("WorkerW");
 
 static PAINTS: AtomicU32 = AtomicU32::new(0);
+static RESTORES: AtomicU32 = AtomicU32::new(0);
+
+/// Checks that the view and the WorkerW still carry their layers. A wallpaper app writes them
+/// from its own process, which sends no message for layered attributes.
+const LAYERS_TIMER: usize = 0x4C59;
+const LAYERS_PERIOD_MS: u32 = 500;
 
 #[path = "wallpaper_input.rs"]
 pub mod input;
@@ -86,12 +93,8 @@ fn apply_view_layer(dv: HWND, raised: bool) -> bool {
             SetWindowLongPtrW(dv, GWL_EXSTYLE, ex | WS_EX_LAYERED.0 as isize);
         }
         let layer = view_layer(raised, folder_view(dv).is_some_and(icons_visible));
-        let (color, alpha, flags) = match layer {
-            ViewLayer::Opaque => (COLORREF(0), 255, LWA_ALPHA),
-            ViewLayer::ColorKey => (KEY, 0, LWA_COLORKEY),
-            ViewLayer::Transparent => (COLORREF(0), 0, LWA_ALPHA),
-        };
-        let ok = SetLayeredWindowAttributes(dv, color, alpha, flags).is_ok();
+        let (color, alpha, flags) = attributes(layer, KEY.0);
+        let ok = SetLayeredWindowAttributes(dv, COLORREF(color), alpha, LAYERED_WINDOW_ATTRIBUTES_FLAGS(flags)).is_ok();
         let layered = GetWindowLongPtrW(dv, GWL_EXSTYLE) & WS_EX_LAYERED.0 as isize != 0;
         log::line(&format!("DefView layered {layered} (attributes {ok}), raised {raised}, {layer:?}"));
         layered && ok
@@ -153,6 +156,7 @@ pub fn create(progman: HWND) -> windows_core::Result<HWND> {
             return Err(error);
         }
         let _ = SetWindowPos(h, Some(HWND_BOTTOM), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        let _ = SetTimer(Some(h), LAYERS_TIMER, LAYERS_PERIOD_MS, None);
         Ok(h)
     }
 }
@@ -179,6 +183,46 @@ fn folder_view(dv: HWND) -> Option<HWND> {
     unsafe { FindWindowExW(Some(dv), None, w!("SysListView32"), None) }.ok()
 }
 
+fn read_layer(h: HWND) -> Option<(u32, u8, u32)> {
+    let (mut key, mut alpha, mut flags) = (COLORREF(0), 0u8, LAYERED_WINDOW_ATTRIBUTES_FLAGS(0));
+    // SAFETY: reads a window's layered attributes into locals.
+    unsafe { GetLayeredWindowAttributes(h, Some(&mut key), Some(&mut alpha), Some(&mut flags)) }
+        .ok()
+        .map(|_| (key.0, alpha, flags.0))
+}
+
+fn restored(what: &str, read: Option<(u32, u8, u32)>) {
+    if RESTORES.fetch_add(1, Ordering::Relaxed) < 20 {
+        log::line(&format!("{what} layer rewritten by another process ({read:?}): restored"));
+    }
+}
+
+/// Puts back the layers another process rewrote: the view at its raised layer (Wallpaper Engine
+/// leaves it opaque, hiding the wallpaper), the WorkerW layered at alpha 255 (else grey).
+fn keep_layers(workerw: HWND) {
+    // SAFETY: style and layer of the WorkerW this thread created.
+    unsafe {
+        let ex = GetWindowLongPtrW(workerw, GWL_EXSTYLE) as u32;
+        if keep_layered(ex) != ex {
+            SetWindowLongPtrW(workerw, GWL_EXSTYLE, keep_layered(ex) as isize);
+        }
+        let wanted = attributes(crate::view_layer::ViewLayer::Opaque, 0);
+        let read = read_layer(workerw);
+        if !holds(wanted, read) {
+            let _ = SetLayeredWindowAttributes(workerw, COLORREF(0), 255, LWA_ALPHA);
+            let _ = InvalidateRect(Some(workerw), None, true);
+            restored("WorkerW", read);
+        }
+    }
+    let Some(dv) = progman::defview() else { return };
+    let layer = view_layer(true, folder_view(dv).is_some_and(icons_visible));
+    let read = read_layer(dv);
+    if !holds(attributes(layer, KEY.0), read) {
+        apply_view_layer(dv, true);
+        restored("DefView", read);
+    }
+}
+
 fn paint(hdc: HDC, hwnd: HWND) {
     let mut rc = Default::default();
     // SAFETY: reads this window's client rectangle.
@@ -195,6 +239,19 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
 
 fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
     match msg {
+        WM_STYLECHANGING if wp.0 as i32 == GWL_EXSTYLE.0 => {
+            // SAFETY: for this message lParam points to the STYLESTRUCT being applied.
+            let style = unsafe { &mut *(lp.0 as *mut STYLESTRUCT) };
+            if keep_layered(style.styleNew) != style.styleNew {
+                log::line(&format!("WorkerW: extended style {:#x} kept layered", style.styleNew));
+                style.styleNew = keep_layered(style.styleNew);
+            }
+            Some(LRESULT(0))
+        }
+        WM_TIMER if wp.0 == LAYERS_TIMER => {
+            keep_layers(hwnd);
+            Some(LRESULT(0))
+        }
         WM_WINDOWPOSCHANGING => {
             // SAFETY: for this message lParam points to the WINDOWPOS being applied.
             let pos = unsafe { &mut *(lp.0 as *mut WINDOWPOS) };

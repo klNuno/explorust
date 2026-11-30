@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use super::Arena;
 
 const INLINE_BITS: usize = 6;
 const MASK: u8 = 1 << 7;
@@ -9,7 +10,7 @@ const EXTERNAL: u8 = u8::MAX;
 /// original bitmap separately, and search only reads it when reconstructing a path.
 #[derive(Default)]
 pub(super) struct Case {
-    pub marks: Vec<u8>,
+    pub marks: Arena<u8>,
     pub(super) external: BTreeMap<usize, Box<[u8]>>,
 }
 

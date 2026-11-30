@@ -75,7 +75,14 @@ fn keep(letter: char, vol: Arc<Vol>, loaded: std::sync::mpsc::Sender<()>) {
         let r = (|| -> windows_core::Result<windows_core::Error> {
             let v = volume::Volume::open(letter)?;
             let cache = Cache::for_volume(&v.device_path(), letter);
-            let Loaded { mft: volume::Mft { names, mut sequences, mut pruned }, mut position, mut cursor, fresh } = load(&v, cache.as_ref())?;
+            let Loaded { mft: volume::Mft { mut names, mut sequences, mut pruned }, mut position, mut cursor, fresh } = load(&v, cache.as_ref())?;
+            names.compress_names();
+            if let Some(cache) = &cache {
+                if let Err(e) = cache.back_arenas(&mut names) {
+                    log::line(&format!("{letter}: could not map all name columns: {e}"));
+                }
+                log::line(&format!("{letter}: name columns: {:.1} MiB file-backed, {:.1} MiB heap", names.mapped_bytes() as f64 / 1048576.0, (names.bytes() - names.mapped_bytes()) as f64 / 1048576.0));
+            }
             let id = names.id();
             *vol.table.write() = names;
             if first {

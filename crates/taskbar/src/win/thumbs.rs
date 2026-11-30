@@ -41,9 +41,44 @@ pub struct ThumbFlyout {
 
 fn title_of(h: HWND) -> String {
     let mut buf = [0u16; 256];
-    // SAFETY: fills a local buffer.
-    let n = unsafe { GetWindowTextW(h, &mut buf) };
+    // SAFETY: reads the cached caption into a local buffer without sending WM_GETTEXT.
+    let n = unsafe { InternalGetWindowText(h, &mut buf) };
     String::from_utf16_lossy(&buf[..n.max(0) as usize])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{sync::mpsc, thread, time::Duration};
+
+    #[test]
+    fn hover_title_does_not_wait_for_its_window_thread() {
+        thread::scope(|scope| {
+            let (ready, window) = mpsc::channel();
+            let (resume, paused) = mpsc::channel();
+            scope.spawn(move || {
+                // SAFETY: the hidden test window is created and destroyed on its owner thread.
+                unsafe {
+                    let hwnd = CreateWindowExW(
+                        WINDOW_EX_STYLE(0), w!("STATIC"), w!("Files title"), WS_POPUP,
+                        0, 0, 50, 50, None, None, None, None,
+                    ).unwrap();
+                    ready.send(hwnd.0 as isize).unwrap();
+                    let _ = paused.recv();
+                    let _ = PeekMessageW(&mut MSG::default(), None, 0, 0, PM_NOREMOVE);
+                    let _ = DestroyWindow(hwnd);
+                }
+            });
+            let hwnd = window.recv().unwrap();
+            let (done, title) = mpsc::channel();
+            scope.spawn(move || {
+                let _ = done.send(title_of(HWND(hwnd as _)));
+            });
+            let result = title.recv_timeout(Duration::from_secs(2));
+            resume.send(()).unwrap();
+            assert_eq!(result.as_deref(), Ok("Files title"));
+        });
+    }
 }
 
 impl ThumbFlyout {
