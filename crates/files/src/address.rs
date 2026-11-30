@@ -23,6 +23,32 @@ pub fn remember(history: &mut Vec<String>, path: String) {
     history.truncate(HISTORY_LIMIT);
 }
 
+pub struct TypedAddress {
+    pub request: usize,
+    pub text: String,
+}
+
+pub struct AddressNavigation<T> {
+    pub folder: T,
+    pub typed: TypedAddress,
+}
+
+impl<T> AddressNavigation<T> {
+    pub fn completed(
+        pending: &mut Option<Self>,
+        folder: &T,
+        same_folder: impl FnOnce(&T, &T) -> bool,
+    ) -> Option<TypedAddress> {
+        pending.take().filter(|nav| same_folder(&nav.folder, folder)).map(|nav| nav.typed)
+    }
+}
+
+impl TypedAddress {
+    pub fn accepted(self, request: usize) -> Option<String> {
+        (self.request == request).then_some(self.text)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -46,5 +72,25 @@ mod tests {
         remember(&mut history, r"C:\New".into());
         assert_eq!(history[0], r"C:\New");
         assert_eq!(history.len(), HISTORY_LIMIT);
+    }
+
+    #[test]
+    fn only_a_matching_current_folder_completion_enters_typed_history() {
+        let navigation = || Some(AddressNavigation {
+            folder: 3,
+            typed: TypedAddress { request: 7, text: "typed folder".into() },
+        });
+        let mut pending = navigation();
+        assert!(AddressNavigation::completed(&mut pending, &9, PartialEq::eq).is_none());
+        assert!(pending.is_none());
+
+        pending = navigation();
+        let stale = AddressNavigation::completed(&mut pending, &3, PartialEq::eq).unwrap();
+        assert_eq!(stale.accepted(8), None);
+        assert!(AddressNavigation::completed(&mut pending, &3, PartialEq::eq).is_none());
+
+        pending = navigation();
+        let current = AddressNavigation::completed(&mut pending, &3, PartialEq::eq).unwrap();
+        assert_eq!(current.accepted(7).as_deref(), Some("typed folder"));
     }
 }

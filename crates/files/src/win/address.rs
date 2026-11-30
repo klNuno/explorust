@@ -1,22 +1,19 @@
 //! Native list box for address completion and typed history, without stealing editor focus.
 
-use crate::{address::{HISTORY_LIMIT, completion_query, remember}, layout};
-use std::mem::size_of_val;
+use super::typed_paths;
+use crate::{address::completion_query, layout};
 use std::sync::{Arc, Mutex, mpsc};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::{DEFAULT_GUI_FONT, GetStockObject};
-use windows::Win32::System::Registry::*;
 use windows::Win32::UI::Controls::SetWindowTheme;
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows_core::{PCWSTR, w};
+use windows_core::w;
 
 pub const MSG_COMPLETE: u32 = WM_APP + 0x12E;
 pub const MSG_PICK: u32 = WM_APP + 0x12F;
 const MAX_SUGGESTIONS: usize = 8;
 const ROW_DIP: f32 = 23.0;
-const TYPED_PATHS: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\TypedPaths");
-static TYPED_PATHS_LOCK: Mutex<()> = Mutex::new(());
 
 pub struct Addresses {
     popup: Option<DropDown>,
@@ -35,8 +32,10 @@ impl Addresses {
     }
 
     pub fn history(&mut self, owner: HWND, scale: f32, width: f32) {
-        if !self.close() {
-            self.show(owner, scale, width, read_history());
+        let was_history = self.popup.as_ref().is_some_and(|popup| popup.history);
+        self.close();
+        if !was_history {
+            self.show(owner, scale, width, typed_paths::read(), true);
         }
     }
 
@@ -56,7 +55,7 @@ impl Addresses {
     pub fn complete(&mut self, owner: HWND, scale: f32, width: f32) {
         let response = self.worker.as_ref().and_then(|w| w.result.lock().unwrap().take());
         if let Some((_, paths)) = response.filter(|(request, _)| *request == self.request) {
-            self.show(owner, scale, width, paths);
+            self.show(owner, scale, width, paths, false);
         }
     }
 
@@ -86,9 +85,9 @@ impl Addresses {
         }
     }
 
-    fn show(&mut self, owner: HWND, scale: f32, width: f32, paths: Vec<String>) {
+    fn show(&mut self, owner: HWND, scale: f32, width: f32, paths: Vec<String>, history: bool) {
         if !paths.is_empty() {
-            self.popup = DropDown::new(owner, scale, width, paths).ok();
+            self.popup = DropDown::new(owner, scale, width, paths, history).ok();
         }
     }
 }
@@ -96,10 +95,11 @@ impl Addresses {
 struct DropDown {
     hwnd: HWND,
     paths: Vec<String>,
+    history: bool,
 }
 
 impl DropDown {
-    fn new(owner: HWND, scale: f32, width: f32, paths: Vec<String>) -> windows_core::Result<Self> {
+    fn new(owner: HWND, scale: f32, width: f32, paths: Vec<String>, history: bool) -> windows_core::Result<Self> {
         unsafe {
             let hwnd = CreateWindowExW(
                 WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
@@ -107,7 +107,7 @@ impl DropDown {
                 WS_POPUP | WS_BORDER | WS_VSCROLL | WINDOW_STYLE(LBS_NOINTEGRALHEIGHT as u32),
                 0, 0, 0, 0, Some(owner), None, None, None,
             )?;
-            let popup = Self { hwnd, paths };
+            let popup = Self { hwnd, paths, history };
             if !SetWindowSubclass(hwnd, Some(popup_input), 1, owner.0 as usize).as_bool() {
                 return Err(windows_core::Error::empty());
             }
@@ -204,43 +204,4 @@ fn suggestions(text: &str) -> Vec<String> {
     paths.sort_unstable_by_key(|path| path.to_lowercase());
     paths.truncate(MAX_SUGGESTIONS);
     paths
-}
-
-fn read_history() -> Vec<String> {
-    (1..=HISTORY_LIMIT).filter_map(|index| {
-        let name = shelldata::wide(&format!("url{index}"));
-        let name = PCWSTR(name.as_ptr());
-        let mut size = 0u32;
-        unsafe { RegGetValueW(HKEY_CURRENT_USER, TYPED_PATHS, name, RRF_RT_REG_SZ, None, None, Some(&mut size)) }
-            .ok().ok()?;
-        let mut buffer = vec![0u16; size as usize / 2];
-        unsafe { RegGetValueW(HKEY_CURRENT_USER, TYPED_PATHS, name, RRF_RT_REG_SZ, None, Some(buffer.as_mut_ptr().cast()), Some(&mut size)) }
-            .ok().ok()?;
-        let text = String::from_utf16_lossy(&buffer[..buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len())]);
-        (!text.is_empty()).then_some(text)
-    }).collect()
-}
-
-pub fn record(path: String) {
-    let _guard = TYPED_PATHS_LOCK.lock().unwrap();
-    let mut history = read_history();
-    remember(&mut history, path);
-    let mut key = HKEY::default();
-    unsafe {
-        if RegCreateKeyExW(HKEY_CURRENT_USER, TYPED_PATHS, None, None, REG_OPTION_NON_VOLATILE, KEY_SET_VALUE, None, &mut key, None).is_err() {
-            return;
-        }
-        for (index, path) in history.iter().enumerate() {
-            let name = shelldata::wide(&format!("url{}", index + 1));
-            let data = shelldata::wide(path);
-            let data = std::slice::from_raw_parts(data.as_ptr().cast(), size_of_val(data.as_slice()));
-            let _ = RegSetValueExW(key, PCWSTR(name.as_ptr()), None, REG_SZ, Some(data));
-        }
-        // A pre-existing duplicate or a sparse list can leave entries beyond the rewritten list.
-        for index in (history.len() + 1)..=HISTORY_LIMIT {
-            let name = shelldata::wide(&format!("url{index}"));
-            let _ = RegDeleteValueW(key, PCWSTR(name.as_ptr()));
-        }
-        let _ = RegCloseKey(key);
-    }
 }

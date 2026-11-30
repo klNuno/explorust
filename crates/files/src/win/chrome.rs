@@ -45,6 +45,7 @@ pub struct View<'a> {
     pub can_up: bool,
     pub crumbs: Vec<&'a str>,
     pub address: Option<&'a LineEdit>,
+    pub address_scroll: Option<f32>,
     pub search: &'a LineEdit,
     pub search_focus: bool,
     pub hover: Hit,
@@ -166,7 +167,7 @@ fn nav_bar(c: &Canvas, v: &View) -> Vec<L::HitSpan> {
     let f14 = &c.sh.fonts.ui14;
     let mut spans = Vec::new();
     if let Some(edit) = v.address {
-        editor(c, edit, ax, ar, b, "", 0.0);
+        editor(c, edit, ax, ar, b, "", 0.0, v.address_scroll);
     } else {
         let fill = if v.hover == Hit::Address { rgba(255, 255, 255, 0.0837) } else { CONTROL_FILL };
         c.round(rect(ax, L::BOX_TOP, ar - ax, L::BOX_H), L::BOX_RADIUS, fill);
@@ -188,7 +189,7 @@ fn nav_bar(c: &Canvas, v: &View) -> Vec<L::HitSpan> {
     let sr = w - L::RIGHT_PAD;
     let title = v.crumbs.last().copied().unwrap_or("");
     if v.search_focus {
-        editor(c, v.search, sl, sr, b, &text::search_hint(v.s, title), 30.0);
+        editor(c, v.search, sl, sr, b, &text::search_hint(v.s, title), 30.0, None);
     } else {
         let fill = if v.hover == Hit::Search { rgba(255, 255, 255, 0.0837) } else { CONTROL_FILL };
         c.round(rect(sl, L::BOX_TOP, sr - sl, L::BOX_H), L::BOX_RADIUS, fill);
@@ -202,7 +203,7 @@ fn nav_bar(c: &Canvas, v: &View) -> Vec<L::HitSpan> {
 
 /// A focused text box in [x0, x1]: darker fill, accent underline, the text (or its hint), the
 /// selection or the caret.
-fn editor(c: &Canvas, e: &LineEdit, x0: f32, x1: f32, baseline: f32, hint: &str, trailing: f32) {
+fn editor(c: &Canvas, e: &LineEdit, x0: f32, x1: f32, baseline: f32, hint: &str, trailing: f32, scroll: Option<f32>) {
     let f = &c.sh.fonts.ui14;
     c.round(rect(x0, L::BOX_TOP, x1 - x0, L::BOX_H), L::BOX_RADIUS, CONTROL_FOCUS);
     c.fill(rect(x0 + 1.0, L::BOX_TOP + L::BOX_H - 2.0, x1 - x0 - 2.0, 2.0), FOCUS_LINE);
@@ -213,7 +214,7 @@ fn editor(c: &Canvas, e: &LineEdit, x0: f32, x1: f32, baseline: f32, hint: &str,
         c.text(f, hint, left, right, baseline, TEXT_DIM);
     }
     let caret = c.caret_x(f, &s, e.caret_utf16());
-    let origin = left - scroll_for_caret(caret, right - left);
+    let origin = left - scroll.unwrap_or_else(|| scroll_for_caret(caret, right - left));
     c.with_clip(rect(left, L::BOX_TOP, right - left, L::BOX_H), || {
         let selection = e.selection_utf16();
         if !selection.is_empty() {
@@ -232,13 +233,15 @@ fn scroll_for_caret(caret: f32, width: f32) -> f32 {
     (caret - (width - 1.0).max(0.0)).max(0.0)
 }
 
-pub fn address_hit(c: &Canvas, e: &LineEdit, width: f32, x: f32) -> usize {
-    let s = e.text();
-    let f = &c.sh.fonts.ui14;
+pub fn address_scroll(c: &Canvas, e: &LineEdit, width: f32) -> f32 {
     let left = L::ADDR_X + EDIT_PAD;
     let available = (L::search_left(width) - 16.0 - left).max(1.0);
-    let caret = c.caret_x(f, &s, e.caret_utf16());
-    c.hit_text(f, &s, x - left + scroll_for_caret(caret, available))
+    let caret = c.caret_x(&c.sh.fonts.ui14, &e.text(), e.caret_utf16());
+    scroll_for_caret(caret, available)
+}
+
+pub fn address_hit(c: &Canvas, e: &LineEdit, scroll: f32, x: f32) -> usize {
+    c.hit_text(&c.sh.fonts.ui14, &e.text(), x - (L::ADDR_X + EDIT_PAD) + scroll)
 }
 
 fn command_bar(c: &Canvas, v: &View) {

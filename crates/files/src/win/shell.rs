@@ -55,6 +55,10 @@ impl Pidl {
         self.0.as_ptr() as *const ITEMIDLIST
     }
 
+    pub fn equivalent(&self, other: &Self) -> bool {
+        unsafe { ILIsEqual(self.as_ptr(), other.as_ptr()).as_bool() }
+    }
+
     pub fn item(&self) -> Result<IShellItem> {
         unsafe { SHCreateItemFromIDList(self.as_ptr()) }
     }
