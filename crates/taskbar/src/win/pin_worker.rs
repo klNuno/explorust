@@ -253,7 +253,7 @@ fn run_readers(
     }
 }
 
-fn spawn_sta(name: &'static str, run: impl FnOnce() + Send + 'static) {
+pub(super) fn spawn_sta(name: &'static str, run: impl FnOnce() + Send + 'static) {
     let thread = std::thread::Builder::new()
         .name(name.into())
         .spawn(move || {
@@ -268,10 +268,6 @@ fn spawn_sta(name: &'static str, run: impl FnOnce() + Send + 'static) {
     if let Err(error) = thread {
         log::line(&format!("{name} could not start: {error}"));
     }
-}
-
-pub fn image(item: &PinItem, px: i32) -> Option<Image> {
-    image_for_key(&item.item, &item.key, px)
 }
 
 fn image_for_key(item: &IShellItem, key: &str, px: i32) -> Option<Image> {

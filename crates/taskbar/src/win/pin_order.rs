@@ -49,6 +49,44 @@ impl PinOrder {
     }
 }
 
+/// One snapshot for an insertion or removal. Publishing fails if it became stale.
+pub(super) struct PinStore {
+    live: Key,
+    before: Values,
+}
+
+impl PinStore {
+    pub fn open() -> Option<Self> {
+        let live = Key::open(None)?;
+        let before = live.pair()?;
+        Some(Self { live, before })
+    }
+
+    pub fn pidls(&self) -> Option<Vec<Vec<u8>>> {
+        taskband::pin_snapshot(&self.before.favorites)
+    }
+
+    pub fn edit(&self, edit: taskband::Edit<'_>) -> Option<()> {
+        let resolve = match &self.before.resolve {
+            Some(data) => taskband::align_resolve(&self.before.favorites, data, items::pin_identity)?,
+            None => {
+                let mut data = Vec::new();
+                for pidl in self.pidls()? {
+                    let link = super::pin_links::resolve_link(&pidl)?;
+                    data.extend(taskband::resolve_entry(&link)?);
+                }
+                data
+            }
+        };
+        let (favorites, resolve) = taskband::edit_pins(&self.before.favorites, &resolve, edit)?;
+        let after = Values { favorites, resolve: Some(resolve) };
+        if self.before == after {
+            return (self.live.pair().as_ref() == Some(&after)).then_some(());
+        }
+        publish(&self.live, &self.before, &after)
+    }
+}
+
 #[derive(PartialEq, Eq)]
 struct Values {
     favorites: Vec<u8>,
@@ -129,7 +167,7 @@ impl Key {
 
     fn pair(&self) -> Option<Values> {
         Some(Values {
-            favorites: self.read(FAVORITES).ok()??,
+            favorites: self.read(FAVORITES).ok()?.unwrap_or_default(),
             resolve: self.read(RESOLVE).ok()?,
         })
     }

@@ -15,7 +15,7 @@ impl<T> Default for PinUpdates<T> {
 impl<T> PinUpdates<T> {
     pub fn publish_snapshot(&mut self, snapshot: T) -> u64 {
         self.generation += 1;
-        // Every observed snapshot can prove that a pin was removed.
+        // The bar remaps its slots and focus through the snapshots in order.
         self.pending.push(snapshot);
         self.generation
     }
@@ -45,24 +45,15 @@ impl<T> PinUpdates<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::native_pins::NativePins;
-
     #[test]
-    fn a_queued_native_removal_survives_the_next_snapshot() {
-        let edge = vec![1];
-        let calculator = vec![2];
-        let mut native = NativePins::default();
-        native.replace(vec![edge.clone(), calculator.clone()]);
-        native.hide(0, "edge".into());
-
+    fn snapshots_stay_ordered_and_old_workers_cannot_add_updates() {
         let mut updates = PinUpdates::default();
-        let retired = updates.publish_snapshot(vec![calculator.clone()]);
-        let current = updates.publish_snapshot(vec![calculator.clone(), edge]);
+        let removed = vec![2];
+        let restored = vec![2, 1];
+        let retired = updates.publish_snapshot(removed.clone());
+        let current = updates.publish_snapshot(restored.clone());
         assert!(!updates.publish(retired, vec![]));
         assert!(updates.is_current(current));
-        for list in updates.take() {
-            native.replace(list);
-        }
-        assert!(!native.hides(1, "edge"));
+        assert_eq!(updates.take(), [removed, restored]);
     }
 }

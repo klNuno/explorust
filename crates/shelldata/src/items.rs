@@ -5,7 +5,7 @@
 use crate::wide;
 use windows::Win32::Foundation::{CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, HWND};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
-use windows::Win32::Storage::EnhancedStorage::{PKEY_AppUserModel_ID, PKEY_Link_TargetParsingPath};
+use windows::Win32::Storage::EnhancedStorage::{PKEY_AppUserModel_ID, PKEY_AppUserModel_PreventPinning, PKEY_Link_TargetParsingPath};
 use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
 use windows::Win32::Storage::FileSystem::GetDriveTypeW;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree, IPersistFile, STGM_READ};
@@ -36,6 +36,18 @@ pub struct PinItem {
     pub item: IShellItem,
 }
 
+impl PinItem {
+    /// Desktop apps can have a synthesized AppsFolder ID while their pins are keyed by executable.
+    pub fn matches_app(&self, id: &str, target: Option<&str>) -> bool {
+        self.key.eq_ignore_ascii_case(id)
+            || target.is_some_and(|target| {
+                self.target.as_ref().is_some_and(|path| {
+                    path.eq_ignore_ascii_case(target) && path.eq_ignore_ascii_case(&self.key)
+                })
+            })
+    }
+}
+
 pub struct LocalShortcut {
     pub path: String,
     pub name: String,
@@ -47,11 +59,7 @@ pub struct LocalPinFolder(Vec<u8>);
 
 impl LocalPinFolder {
     pub fn taskbar() -> Option<Self> {
-        let path = take(unsafe { SHGetKnownFolderPath(&FOLDERID_UserPinned, KF_FLAG_DONT_VERIFY, None) })?;
-        let path = Path::new(&path).join("TaskBar");
-        if !fixed_drive(&path) {
-            return None;
-        }
+        let path = local_pin_directory()?;
         Some(Self(parse_pidl(path.to_str()?)?))
     }
 
@@ -62,6 +70,13 @@ impl LocalPinFolder {
         // SAFETY: both PIDLs have been validated and live through the call.
         unsafe { ILIsParent(self.0.as_ptr().cast(), pidl.as_ptr().cast(), true).as_bool() }
     }
+}
+
+pub fn local_pin_directory() -> Option<std::path::PathBuf> {
+    // SAFETY: the shell returns the current user's known folder in an owned string.
+    let path = take(unsafe { SHGetKnownFolderPath(&FOLDERID_UserPinned, KF_FLAG_DONT_VERIFY, None) })?;
+    let path = Path::new(&path).join("TaskBar");
+    fixed_drive(&path).then_some(path)
 }
 
 /// Load only the local shortcut file. Its target can be offline and is never resolved here.
@@ -215,7 +230,7 @@ fn resolve_pin_inner(mut pidl: Vec<u8>, classify_explorer: bool) -> Option<(PinI
     Some((PinItem { key, target, name, pidl, item }, explorer))
 }
 
-fn parse_pidl(path: &str) -> Option<Vec<u8>> {
+pub fn parse_pidl(path: &str) -> Option<Vec<u8>> {
     use windows::Win32::UI::Shell::ILGetSize;
     let path = wide(path);
     let mut pidl = std::ptr::null_mut();
@@ -323,6 +338,19 @@ pub fn apps_folder_item(aumid: &str) -> Option<IShellItem> {
     let w = wide(aumid);
     // SAFETY: a known-folder child lookup by name.
     unsafe { SHCreateItemInKnownFolder(&FOLDERID_AppsFolder, KF_FLAG_DEFAULT, PCWSTR(w.as_ptr())).ok() }
+}
+
+/// Whether Start should offer its fallback and which action matches the saved pin list.
+pub fn app_taskbar_state(id: &str) -> Option<bool> {
+    let app: IShellItem2 = apps_folder_item(id)?.cast().ok()?;
+    // SAFETY: reads a shell item property on the calling COM apartment.
+    if unsafe { app.GetBool(&PKEY_AppUserModel_PreventPinning) }.is_ok_and(|value| value.as_bool()) {
+        return None;
+    }
+    let target = link_target(&app);
+    let data = read_taskband_blob().ok()?;
+    let pins = crate::taskband::pin_snapshot(&data)?;
+    Some(pins.into_iter().filter_map(resolve_pin).any(|pin| pin.matches_app(id, target.as_deref())))
 }
 
 /// Whether DWM hides the window (another virtual desktop, a suspended UWP frame).

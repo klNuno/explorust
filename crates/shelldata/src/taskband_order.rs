@@ -76,7 +76,7 @@ pub fn align_resolve<T: Eq>(
 
 const LINK_HEADER_SIZE: usize = 76;
 
-fn resolve_record(bytes: &[u8]) -> Option<&[u8]> {
+pub(super) fn resolve_record(bytes: &[u8]) -> Option<&[u8]> {
     const HEADER: [u8; 20] = [
         76, 0, 0, 0, 1, 20, 2, 0, 0, 0, 0, 0, 192, 0, 0, 0, 0, 0, 0, 70,
     ];
@@ -85,7 +85,7 @@ fn resolve_record(bytes: &[u8]) -> Option<&[u8]> {
     (len >= LINK_HEADER_SIZE && record[4..].starts_with(&HEADER)).then_some(record)
 }
 
-fn resolve_target(record: &[u8]) -> Option<&[u8]> {
+pub(super) fn resolve_target(record: &[u8]) -> Option<&[u8]> {
     // MS-SHLLINK: HasLinkTargetIDList gates the u16 size and IDList after the header.
     let link = record.get(4..)?;
     const HAS_LINK_TARGET_ID_LIST: u32 = 1;
@@ -99,7 +99,7 @@ fn resolve_target(record: &[u8]) -> Option<&[u8]> {
     super::valid_pidl(pidl).then_some(pidl)
 }
 
-fn split(mut rest: &[u8], record: fn(&[u8]) -> Option<&[u8]>) -> (Vec<Option<&[u8]>>, &[u8]) {
+pub(super) fn split(mut rest: &[u8], record: fn(&[u8]) -> Option<&[u8]>) -> (Vec<Option<&[u8]>>, &[u8]) {
     let mut records = Vec::new();
     while let Some(entry) = record(rest) {
         records.push(Some(entry));
