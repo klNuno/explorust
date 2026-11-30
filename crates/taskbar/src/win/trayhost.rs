@@ -22,11 +22,20 @@ pub struct TrayHost {
     settings: Settings,
     order: Vec<Registration>,
     logged_raw: bool,
+    modify_log: tray::ModifyLog,
+    started: std::time::Instant,
 }
 
 impl TrayHost {
     pub fn new() -> TrayHost {
-        TrayHost { tray: Tray::default(), settings: Settings::new(), order: Vec::new(), logged_raw: false }
+        TrayHost {
+            tray: Tray::default(),
+            settings: Settings::new(),
+            order: Vec::new(),
+            logged_raw: false,
+            modify_log: tray::ModifyLog::default(),
+            started: std::time::Instant::now(),
+        }
     }
 
     pub fn add(&mut self, n: &Notify) -> Change {
@@ -87,7 +96,9 @@ impl TrayHost {
         if change == Change::Removed {
             self.settings.retain(&self.tray.icons);
         }
-        log_call(&n, change, promoted, data.len());
+        if let Some(skipped) = self.modify_log.admit(&n, change, self.started.elapsed().as_millis() as u64) {
+            log_call(&n, change, promoted, data.len(), skipped);
+        }
         if n.flags & tray::NIF_INFO != 0 && !(n.info.is_empty() && n.info_title.is_empty()) {
             log::line(&format!(
                 "balloon {:#x}/{} {}: [{}] {}",
@@ -100,7 +111,9 @@ impl TrayHost {
     /// Drops icons whose window died without NIM_DELETE; true when one went.
     pub fn prune(&mut self) -> bool {
         // SAFETY: IsWindow only checks a handle.
-        let removed = self.tray.retain(|h| unsafe { IsWindow(Some(HWND(h as _))) }.as_bool());
+        let alive = |h: isize| unsafe { IsWindow(Some(HWND(h as _))) }.as_bool();
+        self.modify_log.retain(alive);
+        let removed = self.tray.retain(alive);
         if removed {
             self.settings.retain(&self.tray.icons);
         }
@@ -108,7 +121,7 @@ impl TrayHost {
     }
 }
 
-fn log_call(n: &Notify, change: Change, promoted: bool, len: usize) {
+fn log_call(n: &Notify, change: Change, promoted: bool, len: usize, skipped: u32) {
     let name = match n.msg {
         tray::NIM_ADD => "ADD",
         tray::NIM_MODIFY => "MODIFY",
@@ -119,8 +132,9 @@ fn log_call(n: &Notify, change: Change, promoted: bool, len: usize) {
     };
     let exe = exe_of(HWND(n.hwnd as _)).map(|e| file_name(&e)).unwrap_or_default();
     log::line(&format!(
-        "tray {name} {exe} hwnd {:#x} uid {} flags {:#x} cb {:#x} icon {:#x} v{} layout {}/{len} tip [{}] promoted {promoted}: {change:?}",
-        n.hwnd, n.uid, n.flags, n.callback, n.hicon, n.version, n.layout, n.tip
+        "tray {name} {exe} hwnd {:#x} uid {} flags {:#x} cb {:#x} icon {:#x} v{} layout {}/{len} tip [{}] promoted {promoted}: {change:?}{}",
+        n.hwnd, n.uid, n.flags, n.callback, n.hicon, n.version, n.layout, n.tip,
+        if skipped > 0 { format!(" ({skipped} modify calls not logged)") } else { String::new() }
     ));
 }
 

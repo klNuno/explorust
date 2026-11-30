@@ -200,7 +200,10 @@ impl Bar {
                 .map(Some)
                 .collect();
             self.pins = pins.into_iter().map(|i| items[i].take().unwrap()).collect();
-            self.model.pins = self.pins.iter().map(|p| p.key.clone()).collect();
+            self.model.pins = self.pins.iter().map(|p| crate::model::PinKey {
+                key: p.key.clone(),
+                target: p.item.as_ref().and_then(|item| item.target.clone()),
+            }).collect();
             log::line("taskbar pin order saved to Favorites");
         }
         self.center_drag.order = order;

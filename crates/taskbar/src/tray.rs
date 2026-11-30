@@ -100,6 +100,63 @@ const L64: Offsets = Offsets {
     hwnd: 8, uid: 16, flags: 20, callback: 24, hicon: 32, tip: 40, state: 296, info: 304, version: 816,
     info_title: 820, info_flags: 948, guid: 952, wide_handles: true,
 };
+/// Keeps the tray log small: an icon animated through NIM_MODIFY (the network indicator sends
+/// one every 50 ms) is logged at most once per `QUIET_MS` per icon, with the calls skipped since.
+/// Only accepted modifies of registered icons are counted; adding or removing an icon, and
+/// `retain` when its window died, forget it.
+#[derive(Default)]
+pub struct ModifyLog {
+    /// Per icon: its window, when it was last logged, the calls skipped since.
+    last: std::collections::HashMap<IconKey, (isize, u64, u32)>,
+}
+
+/// An icon is its GUID when it has one (then hWnd and uID are not its identity), else hWnd and uID.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum IconKey {
+    Guid([u8; 16]),
+    Window(isize, u32),
+}
+
+impl ModifyLog {
+    pub const QUIET_MS: u64 = 60_000;
+
+    /// Whether to log this call (`Some(skipped)`) or not, once `Tray::apply` gave `change`.
+    pub fn admit(&mut self, n: &Notify, change: Change, now_ms: u64) -> Option<u32> {
+        let key = n.guid.map_or(IconKey::Window(n.hwnd, n.uid), IconKey::Guid);
+        match change {
+            Change::Modified(_) => {}
+            Change::Added(_) | Change::Removed => {
+                self.last.remove(&key);
+                return Some(0);
+            }
+            Change::Done(_) | Change::Failed => return Some(0),
+        }
+        if let Some((hwnd, _, _)) = self.last.get_mut(&key) {
+            // A GUID icon can move to another window: follow it, as `Tray` does.
+            *hwnd = n.hwnd;
+        }
+        match self.last.get_mut(&key) {
+            Some((_, at, skipped)) if now_ms.saturating_sub(*at) < Self::QUIET_MS => {
+                *skipped += 1;
+                None
+            }
+            Some((_, at, skipped)) => {
+                *at = now_ms;
+                Some(std::mem::take(skipped))
+            }
+            None => {
+                self.last.insert(key, (n.hwnd, now_ms, 0));
+                Some(0)
+            }
+        }
+    }
+
+    /// Forgets the icons whose window is gone, as `Tray::retain` does.
+    pub fn retain(&mut self, alive: impl Fn(isize) -> bool) {
+        self.last.retain(|_, (hwnd, _, _)| alive(*hwnd));
+    }
+}
+
 #[cfg(test)]
 const SIZE32: usize = 956;
 const SIZE64: usize = 976;
@@ -351,6 +408,66 @@ pub fn balloon_kind(flags: u32) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_animated_icon_is_logged_once_a_minute() {
+        let modify = Notify { msg: NIM_MODIFY, hwnd: 7, uid: 1, ..Default::default() };
+        let other = Notify { uid: 2, ..modify.clone() };
+        let ok = Change::Modified(0);
+        let mut log = ModifyLog::default();
+        assert_eq!(log.admit(&modify, ok, 0), Some(0));
+        let logged = (1..1200u64).filter(|i| log.admit(&modify, ok, i * 50).is_some()).count();
+        assert_eq!(logged, 0);
+        assert_eq!(log.admit(&other, ok, 100), Some(0));
+        assert_eq!(log.admit(&modify, ok, 60_000), Some(1199));
+        let delete = Notify { msg: NIM_DELETE, ..modify.clone() };
+        assert_eq!(log.admit(&delete, Change::Removed, 60_010), Some(0));
+        assert_eq!(log.admit(&modify, ok, 60_020), Some(0));
+    }
+
+    #[test]
+    fn icons_with_a_guid_are_throttled_apart() {
+        let a = Notify { msg: NIM_MODIFY, hwnd: 7, uid: 0, guid: Some([1; 16]), ..Default::default() };
+        let b = Notify { guid: Some([2; 16]), ..a.clone() };
+        let ok = Change::Modified(0);
+        let mut log = ModifyLog::default();
+        assert_eq!(log.admit(&a, ok, 0), Some(0));
+        assert_eq!(log.admit(&b, ok, 10), Some(0));
+        assert_eq!(log.admit(&a, ok, 20), None);
+        let delete_b = Notify { msg: NIM_DELETE, ..b.clone() };
+        assert_eq!(log.admit(&delete_b, Change::Removed, 30), Some(0));
+        assert_eq!(log.admit(&a, ok, 40), None);
+    }
+
+    #[test]
+    fn only_registered_icons_are_counted() {
+        let modify = Notify { msg: NIM_MODIFY, hwnd: 7, uid: 1, ..Default::default() };
+        let add = Notify { msg: NIM_ADD, ..modify.clone() };
+        let mut log = ModifyLog::default();
+        for i in 0..300 {
+            let unknown = Notify { hwnd: 100 + i, ..modify.clone() };
+            assert_eq!(log.admit(&unknown, Change::Failed, 0), Some(0));
+        }
+        assert!(log.last.is_empty());
+        assert_eq!(log.admit(&modify, Change::Modified(0), 0), Some(0));
+        assert_eq!(log.admit(&add, Change::Failed, 10), Some(0));
+        assert_eq!(log.admit(&modify, Change::Modified(0), 20), None);
+        log.retain(|hwnd| hwnd != 7);
+        assert!(log.last.is_empty());
+    }
+
+    #[test]
+    fn a_guid_icon_keeps_its_quota_when_it_moves_to_another_window() {
+        let at_7 = Notify { msg: NIM_MODIFY, hwnd: 7, guid: Some([1; 16]), ..Default::default() };
+        let at_8 = Notify { hwnd: 8, ..at_7.clone() };
+        let mut log = ModifyLog::default();
+        assert_eq!(log.admit(&at_7, Change::Modified(0), 0), Some(0));
+        assert_eq!(log.admit(&at_8, Change::Modified(0), 10), None);
+        log.retain(|hwnd| hwnd != 7);
+        assert_eq!(log.admit(&at_8, Change::Modified(0), 20), None);
+        log.retain(|hwnd| hwnd != 8);
+        assert!(log.last.is_empty());
+    }
 
     fn put_u32(b: &mut [u8], o: usize, v: u32) {
         b[o..o + 4].copy_from_slice(&v.to_le_bytes());

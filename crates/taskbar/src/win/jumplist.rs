@@ -99,6 +99,6 @@ pub fn pin_item(key: &str, id: &str, exe: &str) -> Option<PinItem> {
         CoTaskMemFree(Some(pidl as _));
         let item2: IShellItem2 = item.cast().ok()?;
         let name = take(item2.GetDisplayName(SIGDN_NORMALDISPLAY)).unwrap_or_default();
-        Some(PinItem { key: key.to_string(), name, pidl: bytes, item })
+        Some(PinItem { key: key.to_string(), target: None, name, pidl: bytes, item })
     }
 }
