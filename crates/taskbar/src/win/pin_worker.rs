@@ -19,6 +19,8 @@ const READERS: usize = 4;
 
 pub struct PinData {
     pub name: String,
+    /// The program the pin's shortcut starts, lowercase (see `model::PinKey`).
+    pub target: Option<String>,
     pub launch: Launch,
     pub file_explorer: bool,
     pub icon: Option<Image>,
@@ -193,6 +195,7 @@ fn load_pins(
             };
             let data = PinData {
                 name: item.name,
+                target: item.target,
                 launch: Launch::Pidl(item.pidl.clone()),
                 file_explorer,
                 icon: None,
@@ -217,6 +220,7 @@ fn load_pins(
             let key = shortcut.path.to_lowercase();
             let data = PinData {
                 name: shortcut.name,
+                target: None,
                 launch: Launch::Path(shortcut.path),
                 file_explorer: shortcut.explorer,
                 icon: None,

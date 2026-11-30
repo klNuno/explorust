@@ -7,6 +7,7 @@
 //! on the background or losing the focus closes it.
 
 use crate::layout::{Layout, Rect};
+use crate::tv_keys::{Focus, Navigation};
 use crate::tv_layout::{self as TL, Strip};
 use crate::tv_scene::{Hover, Painter, TvView};
 use crate::windows_list::{self as wl, Entry};
@@ -23,7 +24,9 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromWindow, ValidateRect};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, VK_ESCAPE};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    ReleaseCapture, SetCapture, VIRTUAL_KEY, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
+};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_core::{GUID, PCWSTR, w};
 
@@ -56,6 +59,7 @@ struct Tv {
     strip: Strip,
     desk_thumbs: Vec<isize>,
     hover: Hover,
+    focus: Focus,
     drag: Option<Drag>,
     drop_on: Option<usize>,
     painter: Option<Painter>,
@@ -114,6 +118,7 @@ pub fn create() -> windows_core::Result<HWND> {
                 strip: Strip::default(),
                 desk_thumbs: Vec::new(),
                 hover: Hover::None,
+                focus: Focus::Desktop(0),
                 drag: None,
                 drop_on: None,
                 painter: None,
@@ -203,6 +208,10 @@ impl Tv {
 
     /// Lists the windows, reads the desktops, lays out and registers every thumbnail.
     fn build(&mut self) {
+        let target = self.focus.target(
+            |i| self.entries.get(i).map(|e| e.hwnd),
+            |i| self.desk_ids.get(i).copied(),
+        );
         self.unregister();
         self.entries = wl::snapshot(self.hwnd);
         self.icons.retain(|key, _| self.entries.iter().any(|entry| entry.key == *key));
@@ -227,6 +236,11 @@ impl Tv {
         let mh = (self.mon.bottom - self.mon.top) as f32 / s;
         self.layout = TL::windows(&aspects, mw, mh);
         self.strip = TL::strip(self.desk_names.len(), mw, mh);
+        self.focus = self.navigation().after_rebuild(
+            target,
+            self.entries.iter().map(|e| e.hwnd),
+            self.desk_ids.iter().copied(),
+        );
         for (t, id) in self.layout.tiles.iter().zip(&self.thumbs) {
             thumb(*id, &t.thumb, s, false, 255);
         }
@@ -255,6 +269,7 @@ impl Tv {
             desks: self.desk_names.iter().map(|s| s.as_str()).collect(),
             current: self.current,
             hover: self.hover,
+            focus: self.focus,
             dragging: self.drag.as_ref().filter(|d| d.active).map(|d| d.index),
             drop_on: self.drop_on,
             empty: "No open windows on this desktop",
@@ -263,6 +278,15 @@ impl Tv {
             log::line(&format!("task view draw: {e}"));
         }
         self.painter = Some(p);
+    }
+
+    fn navigation(&self) -> Navigation<'_> {
+        Navigation {
+            windows: &self.layout,
+            strip: &self.strip,
+            current: self.current,
+            can_create: self.service && desktops::writable(),
+        }
     }
 
     fn hit(&self, x: f32, y: f32) -> Hover {
@@ -316,6 +340,7 @@ pub fn toggle() {
             }
         }
         t.build();
+        t.focus = t.navigation().initial();
         t.shown = true;
         t.hover = Hover::None;
         t.drag = None;
@@ -460,6 +485,48 @@ enum Act {
     Move(HWND, String, usize),
 }
 
+fn keyboard(key: VIRTUAL_KEY) -> bool {
+    if key == VK_ESCAPE {
+        close(None);
+        return true;
+    }
+    let act = with(|t| {
+        if !t.shown {
+            return None;
+        }
+        let nav = t.navigation();
+        let next = match key {
+            VK_RETURN | VK_SPACE => {
+                let act = match t.focus {
+                    Focus::Window(i) => t.entries.get(i).map_or(Act::None, |e| Act::Close(Some(e.hwnd))),
+                    Focus::Desktop(i) if i == t.current => Act::Close(None),
+                    Focus::Desktop(i) => Act::Switch(i),
+                    Focus::NewDesktop if nav.can_create => Act::New,
+                    Focus::NewDesktop => Act::None,
+                };
+                return Some(act);
+            }
+            VK_TAB => nav.tab(t.focus),
+            VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN => {
+                let dx = isize::from(key == VK_RIGHT) - isize::from(key == VK_LEFT);
+                let dy = isize::from(key == VK_DOWN) - isize::from(key == VK_UP);
+                nav.arrow(t.focus, dx, dy)
+            }
+            _ => return None,
+        };
+        if t.focus != next {
+            t.focus = next;
+            t.draw();
+        }
+        Some(Act::None)
+    }).flatten();
+    if let Some(act) = act {
+        run(act);
+        return true;
+    }
+    false
+}
+
 fn on_up(lp: LPARAM) {
     let act = with(|t| {
         let (x, y) = dips(lp, t.scale);
@@ -570,10 +637,7 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             on_up(lp);
             LRESULT(0)
         }
-        WM_KEYDOWN if wp.0 == VK_ESCAPE.0 as usize => {
-            close(None);
-            LRESULT(0)
-        }
+        WM_KEYDOWN if keyboard(VIRTUAL_KEY(wp.0 as u16)) => LRESULT(0),
         WM_ACTIVATE if (wp.0 & 0xFFFF) as u32 == WA_INACTIVE => {
             let leave = with(|t| t.shown && !t.acting).unwrap_or(false);
             if leave {

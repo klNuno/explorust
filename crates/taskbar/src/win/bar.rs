@@ -3,7 +3,7 @@
 //! that can send messages back to our windows (activation, capture, the work area broadcast)
 //! are queued as effects and run once the state is released.
 
-use super::actions::{self, Launch};
+use super::actions::{self, Launch, LaunchClick};
 use super::embedded::{self, Embedded};
 use super::pin_worker::{self, PinData, Update};
 use super::scene::{RightView, Scene, Slot};
@@ -26,7 +26,7 @@ use crate::theme::Theme;
 use render::style::{self, Material, Native, Part, WindowStyle};
 use shelldata::items;
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::time::Instant;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::{
@@ -44,6 +44,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_core::{HSTRING, PCWSTR, w};
+
+#[path = "bar_drag.rs"]
+mod drag;
+#[path = "bar_tray_drag.rs"]
+mod tray_drag;
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 /// Coalesced repaint after the model changed.
@@ -82,9 +87,10 @@ thread_local! {
 enum Effect {
     Activate(HWND),
     Minimize(HWND),
-    Launch(Launch),
+    Launch(Launch, Option<LaunchClick>),
     Post(bus::Command),
     Capture(bool),
+    CaptureWindow(HWND),
     FocusBar,
     WorkArea,
     Topmost(bool),
@@ -110,6 +116,9 @@ struct Bar {
     pins: Vec<Pin<PinData>>,
     pin_inbox: pin_worker::Inbox,
     native_pins: NativePins,
+    pin_order: super::pin_order::PinOrder,
+    center_drag: drag::CenterDrag,
+    tray_drag: Option<tray_drag::TrayDrag>,
     task_lookup: task_lookup::Lookup,
     /// Exe path and original-case app id of each task window.
     exes: HashMap<isize, String>,
@@ -131,6 +140,10 @@ struct Bar {
     thumbs: Option<ThumbFlyout>,
     /// The slot whose hover delay runs.
     thumb_want: Option<usize>,
+    /// A jump list or context menu of the bar is open.
+    menu_up: bool,
+    /// Bar menus open now: a rejected nested request must not clear the outer one's flag.
+    menu_depth: u32,
     /// Keyboard focus on the right side (Win+B): index in `tray_hits()`.
     tray_focus: Option<usize>,
     taskband: Taskband,
@@ -304,16 +317,18 @@ fn create(class: &HSTRING) -> windows_core::Result<()> {
         let mut task_lookup = task_lookup::Lookup::start(hwnd)
             .map_err(|e| windows_core::Error::new(E_FAIL, format!("task identity worker: {e}")))?;
         let mut hooks = Vec::new();
-        for (a, b, flags) in [
-            (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, WINEVENT_SKIPOWNPROCESS),
-            (EVENT_MINIMIZESTART, EVENT_MINIMIZEEND, WINEVENT_SKIPOWNPROCESS),
-            (EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE, 0),
-            (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, 0),
-            (EVENT_OBJECT_PARENTCHANGE, EVENT_OBJECT_PARENTCHANGE, 0),
-            (EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE, WINEVENT_SKIPOWNPROCESS),
-            (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED, WINEVENT_SKIPOWNPROCESS),
+        // Own-process events are filtered in on_winevent: the Files frame and embedded
+        // children need them, the shell's other windows do not.
+        for (a, b) in [
+            (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
+            (EVENT_MINIMIZESTART, EVENT_MINIMIZEEND),
+            (EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE),
+            (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
+            (EVENT_OBJECT_PARENTCHANGE, EVENT_OBJECT_PARENTCHANGE),
+            (EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE),
+            (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
         ] {
-            let h = SetWinEventHook(a, b, None, Some(on_winevent), 0, 0, WINEVENT_OUTOFCONTEXT | flags);
+            let h = SetWinEventHook(a, b, None, Some(on_winevent), 0, 0, WINEVENT_OUTOFCONTEXT);
             if !h.is_invalid() {
                 hooks.push(h);
             }
@@ -352,6 +367,9 @@ fn create(class: &HSTRING) -> windows_core::Result<()> {
             pins: Vec::new(),
             pin_inbox: pin_inbox.clone(),
             native_pins: NativePins::default(),
+            pin_order: Default::default(),
+            center_drag: Default::default(),
+            tray_drag: None,
             task_lookup,
             exes: HashMap::new(),
             ids: HashMap::new(),
@@ -371,6 +389,8 @@ fn create(class: &HSTRING) -> windows_core::Result<()> {
             embedded,
             thumbs: None,
             thumb_want: None,
+            menu_up: false,
+            menu_depth: 0,
             tray_focus: None,
             taskband,
             shown: if settings.autohide { 0.0 } else { 1.0 },
@@ -453,7 +473,7 @@ fn run_effect(e: Effect) {
             log::line(&format!("minimize {:?}", h.0));
             actions::minimize(h);
         }
-        Effect::Launch(l) => actions::launch(l),
+        Effect::Launch(launch, click) => actions::launch_with_click(launch, click),
         Effect::Post(c) => {
             let ok = bus::post(c, 0);
             log::line(&format!("bus {c:?}: {}", if ok { "posted" } else { "no owner" }));
@@ -466,6 +486,7 @@ fn run_effect(e: Effect) {
                 let _ = ReleaseCapture();
             }
         },
+        Effect::CaptureWindow(hwnd) => unsafe { SetCapture(hwnd); },
         Effect::FocusBar => {
             let ok = actions::activate(hwnd);
             log::line(&format!("focus the bar: {ok}"));
@@ -492,14 +513,16 @@ fn run_effect(e: Effect) {
         }
         Effect::WinX => {
             let at = with_bar(|b| {
-                b.close_thumbs();
+                b.set_menu_up(true);
                 let (l, _, _, _) = b.row().slot_rect(0);
                 let wr = b.window_rect();
                 (b.hwnd, wr.left + (l * b.scale()).round() as i32, wr.top)
             });
             if let Some((owner, x, y)) = at {
                 log::line(&format!("win+x menu at {x},{y}"));
-                if let Some(c) = winx::show(owner, x, y) {
+                let picked = winx::show(owner, x, y);
+                let _ = with_bar(|b| b.set_menu_up(false));
+                if let Some(c) = picked {
                     let ok = bus::post(c, 0);
                     log::line(&format!("bus {c:?}: {}", if ok { "posted" } else { "no owner" }));
                 }
@@ -507,15 +530,18 @@ fn run_effect(e: Effect) {
         }
         Effect::JumpList(i) => {
             let Some((owner, x, y, key, nodes, recent)) = with_bar(|b| b.jump_list(i)).flatten() else { return };
+            let _ = with_bar(|b| b.set_menu_up(true));
             let id = menu::track(owner, x, y, &nodes, true);
+            let _ = with_bar(|b| b.set_menu_up(false));
             log::line(&format!("jump list {i}: picked {id}"));
             if let Some(p) = jump::pick(id) {
                 let _ = with_bar(|b| b.jump_pick(&key, p, &recent));
             }
         }
         Effect::Context(kind, x, y) => {
-            with_bar(|b| b.close_thumbs());
+            with_bar(|b| b.set_menu_up(true));
             context::show(hwnd, x, y, kind);
+            with_bar(|b| b.set_menu_up(false));
         }
         Effect::Quit => {
             teardown();
@@ -552,13 +578,9 @@ unsafe extern "system" fn on_winevent(_: HWINEVENTHOOK, event: u32, hwnd: HWND, 
     if event == EVENT_OBJECT_LOCATIONCHANGE && hwnd != unsafe { GetForegroundWindow() } {
         return;
     }
-    if matches!(event, EVENT_OBJECT_SHOW | EVENT_OBJECT_HIDE | EVENT_OBJECT_LOCATIONCHANGE) {
-        let mut pid = 0;
-        // SAFETY: writes to a local. These hooks also cover our own embedded windows.
-        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
-        if pid == std::process::id() {
-            return;
-        }
+    // The Files frame is in our process and needs the same lifecycle events as other apps.
+    if tasks::is_internal(hwnd) {
+        return;
     }
     // SAFETY: posts to our own window; handled in order with the shell hook messages.
     let _ = unsafe { PostMessageW(Some(bar), WM_APP_EVENT, WPARAM(hwnd.0 as usize), LPARAM(event as isize)) };
@@ -655,7 +677,7 @@ impl Bar {
     }
 
     fn rebuild(&mut self) {
-        self.groups = self.model.groups();
+        self.center_rebuilt();
         if let Some(scene) = &mut self.scene {
             scene.keep_window_icons(&self.groups);
         }
@@ -685,6 +707,7 @@ impl Bar {
             match update {
                 Update::Slots(pidls) => {
                     pins::replace_native(&mut self.pins, &mut self.focus, self.native_pins.pidls(), pidls.len());
+                    self.pin_order = super::pin_order::PinOrder::new(pidls.clone());
                     self.native_pins.replace(pidls);
                     changed = true;
                 }
@@ -697,6 +720,7 @@ impl Bar {
                 Update::FileExplorer(slot) => {
                     if let Some(item) = self.pins.iter_mut().find(|pin| pin.source == Some(slot))
                         .and_then(|pin| pin.item.as_mut()) {
+                        changed |= !item.file_explorer;
                         item.file_explorer = true;
                     }
                 }
@@ -710,12 +734,14 @@ impl Bar {
             }
         }
         if changed {
-            let mut keys = HashSet::new();
-            self.pins.retain(|p| {
-                !p.source.is_some_and(|source| self.native_pins.hides(source, &p.key))
-                    && keys.insert(p.key.clone())
-            });
-            self.model.pins = self.pins.iter().map(|p| p.key.clone()).collect();
+            let native = &self.native_pins;
+            self.pins.retain(|p| !p.source.is_some_and(|source| native.hides(source, &p.key)));
+            self.model.pins = pins::model_keys(
+                &mut self.pins,
+                self.focus.as_mut(),
+                |item| item.file_explorer,
+                |item| item.target.clone(),
+            );
             // The pointer may still be down over a slot that now shows a different app.
             self.pressed = None;
             self.rebuild();
@@ -774,6 +800,7 @@ impl Bar {
 
     /// Lays the right side out for the current clock and icons, and loads new tray icon images.
     fn layout_right(&mut self) {
+        let dragged_icon = self.tray_drag_handle();
         let Some(scene) = self.scene.as_mut() else { return };
         let cw = scene.clock_width(&self.clock);
         self.side.relayout(scene.width, scene.width - G::CLOCK_RIGHT, cw);
@@ -784,6 +811,9 @@ impl Bar {
             if !scene.has_tray_icon(h) {
                 scene.set_tray_icon(h, trayhost::icon_image(h, px));
             }
+        }
+        if let Some(h) = dragged_icon && !scene.has_tray_icon(h) {
+            scene.set_tray_icon(h, trayhost::icon_image(h, px));
         }
         scene.keep_tray_icons(&all);
     }
@@ -802,9 +832,10 @@ impl Bar {
         let row = self.row();
         let mut slots = Vec::with_capacity(self.groups.len() + 1);
         let focus = self.focus_slot();
-        slots.push(Slot { key: None, pinned: false, running: false, active: false, flashing: false, hover: self.hover_v[0], press: self.press_v[0], focused: focus == Some(0), progress: None, overlay: None });
+        slots.push(Slot { key: None, pinned: false, running: false, active: false, flashing: false, hover: self.hover_v[0], press: self.press_v[0], focused: focus == Some(0), progress: None, overlay: None, x_offset: 0.0, dragged: false });
         let phase = self.progress_t0.elapsed().as_secs_f32();
         for (i, g) in self.groups.iter().enumerate() {
+            let (x_offset, dragged) = self.center_drag.drawing(i + 1);
             let progress = g.wins.iter().find_map(|w| self.taskband.progress.get(w).filter(|p| p.shown()).copied());
             let overlay = g.wins.iter().rev().find(|w| self.taskband.overlays.contains_key(w)).copied();
             slots.push(Slot {
@@ -818,12 +849,14 @@ impl Bar {
                 hover: self.hover_v[i + 1],
                 press: self.press_v[i + 1],
                 focused: focus == Some(i + 1),
+                x_offset,
+                dragged,
             });
         }
         let hicons = self.side.visible_hicons();
         let glyphs = self.side.glyphs();
         let focus = self.tray_focus.and_then(|i| self.tray_hits().get(i).copied());
-        let right = RightView { layout: &self.side.layout, icons: &hicons, glyphs: &glyphs, hover: self.side.hover, pressed: self.side.pressed, focus };
+        let right = RightView { layout: &self.side.layout, icons: &hicons, glyphs: &glyphs, hover: self.side.hover, pressed: self.side.pressed, focus, drag: self.tray_visual() };
         let indeterminate = slots.iter().any(|s| s.progress.is_some_and(|(p, _)| p.state == crate::taskband::ProgressState::Indeterminate));
         let material = style::current(Part::Taskbar).material;
         let dark_theme = (self.theme.light && matches!(material, Material::Oled | Material::Mica)).then(|| {
@@ -1005,7 +1038,7 @@ impl Bar {
             moving |= G::fade(&mut self.hover_v[i], h, dt);
             moving |= G::fade(&mut self.press_v[i], p, dt);
         }
-        moving
+        self.center_drag.animate(dt, self.hover_v.len()) || self.tray_drag.is_some() || moving
     }
 
     fn set_hover(&mut self, slot: Option<usize>) {
@@ -1021,33 +1054,46 @@ impl Bar {
             self.effects.push(Effect::Post(bus::Command::StartToggle));
             return;
         }
+        self.use_slot(i, |model, group| Some(model.click(group, new_instance)));
+    }
+
+    fn use_slot(&mut self, i: usize, action: impl FnOnce(&Model, &Group) -> Option<Action>) {
         let Some(g) = self.groups.get(i - 1).cloned() else { return };
         let pin = g.pin.and_then(|p| self.pins[p].item.as_ref());
         if g.pin.is_some() && pin.is_none() {
             return;
         }
-        let action = self.model.click(&g, new_instance);
-        log::line(&format!("click {} {}: {action:?}", i, g.key));
+        let Some(action) = action(&self.model, &g) else { return };
+        if action != Action::Launch {
+            log::line(&format!("click {i} {}: {action:?}", g.key));
+        }
         match action {
             Action::Activate(h) => self.effects.push(Effect::Activate(HWND(h as _))),
             Action::Minimize(h) => self.effects.push(Effect::Minimize(HWND(h as _))),
             Action::Launch => {
-                let explorer = g.key == "microsoft.windows.explorer" || g.key.ends_with("\\explorer.exe")
+                let explorer = g.key == crate::task_windows::EXPLORER_KEY || g.key.ends_with("\\explorer.exe")
                     || pin.is_some_and(|pin| pin.file_explorer);
                 if explorer {
                     // Starting explorer.exe would make it the shell: File Explorer is our Files part.
                     self.effects.push(Effect::Post(bus::Command::FilesOpen));
-                } else if let Some(pin) = pin {
-                    self.effects.push(Effect::Launch(pin.launch.clone()));
-                } else if !g.key.contains('\\') {
-                    let id = self.ids.get(&g.key).cloned().unwrap_or_else(|| g.key.clone());
-                    let exe = g.wins.iter().filter_map(|h| self.exes.get(h))
-                        .find_map(|path| crate::model::relaunch_exe(path))
-                        .map(str::to_owned);
-                    self.effects.push(Effect::Launch(Launch::Aumid { id, exe }));
-                } else if let Some(exe) = g.wins.first().and_then(|h| self.exes.get(h)) {
-                    self.effects.push(Effect::Launch(Launch::Path(exe.clone())));
+                } else {
+                    let launch = if let Some(pin) = pin {
+                        pin.launch.clone()
+                    } else if !g.key.contains('\\') {
+                        let id = self.ids.get(&g.key).cloned().unwrap_or_else(|| g.key.clone());
+                        let exe = g.wins.iter().filter_map(|h| self.exes.get(h))
+                            .find_map(|path| crate::model::relaunch_exe(path))
+                            .map(str::to_owned);
+                        Launch::Aumid { id, exe }
+                    } else {
+                        let Some(exe) = g.wins.first().and_then(|h| self.exes.get(h)) else { return };
+                        Launch::Path(exe.clone())
+                    };
+                    let click = LaunchClick { slot: i, key: g.key.clone() };
+                    self.effects.push(Effect::Launch(launch, Some(click)));
                 }
+                G::acknowledge_launch(&mut self.press_v[i]);
+                self.animate();
             }
         }
     }
@@ -1198,31 +1244,41 @@ impl Bar {
 
     /// The pointer is over `slot` (None: elsewhere): starts, switches or ends the thumbnails.
     fn thumb_hover(&mut self, slot: Option<usize>) {
+        use crate::thumbs::{HoverStep, hover_step};
         let slot = slot.filter(|&i| i > 0 && self.groups.get(i - 1).is_some_and(|g| !g.wins.is_empty()));
         let open = self.thumbs.as_ref().map(|f| f.slot);
         // SAFETY: timers on our own window.
         unsafe {
-            match (open, slot) {
-                (Some(o), Some(i)) if o == i => {
+            match hover_step(open, self.thumb_want, slot, self.menu_up) {
+                HoverStep::Keep => {}
+                HoverStep::Stay => {
                     let _ = KillTimer(Some(self.hwnd), TIMER_THUMB_CLOSE);
                 }
-                (Some(_), Some(i)) => self.open_thumbs(i),
-                (Some(_), None) => {
+                HoverStep::Switch(i) => self.open_thumbs(i),
+                HoverStep::CloseSoon => {
                     SetTimer(Some(self.hwnd), TIMER_THUMB_CLOSE, THUMB_CLOSE_MS, None);
                 }
-                (None, Some(i)) => {
-                    if self.thumb_want != Some(i) {
-                        self.thumb_want = Some(i);
-                        let mut ms = 400u32;
-                        let _ = SystemParametersInfoW(SPI_GETMOUSEHOVERTIME, 0, Some(&mut ms as *mut _ as _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
-                        SetTimer(Some(self.hwnd), TIMER_THUMB_OPEN, ms.max(1), None);
-                    }
+                HoverStep::Arm(i) => {
+                    self.thumb_want = Some(i);
+                    let mut ms = 400u32;
+                    let _ = SystemParametersInfoW(SPI_GETMOUSEHOVERTIME, 0, Some(&mut ms as *mut _ as _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
+                    SetTimer(Some(self.hwnd), TIMER_THUMB_OPEN, ms.max(1), None);
                 }
-                (None, None) => {
+                HoverStep::Disarm => {
                     self.thumb_want = None;
                     let _ = KillTimer(Some(self.hwnd), TIMER_THUMB_OPEN);
                 }
+                HoverStep::Close => self.close_thumbs(),
             }
+        }
+    }
+
+    /// A menu of the bar opens (true) or closes: no thumbnail flyout while it shows.
+    fn set_menu_up(&mut self, up: bool) {
+        self.menu_depth = if up { self.menu_depth + 1 } else { self.menu_depth.saturating_sub(1) };
+        self.menu_up = self.menu_depth > 0;
+        if up {
+            self.close_thumbs();
         }
     }
 
@@ -1316,6 +1372,7 @@ impl Bar {
             recent: recent.iter().map(|r| r.0.clone()).collect(),
             pinned_to_bar: g.pin.is_some(),
             windows: g.wins.len(),
+            end_task: reg_dword(w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced\TaskbarDeveloperSettings"), w!("TaskbarEndTask")).unwrap_or(0) != 0,
             ..Default::default()
         };
         let fr = menu::french();
@@ -1329,6 +1386,7 @@ impl Bar {
                         jump::ID_PIN if input.pinned_to_bar => '\u{E77A}',
                         jump::ID_PIN => '\u{E718}',
                         jump::ID_CLOSE => '\u{E711}',
+                        jump::ID_END_TASK => '\u{E71A}',
                         jump::ID_PINNED..jump::ID_RECENT => '\u{E718}',
                         jump::ID_RECENT..jump::ID_TASK => '\u{E81C}',
                         _ => '\u{E8A7}',
@@ -1358,6 +1416,10 @@ impl Bar {
                     let _ = unsafe { PostMessageW(Some(HWND(*h as _)), WM_SYSCOMMAND, WPARAM(SC_CLOSE as usize), LPARAM(0)) };
                 }
             }
+            jump::Pick::EndTask => {
+                let others: Vec<isize> = self.groups.iter().filter(|o| o.key != g.key).flat_map(|o| o.wins.iter().copied()).collect();
+                actions::end_task(&g.wins, &others);
+            }
             jump::Pick::Pin => {
                 if let Some(pi) = g.pin {
                     if let Some(source) = self.pins.remove(pi).source {
@@ -1374,9 +1436,9 @@ impl Bar {
                         self.pins.push(Pin {
                             source: None,
                             key: g.key.clone(),
-                            item: Some(PinData { name: item.name, launch: Launch::Pidl(item.pidl), file_explorer: false, icon }),
+                            item: Some(PinData { name: item.name, target: None, launch: Launch::Pidl(item.pidl), file_explorer: false, icon }),
                         });
-                        self.model.pins.push(g.key.clone());
+                        self.model.pins.push(g.key.as_str().into());
                         log::line(&format!("pinned {} (this session; Taskband not written)", g.key));
                     }
                 }
@@ -1385,7 +1447,7 @@ impl Bar {
             }
             jump::Pick::Recent(n) => {
                 if let Some(path) = recent.get(n) {
-                    self.effects.push(Effect::Launch(Launch::Path(path.clone())));
+                    self.effects.push(Effect::Launch(Launch::Path(path.clone()), None));
                 }
             }
             jump::Pick::Pinned(_) | jump::Pick::Task(_) => {}
@@ -1408,11 +1470,11 @@ impl Bar {
     fn on_command(&mut self, cmd: bus::Command, arg: isize) {
         log::line(&format!("command {cmd:?} {arg}"));
         match cmd {
-            bus::Command::TaskbarNth => {
-                let n = arg.max(1) as usize;
-                if n <= self.groups.len() {
-                    self.activate_slot(n, false);
-                }
+            bus::Command::TaskbarNth | bus::Command::TaskbarNthNew if arg > 0 => {
+                self.activate_slot(arg as usize, cmd == bus::Command::TaskbarNthNew);
+            }
+            bus::Command::TaskbarNthRecent if arg > 0 => {
+                self.use_slot(arg as usize, Model::last_active);
             }
             bus::Command::WinX => self.effects.push(Effect::WinX),
             bus::Command::TrayFocus | bus::Command::TaskbarFocus => {
@@ -1606,7 +1668,9 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             LRESULT(1)
         }),
         WM_APP_CLOSE_FLYOUT => with_bar(|b| {
-            b.side.close_flyout();
+            if b.tray_drag.is_none() {
+                b.side.close_flyout();
+            }
             LRESULT(0)
         }),
         WM_RBUTTONDOWN => with_bar(|b| {
@@ -1687,6 +1751,13 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             LRESULT(0)
         }),
         WM_MOUSEMOVE => with_bar(|b| {
+            if b.tray_move(hwnd, lp) {
+                return LRESULT(0);
+            }
+            if b.center_move(lp) {
+                b.paint();
+                return LRESULT(0);
+            }
             let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
             // SAFETY: tracks the pointer leaving our own window.
             let _ = unsafe { TrackMouseEvent(&mut tme) };
@@ -1708,6 +1779,7 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             LRESULT(0)
         }),
         WM_MOUSELEAVE => with_bar(|b| {
+            b.center_cancel();
             if b.settings.autohide {
                 // SAFETY: a timer on our own window.
                 unsafe { SetTimer(Some(hwnd), TIMER_HIDE, S::HIDE_DELAY_MS, None) };
@@ -1720,6 +1792,9 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             LRESULT(0)
         }),
         WM_LBUTTONDOWN => with_bar(|b| {
+            if b.tray_down(hwnd, lp) {
+                return LRESULT(0);
+            }
             let rh = b.right_hit(lp);
             if b.side.on_down(rh, false) {
                 b.effects.push(Effect::Capture(true));
@@ -1729,11 +1804,20 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             let (slot, _) = b.slot_at(lp);
             b.close_thumbs();
             b.pressed = slot;
+            if let Some(slot) = slot {
+                b.center_down(slot, lp);
+            }
             b.effects.push(Effect::Capture(true));
             b.animate();
             LRESULT(0)
         }),
         WM_LBUTTONUP | WM_MBUTTONUP => with_bar(|b| {
+            if msg == WM_LBUTTONUP && b.tray_up(hwnd, lp) {
+                return LRESULT(0);
+            }
+            if msg == WM_LBUTTONUP && b.center_up(lp) {
+                return LRESULT(0);
+            }
             if msg == WM_LBUTTONUP && b.side.pressed.is_some() {
                 let rh = b.right_hit(lp);
                 let (hw, m, k) = b.ctx();
@@ -1756,12 +1840,15 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                 }
             } else if slot.is_some() && slot == pressed {
                 b.activate_slot(slot.unwrap(), shift);
-            } else if slot.is_none() && clock {
+            } else if pressed.is_some() && slot.is_none() && clock {
                 b.effects.push(Effect::Post(bus::Command::NotificationCenter));
             }
             LRESULT(0)
         }),
-        WM_KEYDOWN => with_bar(|b| b.on_key(wp.0 as u16)).filter(|h| *h).map(|_| LRESULT(0)),
+        WM_KEYDOWN => with_bar(|b| {
+            (wp.0 as u16 == VK_ESCAPE.0 && b.cancel_drag()) || b.on_key(wp.0 as u16)
+        }).filter(|h| *h).map(|_| LRESULT(0)),
+        WM_CANCELMODE | WM_CAPTURECHANGED => with_bar(|b| b.cancel_drag()).filter(|h| *h).map(|_| LRESULT(0)),
         WM_ACTIVATE => {
             if (wp.0 & 0xffff) as u32 == WA_INACTIVE {
                 with_bar(|b| {
@@ -1775,6 +1862,7 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         WM_TIMER => with_bar(|b| {
             match wp.0 {
                 TIMER_ANIM => {
+                    b.drag_tick();
                     if !b.step() {
                         // SAFETY: our own timer.
                         let _ = unsafe { KillTimer(Some(hwnd), TIMER_ANIM) };
@@ -1801,7 +1889,7 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                 TIMER_THUMB_OPEN => {
                     // SAFETY: our own timer.
                     let _ = unsafe { KillTimer(Some(hwnd), TIMER_THUMB_OPEN) };
-                    if let Some(i) = b.thumb_want.take().filter(|i| b.hover == Some(*i)) {
+                    if let Some(i) = b.thumb_want.take().filter(|i| b.hover == Some(*i) && !b.menu_up) {
                         b.open_thumbs(i);
                     }
                 }
@@ -1897,7 +1985,13 @@ fn popup_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT
             let (x, y) = ((lp.0 & 0xffff) as i16 as i32, (lp.0 >> 16 & 0xffff) as i16 as i32);
             with_bar(|b| {
                 if b.side.is_flyout(hwnd) {
-                    if let Some((sx, _)) = b.side.flyout_mouse(msg, x, y, &b.theme) {
+                    let handled = match msg {
+                        WM_LBUTTONDOWN => b.tray_down(hwnd, lp),
+                        WM_MOUSEMOVE => b.tray_move(hwnd, lp),
+                        WM_LBUTTONUP => { b.tray_up(hwnd, lp); true }
+                        _ => false,
+                    };
+                    if !handled && let Some((sx, _)) = b.side.flyout_mouse(msg, x, y, &b.theme) {
                         let y = b.window_rect().top;
                         b.effects.push(Effect::Context(context::Kind::Explorust, sx, y));
                     }
@@ -1905,6 +1999,8 @@ fn popup_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT
                 LRESULT(0)
             })
         }
+        WM_CANCELMODE | WM_CAPTURECHANGED => with_bar(|b| b.cancel_drag()).filter(|h| *h).map(|_| LRESULT(0)),
+        WM_KEYDOWN if wp.0 as u16 == VK_ESCAPE.0 => with_bar(|b| b.cancel_drag()).filter(|h| *h).map(|_| LRESULT(0)),
         WM_ACTIVATE => {
             // SAFETY: a plain post to the bar.
             if (wp.0 & 0xffff) as u32 == WA_INACTIVE && with_bar(|b| b.side.is_flyout(hwnd)) == Some(true) {

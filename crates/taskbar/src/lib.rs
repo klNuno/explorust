@@ -15,12 +15,16 @@ pub mod model;
 #[cfg(any(target_os = "windows", test))]
 mod native_pins;
 #[cfg(any(target_os = "windows", test))]
+mod reorder;
+#[cfg(any(target_os = "windows", test))]
 mod pins;
 #[cfg(any(target_os = "windows", test))]
 mod pin_updates;
 pub mod right;
 pub mod settings;
 pub mod taskband;
+#[cfg(any(windows, test))]
+mod task_windows;
 pub mod theme;
 pub mod thumbs;
 pub mod tray;

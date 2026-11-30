@@ -1,4 +1,6 @@
-use crate::model::Group;
+use crate::model::{Group, Hwnd, PinKey};
+use crate::task_windows::EXPLORER_KEY;
+use std::collections::HashSet;
 
 pub struct Pin<T> {
     pub source: Option<usize>,
@@ -8,10 +10,8 @@ pub struct Pin<T> {
 
 pub enum Focus {
     Start,
-    App {
-        key: String,
-        source: Option<usize>,
-    },
+    /// `win`: the group's first window, to follow a running app a resolved pin absorbs.
+    App { key: String, source: Option<usize>, win: Option<Hwnd> },
     ReloadingApp {
         key: Option<String>,
         pidl: Option<Vec<u8>>,
@@ -27,19 +27,21 @@ impl Focus {
         Self::App {
             key: group.key.clone(),
             source: group.pin.and_then(|p| pins[p].source),
+            win: group.wins.first().copied(),
         }
     }
 
     pub fn slot<T>(&self, groups: &[Group], pins: &[Pin<T>], pidls: &[Vec<u8>]) -> Option<usize> {
-        let key = match self {
+        let (key, win) = match self {
             Self::Start => return Some(0),
-            Self::App { key, .. } => Some(key),
-            Self::ReloadingApp { key, .. } => key.as_ref(),
+            Self::App { key, win, .. } => (Some(key), *win),
+            Self::ReloadingApp { key, .. } => (key.as_ref(), None),
         };
         groups
             .iter()
             .position(|g| g.pin.is_some_and(|p| self.matches_pin(&pins[p], pidls)))
             .or_else(|| key.and_then(|key| groups.iter().position(|g| g.key == *key)))
+            .or_else(|| win.and_then(|w| groups.iter().position(|g| g.wins.contains(&w))))
             .map(|i| i + 1)
     }
 
@@ -97,6 +99,7 @@ pub fn replace_native<T>(
     if let Some(Focus::App {
         key,
         source: Some(source),
+        ..
     }) = focus
     {
         // The incoming list can reuse the same slot for a different app.
@@ -132,6 +135,32 @@ pub fn resolve<T>(pins: &mut Vec<Pin<T>>, slot: usize, item: Option<(String, T)>
         pins.remove(index);
     }
     true
+}
+
+pub fn model_keys<T>(
+    pins: &mut Vec<Pin<T>>,
+    mut focus: Option<&mut Focus>,
+    is_explorer: impl Fn(&T) -> bool,
+    target: impl Fn(&T) -> Option<String>,
+) -> Vec<PinKey> {
+    let mut keys = HashSet::new();
+    pins.retain_mut(|pin| {
+        if pin.key != EXPLORER_KEY && pin.item.as_ref().is_some_and(&is_explorer) {
+            pin.key = EXPLORER_KEY.to_owned();
+        }
+        let keep = keys.insert(pin.key.clone());
+        if !keep
+            && let Some(Focus::App { key, source, .. }) = focus.as_deref_mut()
+            && source.is_some()
+            && *source == pin.source
+        {
+            // The selected source is disappearing. Follow its group to the surviving pin.
+            key.clone_from(&pin.key);
+            *source = None;
+        }
+        keep
+    });
+    pins.iter().map(|p| PinKey { key: p.key.clone(), target: p.item.as_ref().and_then(&target) }).collect()
 }
 
 #[derive(Clone, Copy)]
@@ -183,12 +212,12 @@ mod tests {
         let mut model = Model::default();
         resolve(&mut pins, 0, Some((r"c:\pins\app.lnk".into(), ())));
         resolve(&mut pins, 1, Some(("notes".into(), ())));
-        model.pins = pins.iter().map(|pin| pin.key.clone()).collect();
+        model.pins = pins.iter().map(|pin| pin.key.as_str().into()).collect();
         let mut focus = Some(Focus::at(1, &model.groups(), &pins));
 
         replace_native(&mut pins, &mut focus, &previous, current.len());
         resolve(&mut pins, 0, Some(("notes".into(), ())));
-        model.pins = pins.iter().map(|pin| pin.key.clone()).collect();
+        model.pins = pins.iter().map(|pin| pin.key.as_str().into()).collect();
         Focus::reconcile(&mut focus, &model.groups(), &pins, &current);
         assert_eq!(
             focus
@@ -199,7 +228,7 @@ mod tests {
         );
 
         resolve(&mut pins, 1, Some(("vendor.app".into(), ())));
-        model.pins = pins.iter().map(|pin| pin.key.clone()).collect();
+        model.pins = pins.iter().map(|pin| pin.key.as_str().into()).collect();
         Focus::reconcile(&mut focus, &model.groups(), &pins, &current);
         assert_eq!(
             focus
@@ -217,12 +246,12 @@ mod tests {
         for (slot, key) in ["edge", "calculator", "notes"].into_iter().enumerate() {
             resolve(&mut pins, slot, Some((key.into(), ())));
         }
-        model.pins = pins.iter().map(|pin| pin.key.clone()).collect();
+        model.pins = pins.iter().map(|pin| pin.key.as_str().into()).collect();
         let mut focus = Some(Focus::at(2, &model.groups(), &pins));
 
         replace_native(&mut pins, &mut focus, &[], 2);
         resolve(&mut pins, 1, Some(("notes".into(), ())));
-        model.pins = pins.iter().map(|pin| pin.key.clone()).collect();
+        model.pins = pins.iter().map(|pin| pin.key.as_str().into()).collect();
         Focus::reconcile(&mut focus, &model.groups(), &pins, &[]);
         assert_eq!(
             focus
@@ -232,7 +261,7 @@ mod tests {
         );
 
         resolve(&mut pins, 0, Some(("calculator".into(), ())));
-        model.pins = pins.iter().map(|pin| pin.key.clone()).collect();
+        model.pins = pins.iter().map(|pin| pin.key.as_str().into()).collect();
         Focus::reconcile(&mut focus, &model.groups(), &pins, &[]);
         assert_eq!(
             focus
@@ -243,12 +272,77 @@ mod tests {
     }
 
     #[test]
+    fn explorer_shortcut_and_files_share_one_group() {
+        let mut pins = placeholders(1);
+        let mut model = Model::default();
+        model.upsert(42, EXPLORER_KEY);
+        resolve(&mut pins, 0, Some((r"c:\windows\explorer.exe".into(), true)));
+
+        model.pins = model_keys(&mut pins, None, |explorer| *explorer, |_| None);
+        let groups = model.groups();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(model.click(&groups[0], false), crate::model::Action::Activate(42));
+    }
+
+    #[test]
+    fn late_explorer_identity_merges_with_the_files_group() {
+        let mut pins = placeholders(2);
+        let mut model = Model::default();
+        model.upsert(42, EXPLORER_KEY);
+        resolve(&mut pins, 0, Some((r"c:\links\open files.lnk".into(), false)));
+        resolve(&mut pins, 1, Some((EXPLORER_KEY.into(), true)));
+        model.pins = model_keys(&mut pins, None, |explorer| *explorer, |_| None);
+        let mut focus = Focus::at(1, &model.groups(), &pins);
+
+        pins[0].item = Some(true);
+        model.pins = model_keys(&mut pins, Some(&mut focus), |explorer| *explorer, |_| None);
+        let groups = model.groups();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(pins[0].source, Some(0));
+        assert_eq!(focus.slot(&groups, &pins, &[]), Some(1));
+        assert_eq!(model.click(&groups[0], false), crate::model::Action::Activate(42));
+    }
+
+    #[test]
+    fn focus_follows_a_selected_explorer_alias_to_the_surviving_pin() {
+        let mut pins = placeholders(2);
+        let mut model = Model::default();
+        model.upsert(42, EXPLORER_KEY);
+        resolve(&mut pins, 0, Some((EXPLORER_KEY.into(), true)));
+        resolve(&mut pins, 1, Some((r"c:\links\open files.lnk".into(), false)));
+        model.pins = model_keys(&mut pins, None, |explorer| *explorer, |_| None);
+        let mut focus = Focus::at(2, &model.groups(), &pins);
+
+        pins[1].item = Some(true);
+        model.pins = model_keys(&mut pins, Some(&mut focus), |explorer| *explorer, |_| None);
+        let groups = model.groups();
+        assert_eq!(pins[0].source, Some(0));
+        let slot = focus.slot(&groups, &pins, &[]);
+        assert_eq!(slot, Some(1));
+        assert_eq!(model.click(&groups[slot.unwrap() - 1], false), crate::model::Action::Activate(42));
+    }
+
+    #[test]
+    fn focus_follows_a_selected_placeholder_resolving_to_explorer() {
+        let mut pins = placeholders(2);
+        let mut model = Model::default();
+        resolve(&mut pins, 0, Some((EXPLORER_KEY.into(), true)));
+        model.pins = model_keys(&mut pins, None, |explorer| *explorer, |_| None);
+        let mut focus = Focus::at(2, &model.groups(), &pins);
+
+        resolve(&mut pins, 1, Some((r"c:\windows\explorer.exe".into(), true)));
+        model.pins = model_keys(&mut pins, Some(&mut focus), |explorer| *explorer, |_| None);
+        assert_eq!(pins[0].source, Some(0));
+        assert_eq!(focus.slot(&model.groups(), &pins, &[]), Some(1));
+    }
+
+    #[test]
     fn removing_a_placeholder_keeps_focus_on_the_same_running_app() {
         let mut pins: Vec<Pin<()>> = placeholders(1);
         let mut model = Model::default();
         model.upsert(10, "notes");
         model.upsert(11, "calculator");
-        model.pins = pins.iter().map(|pin| pin.key.clone()).collect();
+        model.pins = pins.iter().map(|pin| pin.key.as_str().into()).collect();
         let focus = Focus::at(2, &model.groups(), &pins);
 
         assert!(resolve(&mut pins, 0, None));
@@ -262,12 +356,28 @@ mod tests {
     fn a_placeholder_keeps_focus_when_it_learns_its_identity() {
         let mut pins = placeholders(2);
         let mut model = Model::default();
-        model.pins = pins.iter().map(|pin| pin.key.clone()).collect();
+        model.pins = pins.iter().map(|pin| pin.key.as_str().into()).collect();
         let focus = Focus::at(2, &model.groups(), &pins);
 
         assert!(resolve(&mut pins, 0, None));
         assert!(resolve(&mut pins, 1, Some(("calculator".into(), ()))));
-        model.pins = pins.iter().map(|pin| pin.key.clone()).collect();
+        model.pins = pins.iter().map(|pin| pin.key.as_str().into()).collect();
+        assert_eq!(focus.slot(&model.groups(), &pins, &[]), Some(1));
+    }
+
+    #[test]
+    fn a_running_app_keeps_focus_when_a_pin_resolving_to_its_exe_absorbs_it() {
+        let mut pins = placeholders(1);
+        let mut model = Model::default();
+        model.upsert(10, r"c:\apps\tool\tool.exe");
+        model.pins = pins.iter().map(|pin| pin.key.as_str().into()).collect();
+        let focus = Focus::at(2, &model.groups(), &pins);
+
+        assert!(resolve(&mut pins, 0, Some(("vendor.tool".into(), ()))));
+        model.pins = vec![crate::model::PinKey {
+            key: "vendor.tool".into(),
+            target: Some(r"c:\apps\tool\tool.exe".into()),
+        }];
         assert_eq!(focus.slot(&model.groups(), &pins, &[]), Some(1));
     }
 

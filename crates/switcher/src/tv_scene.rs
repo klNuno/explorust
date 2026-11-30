@@ -2,6 +2,9 @@
 //! in DIPs. DWM composes the window and desktop thumbnails over the boxes left clear.
 
 use crate::layout::{self as L, Layout, Rect};
+use crate::snap_keys::Focus as SnapFocus;
+use crate::snap_layout::{PAD, PER_ROW, PIC_GAP, PIC_H, PIC_W};
+use crate::tv_keys::Focus as TvFocus;
 use crate::tv_layout::Strip;
 use render::text::{self, Align, Text};
 use render::{Surface, rgba};
@@ -50,6 +53,7 @@ pub struct TvView<'a> {
     pub desks: Vec<&'a str>,
     pub current: usize,
     pub hover: Hover,
+    pub focus: TvFocus,
     /// The window being dragged (its tile is drawn empty) and the desktop under it.
     pub dragging: Option<usize>,
     pub drop_on: Option<usize>,
@@ -127,6 +131,9 @@ impl Painter {
                     ctx.FillRoundedRectangle(&rounded(&t.rect, L::RADIUS), &hover_fill);
                     ctx.DrawRoundedRectangle(&rounded(&t.rect, L::RADIUS), &stroke, 1.0, None);
                 }
+                if v.focus == TvFocus::Window(i) {
+                    ctx.DrawRoundedRectangle(&rounded(&t.rect, L::RADIUS), &white, 2.0, None);
+                }
                 if let Some(Some(b)) = icons.get(i) {
                     ctx.DrawBitmap(b, Some(&d2d(&t.icon())), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None);
                 }
@@ -161,6 +168,9 @@ impl Painter {
                 if v.drop_on == Some(i) {
                     ctx.DrawRoundedRectangle(&rounded(&d.rect, L::RADIUS), &accent, 2.0, None);
                 }
+                if v.focus == TvFocus::Desktop(i) {
+                    ctx.DrawRoundedRectangle(&rounded(&d.rect, L::RADIUS), &white, 2.0, None);
+                }
                 let name = v.desks.get(i).copied().unwrap_or("");
                 text::draw(&ctx, &self.text, &self.title, name, d.label.x, d.label.right(), d.label.y + 21.0, &white, false);
                 if i == v.current {
@@ -179,6 +189,9 @@ impl Painter {
             let n = &v.strip.new_desk;
             ctx.FillRoundedRectangle(&rounded(n, L::RADIUS), if v.hover == Hover::NewDesk { &hover_fill } else { &card });
             ctx.DrawRoundedRectangle(&rounded(n, L::RADIUS), &stroke, 1.0, None);
+            if v.focus == TvFocus::NewDesktop {
+                ctx.DrawRoundedRectangle(&rounded(n, L::RADIUS), &white, 2.0, None);
+            }
             let cy = n.y + n.h / 2.0;
             text::draw(&ctx, &self.text, &self.big_glyph, ADD_GLYPH, n.x, n.right(), cy + 2.0, &white, false);
             text::draw(&ctx, &self.text, &self.center, "New desktop", n.x, n.right(), cy + 30.0, &white, false);
@@ -195,26 +208,52 @@ impl Painter {
 
     /// The snap layouts flyout: one rounded picture per layout, its zones as tiles, the hovered
     /// zone in the accent color.
-    pub fn snap(&mut self, scale: f32, zones: &[Vec<Rect>], hover: Option<(usize, usize)>) -> Result<()> {
+    pub fn snap(&mut self, scale: f32, zones: &[Vec<Rect>], hover: Option<(usize, usize)>, focus: SnapFocus) -> Result<()> {
         let zone = self.surface.brush(rgba(255, 255, 255, 0.0837))?;
         let zone_stroke = self.surface.brush(rgba(255, 255, 255, 0.16))?;
         let accent = self.surface.brush(D2D1_COLOR_F { r: 0x4C as f32 / 255.0, g: 0xC2 as f32 / 255.0, b: 1.0, a: 1.0 })?;
+        let chip = self.surface.brush(rgba(32, 32, 32, 0.95))?;
+        let label = self.surface.brush(rgba(255, 255, 255, 1.0))?;
         let ctx = self.surface.ctx.clone();
         self.surface.begin();
         // SAFETY: drawing calls between BeginDraw and EndDraw on our device context.
         unsafe {
             ctx.SetTransform(&Matrix3x2::scale(scale, scale));
             for (l, zs) in zones.iter().enumerate() {
+                let x = PAD + (l % PER_ROW) as f32 * (PIC_W + PIC_GAP);
+                let y = PAD + (l / PER_ROW) as f32 * (PIC_H + PIC_GAP);
+                let layout = Rect::new(x, y, PIC_W, PIC_H);
                 for (z, r) in zs.iter().enumerate() {
-                    let on = hover == Some((l, z));
+                    let on = hover == Some((l, z)) || focus == SnapFocus::Zone(l, z);
                     ctx.FillRoundedRectangle(&rounded(r, 4.0), if on { &accent } else { &zone });
                     if !on {
                         ctx.DrawRoundedRectangle(&rounded(r, 4.0), &zone_stroke, 1.0, None);
                     }
+                    if matches!(focus, SnapFocus::Zone(i, _) if i == l) {
+                        self.snap_number(r, z + 1, &chip, &label);
+                    }
+                }
+                if focus == SnapFocus::Layout(l) {
+                    ctx.DrawRoundedRectangle(&rounded(&layout, 4.0), &accent, 2.0, None);
+                }
+                if !matches!(focus, SnapFocus::Zone(..)) {
+                    self.snap_number(&layout, l + 1, &chip, &label);
                 }
             }
             ctx.SetTransform(&Matrix3x2::identity());
         }
         self.surface.end()
+    }
+
+    fn snap_number(
+        &self, r: &Rect, number: usize,
+        chip: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+        label: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+    ) {
+        let center = Rect::new(r.x + (r.w - 18.0) / 2.0, r.y + (r.h - 18.0) / 2.0, 18.0, 18.0);
+        let ctx = &self.surface.ctx;
+        // SAFETY: called during the snap flyout draw.
+        unsafe { ctx.FillRoundedRectangle(&rounded(&center, 4.0), chip) };
+        text::draw(ctx, &self.text, &self.center, &number.to_string(), center.x, center.right(), center.y + 16.0, label, false);
     }
 }
