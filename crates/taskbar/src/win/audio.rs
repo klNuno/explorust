@@ -89,7 +89,10 @@ impl Audio {
     }
 
     pub fn step(&self, notches: i32) {
-        let Some(endpoint) = &self.endpoint else { return };
+        let Some(endpoint) = &self.endpoint else {
+            log::line(&format!("volume wheel: {notches} steps, no default output"));
+            return;
+        };
         // SAFETY: the bar owns the endpoint interface, and a null event context is supported.
         unsafe {
             let Ok(level) = endpoint.GetMasterVolumeLevelScalar() else { return };

@@ -280,7 +280,7 @@ fn create(class: &HSTRING) -> windows_core::Result<()> {
         let width = monitor.right - monitor.left;
         let hwnd = CreateWindowExW(
             // Keep DWM redirection enabled so layered child windows can compose.
-            WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
             w!("Shell_TrayWnd"),
             w!(""),
             WS_POPUP,
@@ -1287,6 +1287,22 @@ impl Bar {
         }
     }
 
+    fn finish_thumb_close(&mut self) {
+        // SAFETY: stops our timer and checks the current pointer after queued leave messages.
+        let _ = unsafe { KillTimer(Some(self.hwnd), TIMER_THUMB_CLOSE) };
+        let Some(flyout) = &self.thumbs else { return };
+        let mut cursor = POINT::default();
+        if unsafe { GetCursorPos(&mut cursor) }.is_ok() {
+            let window = unsafe { WindowFromPoint(cursor) };
+            let button_x = (cursor.x - self.window_rect().left) as f32 / self.scale();
+            if window == flyout.hwnd || (window == self.hwnd && self.row().at(button_x) == Some(flyout.slot)) {
+                return;
+            }
+        }
+        log::line("thumbnails closed");
+        self.close_thumbs();
+    }
+
     /// The pointer is over `slot` (None: elsewhere): starts, switches or ends the thumbnails.
     fn thumb_hover(&mut self, slot: Option<usize>) {
         use crate::thumbs::{HoverStep, hover_step};
@@ -1982,12 +1998,7 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                         b.open_thumbs(i);
                     }
                 }
-                TIMER_THUMB_CLOSE => {
-                    if b.thumbs.is_some() {
-                        log::line("thumbnails closed");
-                    }
-                    b.close_thumbs();
-                }
+                TIMER_THUMB_CLOSE => b.finish_thumb_close(),
                 TIMER_THUMB_PEEK => {
                     // SAFETY: a one-shot timer on our own window.
                     let _ = unsafe { KillTimer(Some(hwnd), TIMER_THUMB_PEEK) };
