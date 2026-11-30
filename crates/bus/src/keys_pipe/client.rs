@@ -115,8 +115,8 @@ pub(crate) fn post(records: &[u8]) -> bool {
     false
 }
 
-/// Enqueue all raises and the final foreground request as one pipe message. A failed write leaves
-/// no partial batch for the helper to apply.
-pub fn restore_batch(windows: &[isize]) -> bool {
-    restore_records(windows).is_some_and(|records| post(&records))
+/// Enqueue all raises and an optional foreground request as one pipe message. A failed write
+/// leaves no partial batch for the helper to apply.
+pub fn restore_batch(windows: &[isize], preferred: Option<isize>) -> bool {
+    restore_records(windows, preferred).is_some_and(|records| post(&records))
 }

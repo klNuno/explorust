@@ -4,6 +4,7 @@
 //! window there with SetWindowPos (restored first, DWM's invisible resize borders added back so
 //! the visible frame fills the zone). Esc, a click elsewhere or losing the focus closes it.
 
+use crate::snap_keys::Focus;
 use crate::snap_layout::{self as S, Flyout, Zone};
 use crate::tv_scene::Painter;
 use crate::windows_list as wl;
@@ -18,7 +19,9 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, ValidateRect};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, VIRTUAL_KEY, VK_BACK, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP,
+};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_core::{PCWSTR, w};
 
@@ -33,6 +36,7 @@ struct Snap {
     flyout: Flyout,
     work: RECT,
     hover: Option<(usize, usize)>,
+    focus: Focus,
     painter: Option<Painter>,
     acting: bool,
 }
@@ -84,6 +88,7 @@ pub fn create() -> windows_core::Result<HWND> {
                 flyout: S::flyout(&[]),
                 work: RECT::default(),
                 hover: None,
+                focus: Focus::default(),
                 painter: None,
                 acting: false,
             })
@@ -158,6 +163,7 @@ pub fn toggle() {
         }
         s.shown = true;
         s.hover = None;
+        s.focus = Focus::default();
         draw(s);
         // SAFETY: shows our own window.
         unsafe {
@@ -185,7 +191,7 @@ pub fn toggle() {
 
 fn draw(s: &mut Snap) {
     if let Some(p) = s.painter.as_mut()
-        && let Err(e) = p.snap(s.scale, &s.flyout.zones, s.hover)
+        && let Err(e) = p.snap(s.scale, &s.flyout.zones, s.hover, s.focus)
     {
         log::line(&format!("snap draw: {e}"));
     }
@@ -239,6 +245,59 @@ fn dips(lp: LPARAM, s: f32) -> (f32, f32) {
     ((lp.0 & 0xFFFF) as i16 as f32 / s, ((lp.0 >> 16) & 0xFFFF) as i16 as f32 / s)
 }
 
+fn apply(layout: usize, zone: usize) {
+    let Some((target, rect, work)) = with(|s| (s.target, s.layouts[layout][zone], s.work)) else { return };
+    hide(false);
+    let t = Instant::now();
+    let how = snap_to(target, rect, work);
+    let fg = activate::activate(target);
+    log::line(&format!(
+        "snap: {:?} to layout {} zone {} ({rect:?}): {how} in {:.1} ms, focus via {fg}",
+        wl::title(target), layout + 1, zone + 1, t.elapsed().as_secs_f32() * 1000.0
+    ));
+}
+
+fn keyboard(key: VIRTUAL_KEY, repeated: bool) -> bool {
+    if key == VK_ESCAPE {
+        hide(true);
+        return true;
+    }
+    let pick = with(|s| {
+        let before = s.focus;
+        let pick = match key {
+            VIRTUAL_KEY(0x31..=0x39) if !repeated => s.focus.number(&s.flyout, (key.0 - 0x31) as usize),
+            VK_RETURN if !repeated => s.focus.enter(&s.flyout),
+            VK_BACK => {
+                if let Focus::Zone(layout, _) = s.focus {
+                    s.focus = Focus::Layout(layout);
+                }
+                None
+            }
+            VK_TAB => {
+                // SAFETY: reads Shift for this queued key message.
+                s.focus.tab(&s.flyout, unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0);
+                None
+            }
+            VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN => {
+                let dx = isize::from(key == VK_RIGHT) - isize::from(key == VK_LEFT);
+                let dy = isize::from(key == VK_DOWN) - isize::from(key == VK_UP);
+                s.focus.arrow(&s.flyout, dx, dy);
+                None
+            }
+            _ => return None,
+        };
+        let hovered = s.hover.take().is_some();
+        if s.focus != before || hovered {
+            draw(s);
+        }
+        Some(pick)
+    }).flatten();
+    if let Some(Some((layout, zone))) = pick {
+        apply(layout, zone);
+    }
+    pick.is_some()
+}
+
 unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_MOUSEMOVE => {
@@ -255,29 +314,15 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
         WM_LBUTTONUP => {
             let pick = with(|s| {
                 let (x, y) = dips(lp, s.scale);
-                s.flyout.hit(x, y).map(|(l, z)| (s.target, s.layouts[l][z], s.work, l, z))
+                s.flyout.hit(x, y)
             })
             .flatten();
-            if let Some((target, zone, work, l, z)) = pick {
-                hide(false);
-                let t = Instant::now();
-                let how = snap_to(target, zone, work);
-                let fg = activate::activate(target);
-                log::line(&format!(
-                    "snap: {:?} to layout {} zone {} ({:?}): {how} in {:.1} ms, focus via {fg}",
-                    wl::title(target),
-                    l + 1,
-                    z + 1,
-                    zone,
-                    t.elapsed().as_secs_f32() * 1000.0
-                ));
+            if let Some((layout, zone)) = pick {
+                apply(layout, zone);
             }
             LRESULT(0)
         }
-        WM_KEYDOWN if wp.0 == VK_ESCAPE.0 as usize => {
-            hide(true);
-            LRESULT(0)
-        }
+        WM_KEYDOWN if keyboard(VIRTUAL_KEY(wp.0 as u16), lp.0 & (1 << 30) != 0) => LRESULT(0),
         WM_ACTIVATE if (wp.0 & 0xFFFF) as u32 == WA_INACTIVE => {
             if with(|s| s.shown && !s.acting).unwrap_or(false) {
                 hide(false);

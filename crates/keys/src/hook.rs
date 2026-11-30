@@ -23,7 +23,7 @@ static SHIFT: AtomicBool = AtomicBool::new(false);
 static CTRL: AtomicBool = AtomicBool::new(false);
 /// Alt as the hook saw it: LLKHF_ALTDOWN is not set on a key pressed with Ctrl and Alt both held.
 static ALT: AtomicBool = AtomicBool::new(false);
-/// The switcher is open: Alt up commits, Esc cancels.
+/// The hook owns switcher navigation until Alt is released.
 static SWITCHING: AtomicBool = AtomicBool::new(false);
 /// Alt+Tab took a Tab since Alt went down: the app in front saw Alt down alone, so its Alt up is
 /// masked or the app would show its menu or its key tips (Windows' own Alt+Tab leaves none).
@@ -185,7 +185,7 @@ fn key(vk: u32, down: bool, alt: bool) -> Option<LRESULT> {
             // Sent first, so the commit's foreground grant comes after this input (see `hook`).
             let mask = ALT_MASK.swap(false, Relaxed) && release_masked(vk, vk == VK_RALT);
             if SWITCHING.swap(false, Relaxed) {
-                post(Command::SwitcherCommit, 0);
+                post(Command::SwitcherAltUp, 0);
             }
             return mask.then_some(LRESULT(1));
         }
@@ -208,7 +208,9 @@ fn key(vk: u32, down: bool, alt: bool) -> Option<LRESULT> {
         }
         return handled.then(|| swallow(vk));
     }
-    if vk == VK_TAB && alt && post(Command::SwitcherNext, SHIFT.load(Relaxed) as isize) {
+    if let Some(arg) = switcher_tab(vk, alt, ALT.load(Relaxed), CTRL.load(Relaxed), SHIFT.load(Relaxed))
+        && post(Command::SwitcherNext, arg)
+    {
         SWITCHING.store(true, Relaxed);
         ALT_MASK.store(!ALT_MASK_OFF.load(Relaxed), Relaxed);
         return Some(swallow(vk));
