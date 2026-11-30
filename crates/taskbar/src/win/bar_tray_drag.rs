@@ -106,7 +106,7 @@ impl Bar {
                 || ((-75.0..0.0).contains(&y) && (l.left() - TRAY_SLOT..l.quick.0).contains(&x)))
         {
             let (hwnd, monitor, scale) = self.ctx();
-            self.side.open_flyout(
+            let _ = self.side.open_flyout(
                 &Ctx {
                     hwnd,
                     monitor,

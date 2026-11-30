@@ -96,6 +96,7 @@ enum Effect {
     Capture(bool),
     CaptureWindow(HWND),
     FocusBar,
+    FocusFlyout(HWND, usize),
     WorkArea,
     Topmost(bool),
     Reposition,
@@ -497,6 +498,7 @@ fn run_effect(e: Effect) {
             let ok = actions::activate(hwnd);
             log::line(&format!("focus the bar: {ok}"));
         }
+        Effect::FocusFlyout(flyout, count) => popup::show_flyout(flyout, count, true),
         Effect::WorkArea => {
             let _ = with_bar(|b| {
                 if b.work.is_some() {
@@ -817,6 +819,9 @@ impl Bar {
         }
         if let Some((kind, x, y)) = a.menu {
             self.effects.push(Effect::Context(kind, x, y));
+        }
+        if let Some((hwnd, count)) = a.focus_flyout {
+            self.effects.push(Effect::FocusFlyout(hwnd, count));
         }
     }
 

@@ -145,6 +145,17 @@ pub struct Flyout {
     bitmaps: HashMap<isize, Option<ID2D1Bitmap1>>,
 }
 
+pub(super) fn show_flyout(hwnd: HWND, count: usize, activate: bool) {
+    let mut r = RECT::default();
+    // SAFETY: the bar owns the window. An activating show runs outside the bar-state borrow.
+    unsafe {
+        let _ = ShowWindow(hwnd, if activate { SW_SHOW } else { SW_SHOWNOACTIVATE });
+        let _ = GetWindowRect(hwnd, &mut r);
+    }
+    let foreground = activate && super::actions::activate(hwnd);
+    super::log::line(&format!("flyout open: {count} icons at {},{} {}x{}, foreground {foreground}", r.left, r.top, r.right - r.left, r.bottom - r.top));
+}
+
 impl Flyout {
     /// Opens over `anchor_x` (screen px, the chevron's center) above `bar_top`, activated so a
     /// click elsewhere closes it.

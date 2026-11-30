@@ -18,7 +18,7 @@ use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_LWIN,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetWindowRect, KillTimer, SetForegroundWindow, SetTimer, ShowWindow, SW_SHOW};
+use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetWindowRect, KillTimer, SetTimer};
 
 pub const TIMER_TIP: usize = 3;
 const TIP_DELAY_MS: u32 = 500;
@@ -31,6 +31,7 @@ pub struct Asks {
     pub post: Option<bus::Command>,
     pub topmost: Option<bool>,
     pub menu: Option<(context::Kind, i32, i32)>,
+    pub focus_flyout: Option<(HWND, usize)>,
 }
 
 pub struct Side {
@@ -350,7 +351,7 @@ impl Side {
             return a;
         }
         match hit {
-            Some(Hit::Chevron) => self.toggle_flyout(cx),
+            Some(Hit::Chevron) => a.focus_flyout = self.toggle_flyout(cx),
             Some(Hit::QuickSettings) => quick_settings(),
             Some(Hit::Clock) => a.post = Some(bus::Command::NotificationCenter),
             Some(Hit::ShowDesktop) => a.post = Some(bus::Command::ShowDesktop),
@@ -359,21 +360,21 @@ impl Side {
         a
     }
 
-    fn toggle_flyout(&mut self, cx: &Ctx) {
+    fn toggle_flyout(&mut self, cx: &Ctx) -> Option<(HWND, usize)> {
         if self.flyout.take().is_some() {
             log::line("flyout closed by the chevron");
-            return;
+            return None;
         }
         // A click on the chevron first deactivates the open flyout, which closes it.
         if self.flyout_closed.is_some_and(|t| t.elapsed().as_millis() < 300) {
-            return;
+            return None;
         }
-        self.open_flyout(cx, true);
+        self.open_flyout(cx, true)
     }
 
-    pub fn open_flyout(&mut self, cx: &Ctx, activate: bool) {
+    pub fn open_flyout(&mut self, cx: &Ctx, activate: bool) -> Option<(HWND, usize)> {
         if self.flyout.is_some() {
-            return;
+            return None;
         }
         let icons = self.tray.tray.overflow();
         let x = self.layout.chevron.map_or(self.layout.left() - crate::right::TRAY_SLOT / 2.0, |(a, b)| (a + b) / 2.0);
@@ -381,7 +382,7 @@ impl Side {
         self.flyout = Flyout::open(icons.clone(), anchor, cx.bar_rect().top, cx.scale, cx.theme);
         let Some(f) = self.flyout.as_mut() else {
             log::line("flyout: not created");
-            return;
+            return None;
         };
         let hicons: Vec<isize> = icons.iter().map(|&i| self.tray.tray.icons[i].hicon).collect();
         let px = f.icon_px();
@@ -391,15 +392,12 @@ impl Side {
             }
         }
         f.draw(cx.theme, &hicons);
-        // SAFETY: shows and activates our flyout; the click on the bar gave us the foreground right.
-        let fg = unsafe {
-            let _ = ShowWindow(f.popup.hwnd, if activate { SW_SHOW } else { windows::Win32::UI::WindowsAndMessaging::SW_SHOWNOACTIVATE });
-            activate && SetForegroundWindow(f.popup.hwnd).as_bool()
-        };
-        let mut r = RECT::default();
-        // SAFETY: reads our own window's rect.
-        let _ = unsafe { GetWindowRect(f.popup.hwnd, &mut r) };
-        log::line(&format!("flyout open: {} icons at {},{} {}x{}, foreground {fg}", icons.len(), r.left, r.top, r.right - r.left, r.bottom - r.top));
+        if activate {
+            Some((f.popup.hwnd, icons.len()))
+        } else {
+            super::popup::show_flyout(f.popup.hwnd, icons.len(), false);
+            None
+        }
     }
 
     /// Redraws an open flyout after the icons changed.
