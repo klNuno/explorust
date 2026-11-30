@@ -1,4 +1,6 @@
-use super::{DIR, IDX, NOISY, NONE, reserve_append};
+use super::{Arena, DIR, IDX, NOISY, NONE};
+use std::io;
+use std::path::Path;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
@@ -8,22 +10,28 @@ pub(super) struct Slot {
     pub name: u32,
 }
 
-pub(super) const FREE: Slot = Slot { parent: 0, name: NONE };
+pub(super) const FREE: Slot = Slot {
+    parent: 0,
+    name: NONE,
+};
 /// A record inside a pruned tree: no name kept, and its children are pruned too.
-pub(super) const PRUNED: Slot = Slot { parent: NONE, name: NONE };
+pub(super) const PRUNED: Slot = Slot {
+    parent: NONE,
+    name: NONE,
+};
 
 const BITS: u32 = 23;
 const MASK: u32 = (1 << BITS) - 1;
 const FREE_PACKED: [u8; 6] = encode(FREE);
 
 pub(super) enum Slots {
-    Packed(Vec<[u8; 6]>),
-    Wide(Vec<Slot>),
+    Packed(Arena<[u8; 6]>),
+    Wide(Arena<Slot>),
 }
 
 impl Default for Slots {
     fn default() -> Self {
-        Self::Packed(Vec::new())
+        Self::Packed(Arena::default())
     }
 }
 
@@ -31,8 +39,10 @@ impl Slots {
     pub fn set(&mut self, record: usize, slot: Slot) {
         let parent_wide = slot.parent >= MASK && slot.parent != NONE;
         let name_wide = slot.name & IDX >= MASK && slot.name != NONE;
-        if (parent_wide || name_wide) && let Self::Packed(slots) = self {
-            *self = Self::Wide(slots.iter().copied().map(decode).collect());
+        if (parent_wide || name_wide)
+            && let Self::Packed(slots) = self
+        {
+            *self = Self::Wide(slots.with_backing(slots.iter().copied().map(decode).collect()));
         }
         match self {
             Self::Packed(slots) => slots[record] = encode(slot),
@@ -54,6 +64,36 @@ impl Slots {
         }
     }
 
+    pub fn reader(&self) -> impl Fn(usize) -> Option<Slot> + '_ {
+        let (packed, wide): (&[[u8; 6]], &[Slot]) = match self {
+            Self::Packed(slots) => (slots, &[]),
+            Self::Wide(slots) => (&[], slots),
+        };
+        move |record| {
+            if wide.is_empty() {
+                packed.get(record).copied().map(decode)
+            } else {
+                wide.get(record).copied()
+            }
+        }
+    }
+
+    pub fn parent_reader(&self) -> impl Fn(usize) -> Option<u32> + '_ {
+        let (packed, wide): (&[[u8; 6]], &[Slot]) = match self {
+            Self::Packed(slots) => (slots, &[]),
+            Self::Wide(slots) => (&[], slots),
+        };
+        move |record| {
+            if wide.is_empty() {
+                let &[a, b, c, ..] = packed.get(record)?;
+                let parent = u32::from_le_bytes([a, b, c, 0]) & MASK;
+                Some(if parent == MASK { NONE } else { parent })
+            } else {
+                wide.get(record).map(|slot| slot.parent)
+            }
+        }
+    }
+
     pub fn len(&self) -> usize {
         match self {
             Self::Packed(slots) => slots.len(),
@@ -68,15 +108,29 @@ impl Slots {
         }
     }
 
+    pub fn mapped_bytes(&self) -> usize {
+        match self {
+            Self::Packed(slots) => slots.mapped_bytes(),
+            Self::Wide(slots) => slots.mapped_bytes(),
+        }
+    }
+
+    pub fn back(&mut self, directory: &Path) -> io::Result<()> {
+        match self {
+            Self::Packed(slots) => slots.back(directory),
+            Self::Wide(slots) => slots.back(directory),
+        }
+    }
+
     pub fn resize(&mut self, len: usize, compact: bool) {
         let more = len - self.len();
         match self {
             Self::Packed(slots) => {
-                reserve_append(slots, more, compact);
+                slots.reserve_append(more, compact);
                 slots.resize(len, FREE_PACKED);
             }
             Self::Wide(slots) => {
-                reserve_append(slots, more, compact);
+                slots.reserve_append(more, compact);
                 slots.resize(len, FREE);
             }
         }
@@ -107,7 +161,11 @@ fn decode([a, b, c, d, e, f]: [u8; 6]) -> Slot {
     let name = (packed >> BITS) as u32;
     Slot {
         parent: if parent == MASK { NONE } else { parent },
-        name: if name == MASK { NONE } else { name & MASK | (name & !MASK) << 7 },
+        name: if name == MASK {
+            NONE
+        } else {
+            name & MASK | (name & !MASK) << 7
+        },
     }
 }
 
@@ -119,13 +177,19 @@ mod tests {
     fn growth_and_widening_preserve_free_pruned_and_flagged_slots() {
         let mut slots = Slots::default();
         slots.resize(5, false);
-        let named = Slot { parent: MASK - 1, name: DIR | NOISY | (MASK - 1) };
+        let named = Slot {
+            parent: MASK - 1,
+            name: DIR | NOISY | (MASK - 1),
+        };
         slots.set(1, named);
         slots.set(2, PRUNED);
         assert_eq!(slots.at(0), FREE);
         assert_eq!(slots.at(1), named);
         assert_eq!(slots.at(2), PRUNED);
-        let wide = Slot { parent: MASK, name: DIR | MASK };
+        let wide = Slot {
+            parent: MASK,
+            name: DIR | MASK,
+        };
         slots.set(4, wide);
         assert!(matches!(&slots, Slots::Wide(_)));
         assert_eq!(slots.at(0), FREE);

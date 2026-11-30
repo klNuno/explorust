@@ -57,9 +57,9 @@ pub fn reconcile<E>(
             }
             loop {
                 let mut names = table.write();
-                let more = names.compact_pending_slice();
+                let step = names.compact_pending_slice();
                 RwLockWriteGuard::unlock_fair(names);
-                if !more {
+                if !step.more {
                     break;
                 }
             }
@@ -90,9 +90,9 @@ pub fn reconcile<E>(
     }
     loop {
         let mut names = table.write();
-        let more = (names.dead != 0 || names.compaction.is_some()) && names.compact_slice(BATCH);
+        let step = (names.dead != 0 || names.compaction.is_some()).then(|| names.compact_slice(BATCH));
         RwLockWriteGuard::unlock_fair(names);
-        if !more {
+        if !step.is_some_and(|step| step.more) {
             break;
         }
     }

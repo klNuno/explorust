@@ -1,15 +1,24 @@
 //! The names of one volume in a compact table. Each MFT record number indexes a slot
 //! (parent record, name index with flags); per name, `meta` holds the noisy bit and recency, so a
 //! query reads only sequential arrays until its best hits are known; the names live once, folded (`fold`, each
-//! name after a `\n`), with compact case marks for reconstructing the original names. A prefix
-//! query is one pass over the name starts, a substring query one `memmem` of the query over the
-//! folded arena; an offset maps back to its name through `starts` (sorted, binary search).
+//! name after a `\n`), with compact case marks for reconstructing the original names. Published
+//! volumes seal the folded bytes into independent compressed blocks, keeping logical offsets and
+//! row order for the prefix and substring scans.
 
 use crate::fold;
-use memchr::memmem;
+use memchr::{memmem, memrchr_iter};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashSet};
 use std::ops::Range;
+use std::path::Path;
+
+mod arena;
+use arena::Arena;
+mod names;
+use names::{Chunk, Decoder, Names, Needle, Substrings};
+mod halves;
+use halves::{Halves, HalvesRef};
+type Offsets = Halves<false>;
 
 mod case;
 mod meta;
@@ -50,16 +59,27 @@ struct Compaction {
     kept: usize,
     next: usize,
     bytes: usize,
+    packed: Option<Names>,
+    order: scoped::RecordOrder,
+}
+
+#[must_use = "keep the step alive until after releasing the volume write lock"]
+pub struct CompactionStep {
+    pub more: bool,
+    _retired: Option<Names>,
 }
 
 #[derive(Default)]
 pub struct Table {
     slots: Slots,
     case: case::Case,
-    fold: Vec<u8>,
+    fold: Names,
     /// Prefixes ever inserted; keeping deleted ones only allows an unnecessary scan.
     prefixes: Vec<u64>,
-    starts: Vec<u32>,
+    substrings: Option<Substrings>,
+    starts: Offsets,
+    /// First folded byte of each name, so common prefixes don't fault in the full arena.
+    initials: Arena<u8>,
     recs: Records,
     meta: Metadata,
     live: usize,
@@ -78,6 +98,9 @@ pub struct Table {
     aliases: BTreeMap<u32, Vec<scoped::Alias>>,
     initial_link_changes: HashSet<u32>,
     arena_revision: u64,
+    tree_revision: u64,
+    /// Prefix that can be visited in MFT order without changing the order of name rows.
+    ordered_names: usize,
     /// A journal change may have introduced a name in any directory until its links are read.
     pending_links: HashSet<u32>,
     /// Files pruned since the last `take_pruned_files`: a hard link of theirs may sit outside
@@ -149,7 +172,7 @@ fn reserve_append<T>(vec: &mut Vec<T>, count: usize, compact: bool) {
 
 impl Table {
     pub fn new() -> Table {
-        Table { fold: vec![SEP], id: TABLES.fetch_add(1, std::sync::atomic::Ordering::Relaxed), ..Default::default() }
+        Table { fold: Names::with_separator(false), id: TABLES.fetch_add(1, std::sync::atomic::Ordering::Relaxed), ..Default::default() }
     }
 
     pub fn id(&self) -> u64 {
@@ -254,18 +277,60 @@ impl Table {
         self.live == 0
     }
 
-    /// Heap bytes for the table's main arenas, including overflow payloads.
+    /// Allocated bytes for the table's main arenas, including overflow payloads.
     pub fn bytes(&self) -> usize {
         self.arena_bytes().into_iter().map(|(_, bytes)| bytes).sum()
     }
 
-    fn arena_bytes(&self) -> [(&'static str, usize); 7] {
+    /// Put the large columns in private scratch files, leaving any failed column on the heap.
+    pub fn back_arenas(&mut self, directory: &Path) -> std::io::Result<()> {
+        self.fold.back(directory)?;
+        self.slots.back(directory)?;
+        self.starts.back(directory)?;
+        self.meta.words.back(directory)?;
+        self.recs.back(directory)?;
+        self.case.marks.back(directory)?;
+        if let Some(substrings) = &mut self.substrings {
+            substrings.back(directory)?;
+        }
+        self.initials.back(directory)
+    }
+
+    pub fn mapped_bytes(&self) -> usize {
+        self.fold.mapped_bytes() + self.slots.mapped_bytes() + self.starts.mapped_bytes()
+            + self.meta.words.mapped_bytes() + self.recs.mapped_bytes() + self.case.marks.mapped_bytes()
+            + self.initials.mapped_bytes()
+            + self.substrings.as_ref().map_or(0, Substrings::mapped_bytes)
+    }
+
+    pub fn compress_names(&mut self) {
+        let was_packed = self.fold.packed;
+        if self.compaction.is_none() && let Some(substrings) = self.fold.pack(&self.starts) {
+            self.substrings = Some(substrings);
+        }
+        if self.fold.packed && !was_packed {
+            let record = self.recs.reader();
+            let mut order = scoped::RecordOrder::default();
+            for row in 0..self.starts.len() {
+                if !order.push(row, record(row)) {
+                    break;
+                }
+            }
+            self.ordered_names = order.end;
+        }
+    }
+
+    fn arena_bytes(&self) -> [(&'static str, usize); 10] {
+        let compacted = self.compaction.as_ref().and_then(|cursor| cursor.packed.as_ref());
         [
             ("slots", self.slots.bytes()),
             ("case", self.case.bytes()),
-            ("fold", self.fold.capacity()),
+            ("fold", self.fold.bytes() + compacted.map_or(0, Names::bytes)),
+            ("name_blocks", self.fold.block_bytes() + compacted.map_or(0, Names::block_bytes)),
             ("prefixes", self.prefixes.capacity() * size_of::<u64>()),
-            ("starts", self.starts.capacity() * size_of::<u32>()),
+            ("substrings", self.substrings.as_ref().map_or(0, Substrings::bytes)),
+            ("starts", self.starts.bytes()),
+            ("initials", self.initials.capacity()),
             ("recs", self.recs.bytes()),
             ("meta", self.meta.bytes()),
         ]
@@ -275,17 +340,19 @@ impl Table {
         self.compact_growth = true;
         self.slots.shrink_to_fit();
         self.case.marks.shrink_to_fit();
-        self.fold.shrink_to_fit();
+        self.fold.shrink();
         self.starts.shrink_to_fit();
+        self.initials.shrink_to_fit();
         self.recs.shrink_to_fit();
         self.meta.words.shrink_to_fit();
     }
 
     fn name_range(&self, i: usize) -> (usize, usize) {
-        let s = self.starts[i] as usize;
+        let s = self.starts.at(i);
         let end = match &self.compaction {
             Some(cursor) if i + 1 == cursor.kept => cursor.bytes,
-            _ => self.starts.get(i + 1).map_or(self.fold.len(), |&n| n as usize),
+            _ if i + 1 < self.starts.len() => self.starts.at(i + 1),
+            _ => self.fold.len(),
         };
         (s, end - 1)
     }
@@ -299,13 +366,31 @@ impl Table {
     }
 
     pub fn name(&self, rec: u32) -> Option<String> {
+        self.name_with(rec, &mut Decoder::default())
+    }
+
+    fn name_with(&self, rec: u32, decoder: &mut Decoder) -> Option<String> {
         let s = self.slots.get(rec as usize)?;
         if s.name == NONE {
             return None;
         }
-        let (a, b) = self.name_range((s.name & IDX) as usize);
-        let f = std::str::from_utf8(&self.fold[a..b]).ok()?;
-        Some(self.case.unfold((s.name & IDX) as usize, f))
+        let row = (s.name & IDX) as usize;
+        let f = std::str::from_utf8(self.folded_at(row, decoder)).ok()?;
+        Some(self.case.unfold(row, f))
+    }
+
+    fn folded_at<'a>(&'a self, row: usize, decoder: &'a mut Decoder) -> &'a [u8] {
+        let (start, end) = self.name_range(row);
+        self.name_storage(row).read(row, start..end, decoder)
+    }
+
+    fn name_storage(&self, row: usize) -> &Names {
+        self.compaction.as_ref().filter(|cursor| row < cursor.kept)
+            .and_then(|cursor| cursor.packed.as_ref()).unwrap_or(&self.fold)
+    }
+
+    fn name_chunk(&self, row: usize, rows: Range<usize>) -> Chunk<'_> {
+        self.name_storage(row).chunk(row, rows)
     }
 
     pub fn is_dir(&self, rec: u32) -> bool {
@@ -383,6 +468,9 @@ impl Table {
             if old.parent == parent && self.name(rec).as_deref() == Some(name) {
                 self.slots.set(r, Slot { name: (old.name & IDX) | flags, ..old });
                 self.meta.set(oi, time, under);
+                if (old.name ^ flags) & DIR != 0 {
+                    self.tree_revision = self.tree_revision.wrapping_add(1);
+                }
                 return;
             }
             self.recs.set(oi, NONE);
@@ -392,24 +480,35 @@ impl Table {
             self.live -= 1;
         }
         let idx = self.starts.len() as u32;
-        reserve_append(&mut self.starts, 1, self.compact_growth);
+        self.fold.before_append(idx as usize, &mut Vec::new());
         let start = self.fold.len();
-        self.starts.push(start as u32);
+        self.starts.push(start, self.compact_growth);
         self.recs.push(rec, self.compact_growth);
         self.meta.push(time, under, self.compact_growth);
-        reserve_append(&mut self.fold, name.len() + 1, self.compact_growth);
-        reserve_append(&mut self.case.marks, 1, self.compact_growth);
+        let tail = &mut self.fold.tail;
+        let tail_start = tail.len();
+        tail.reserve_append(name.len() + 1, self.compact_growth);
+        self.case.marks.reserve_append(1, self.compact_growth);
         self.case.marks.push(0);
-        fold::push_folded(name, &mut self.fold, |at| self.case.mark(idx as usize, name.len(), at));
-        if let [a, b, ..] = self.fold[start..] {
+        tail.resize(tail_start + name.len(), 0);
+        fold::fold_into(name, &mut tail[tail_start..], |at| self.case.mark(idx as usize, name.len(), at));
+        if let Some(substrings) = &mut self.substrings {
+            substrings.record(&tail[tail_start..]);
+        }
+        self.initials.reserve_append(1, self.compact_growth);
+        self.initials.push(tail[tail_start]);
+        if let [a, b, ..] = tail[tail_start..] {
             let (word, bit) = prefix_bit(a, b);
             if self.prefixes.is_empty() {
                 self.prefixes.resize(PREFIX_WORDS, 0);
             }
             self.prefixes[word] |= bit;
         }
-        self.fold.push(SEP);
+        tail.push(SEP);
         self.slots.set(r, Slot { parent, name: idx | flags });
+        if dir || old.name != NONE && old.name & DIR != 0 {
+            self.tree_revision = self.tree_revision.wrapping_add(1);
+        }
         self.live += 1;
     }
 
@@ -422,6 +521,9 @@ impl Table {
             // A deleted file inside a pruned tree is free, not pruned (a lookup then sees the change).
             return;
         }
+        if s.name & DIR != 0 {
+            self.tree_revision = self.tree_revision.wrapping_add(1);
+        }
         self.recs.set((s.name & IDX) as usize, NONE);
         self.case.remove((s.name & IDX) as usize);
         self.meta.clear((s.name & IDX) as usize);
@@ -429,31 +531,39 @@ impl Table {
         self.live -= 1;
     }
 
-    /// Move one batch of names under the journal's write lock. Returns whether work remains.
-    pub fn compact_pending_slice(&mut self) -> bool {
+    /// Move one batch of names. Drop the returned step after releasing the write lock.
+    pub fn compact_pending_slice(&mut self) -> CompactionStep {
         // A busy journal can rename files indefinitely without issuing any deletes. Reclaim
         // the old names in either case, after enough edits to amortize scanning the arena.
         if self.compaction.is_none() && (self.dead < 200_000 || self.dead <= self.live / 8) {
-            return false;
+            return CompactionStep { more: false, _retired: None };
         }
         self.compact_slice(COMPACTION_SLICE)
     }
 
     /// Compact and trim the arenas during the initial scan, before publishing the table.
     pub fn compact(&mut self) {
-        if self.dead != 0 || self.compaction.is_some() {
-            self.compact_slice(usize::MAX);
-            self.shrink();
+        if self.dead == 0 && self.compaction.is_none() {
+            return;
         }
+        // A journal edit can have left a dead row in an already compacted prefix.
+        while self.dead != 0 || self.compaction.is_some() {
+            drop(self.compact_slice(usize::MAX));
+        }
+        self.shrink();
     }
 
-    fn compact_slice(&mut self, names: usize) -> bool {
+    fn compact_slice(&mut self, names: usize) -> CompactionStep {
         self.arena_revision = self.arena_revision.wrapping_add(1);
-        let mut cursor = self.compaction.take().unwrap_or(Compaction {
+        let mut cursor = self.compaction.take().unwrap_or_else(|| Compaction {
             kept: 0,
             next: 0,
-            bytes: usize::from(self.fold.first() == Some(&SEP)),
+            bytes: usize::from(self.fold.packed || self.fold.tail.first() == Some(&SEP)),
+            packed: self.fold.packed.then(|| self.fold.compaction_destination()),
+            order: scoped::RecordOrder::default(),
         });
+        let mut decoder = Decoder::default();
+        let mut scratch = Vec::new();
         let end = cursor.next.saturating_add(names).min(self.starts.len());
         for i in cursor.next..end {
             let rec = self.recs.get(i);
@@ -463,32 +573,51 @@ impl Table {
             }
             let (a, b) = self.name_range(i);
             let base = cursor.bytes;
-            if base != a {
-                self.fold.copy_within(a..=b, base);
+            if let Some(packed) = &mut cursor.packed {
+                cursor.order.push(cursor.kept, rec);
+                packed.before_append(cursor.kept, &mut scratch);
+                let name = self.fold.read(i, a..b + 1, &mut decoder);
+                let end = packed.tail.len();
+                packed.tail.resize(end + name.len(), 0);
+                packed.tail[end..].copy_from_slice(name);
+            } else if base != a {
+                self.fold.tail.copy_within(a..=b, base);
             }
             let slot = self.slots.at(rec as usize);
             self.slots.set(rec as usize, Slot { name: (slot.name & !IDX) | cursor.kept as u32, ..slot });
-            self.starts[cursor.kept] = base as u32;
+            self.starts.set(cursor.kept, base, self.compact_growth);
+            self.initials[cursor.kept] = self.initials[i];
             self.recs.set(cursor.kept, rec);
             self.meta.compact(i, cursor.kept);
             self.case.compact(i, cursor.kept);
             cursor.bytes += b + 1 - a;
             cursor.kept += 1;
+            self.starts.finish_full_group(cursor.kept);
+            self.meta.words.finish_full_group(cursor.kept);
         }
         if end < self.starts.len() {
             cursor.next = end;
             self.compaction = Some(cursor);
-            return true;
+            return CompactionStep { more: true, _retired: None };
         }
         // Keep capacity for future churn. Reallocating live arrays can move an entire arena
         // under the volume lock, even when shrinking.
-        let Compaction { kept, bytes: base, .. } = cursor;
-        self.fold.truncate(base);
+        let Compaction { kept, bytes: base, packed, order, .. } = cursor;
+        let retired = if let Some(packed) = packed {
+            self.ordered_names = order.end;
+            Some(std::mem::replace(&mut self.fold, packed))
+        } else {
+            self.fold.tail.truncate(base);
+            None
+        };
         self.case.marks.truncate(kept);
         self.starts.truncate(kept);
+        self.starts.finish_group(kept);
+        self.initials.truncate(kept);
         self.recs.truncate(kept);
         self.meta.words.truncate(kept);
-        false
+        self.meta.words.finish_group(kept);
+        CompactionStep { more: false, _retired: retired }
     }
 
     /// Sets the inherited noisy bit of every record from its folders and drops the names inside
@@ -501,6 +630,8 @@ impl Table {
                 if slot.name != NONE && self.walk_pruned(r) {
                     if slot.name & DIR == 0 {
                         self.pruned_files.push(r);
+                    } else {
+                        self.tree_revision = self.tree_revision.wrapping_add(1);
                     }
                     let i = (slot.name & IDX) as usize;
                     self.recs.set(i, NONE);
@@ -566,6 +697,7 @@ impl Table {
     /// is missing.
     pub fn path(&self, rec: u32, root: &str) -> Option<String> {
         let mut parts: Vec<String> = Vec::new();
+        let mut decoder = Decoder::default();
         let mut r = rec;
         for _ in 0..256 {
             if r == ROOT {
@@ -582,7 +714,7 @@ impl Table {
             if s.name == NONE {
                 return None;
             }
-            parts.push(self.name(r)?);
+            parts.push(self.name_with(r, &mut decoder)?);
             if s.parent == r {
                 return None;
             }
@@ -591,29 +723,10 @@ impl Table {
         None
     }
 
-    /// The index of the name holding offset `pos`, searching forward from name `from` (matches
-    /// come in order, mostly close together): gallop, then binary search.
-    fn seek(&self, from: usize, end: usize, pos: usize) -> usize {
-        let (mut lo, mut step) = (from, 1usize);
-        let hi = loop {
-            if step >= end - lo {
-                break end;
-            }
-            let hi = lo + step;
-            if self.starts[hi] as usize > pos {
-                break hi;
-            }
-            lo = hi;
-            step *= 2;
-        };
-        lo + self.starts[lo + 1..hi].partition_point(|&s| s as usize <= pos)
-    }
-
     /// The best `max` matches of the folded query `q`, sorted.
     pub fn query(&self, q: &str, max: usize) -> Vec<Found> {
         self.query_where(q, max, None)
     }
-
     /// Query only the descendants of a known scope. A prune root or any ancestor of one has
     /// incomplete coverage. Resolve folder names to record IDs before ranking any matches.
     pub fn query_scope(&self, q: &str, max: usize, root: &str, path: &str) -> Option<Vec<Found>> {
@@ -621,28 +734,10 @@ impl Table {
             return None;
         }
         let path = path.trim_end_matches('\\');
-        let lower_path = path.to_lowercase();
         let scope = if path.eq_ignore_ascii_case(root.trim_end_matches('\\')) {
             ROOT
         } else {
-            let leaf = path.rsplit_once('\\')?.1;
-            let folded = fold::fold(leaf);
-            let mut matching = self.name_indices().into_iter().flatten().filter_map(|i| {
-                let rec = self.recs.get(i);
-                if rec == NONE || !self.is_dir(rec) {
-                    return None;
-                }
-                let (start, end) = self.name_range(i);
-                (&self.fold[start..end] == folded.as_bytes()
-                    && self.path(rec, root).is_some_and(|p| p.to_lowercase() == lower_path)).then_some(rec)
-            });
-            let scope = matching.next()?;
-            // NTFS directories can opt in to case-sensitive lookup. An ambiguous scope needs
-            // the native search provider rather than the first matching MFT record.
-            if matching.next().is_some() {
-                return None;
-            }
-            scope
+            self.scoped_record(root, path)?
         };
         if self.prune_roots.iter().any(|&rec| {
             self.is_dir(rec) && (rec == scope || self.descends_from(rec, scope) || self.descends_from(scope, rec))
@@ -655,18 +750,49 @@ impl Table {
         Some(self.query_where(q, max, Some(scope)))
     }
 
-    fn descends_from(&self, mut rec: u32, ancestor: u32) -> bool {
-        for _ in 0..256 {
-            if rec == ROOT {
-                return false;
+    fn descends_from(&self, rec: u32, ancestor: u32) -> bool {
+        self.ancestry(ancestor)(rec)
+    }
+
+    fn ancestry(&self, ancestor: u32) -> impl Fn(u32) -> bool + '_ {
+        let slot_at = self.slots.reader();
+        move |mut rec| {
+            for _ in 0..256 {
+                if rec == ROOT {
+                    return false;
+                }
+                let Some(slot) = slot_at(rec as usize).filter(|s| s.name != NONE) else { return false };
+                rec = slot.parent;
+                if rec == ancestor {
+                    return true;
+                }
             }
-            let Some(slot) = self.slots.get(rec as usize).filter(|s| s.name != NONE) else { return false };
-            rec = slot.parent;
-            if rec == ancestor {
-                return true;
-            }
+            false
         }
-        false
+    }
+
+    fn scoped_ancestry(&self, ancestor: u32) -> impl Fn(u32) -> (bool, bool) + '_ {
+        let slot_at = self.slots.reader();
+        move |mut parent| {
+            let mut directories_only = true;
+            // The caller already consumed the file's first parent link.
+            for _ in 0..255 {
+                if parent == ROOT {
+                    break;
+                }
+                let Some(slot) = slot_at(parent as usize).filter(|s| s.name != NONE) else {
+                    // A path observed during catch-up can have a missing or non-directory link.
+                    // Do not cache a result that a later file update could change.
+                    return (false, false);
+                };
+                directories_only &= slot.name & DIR != 0;
+                parent = slot.parent;
+                if parent == ancestor {
+                    return (true, directories_only);
+                }
+            }
+            (false, directories_only)
+        }
     }
 
     fn query_where(&self, q: &str, max: usize, scope: Option<u32>) -> Vec<Found> {
@@ -674,7 +800,15 @@ impl Table {
         if q.is_empty() || q.contains(&SEP) || max == 0 {
             return Vec::new();
         }
+        if q.len() > 1 && self.substrings.as_ref().is_some_and(|substrings| !substrings.might_match(q)) {
+            return Vec::new();
+        }
         let mut top = Top::new(max);
+        let starts = self.starts.reader();
+        let records = self.recs.reader();
+        let meta = self.meta.reader();
+        let mut decoder = Decoder::default();
+        let needle = Needle::new(q);
         // Name prefixes: one pass over the name starts, cheaper than memmem when most names match.
         let (q0, tail) = (q[0], &q[1..]);
         let indices = self.name_indices();
@@ -684,15 +818,30 @@ impl Table {
         });
         if prefix_possible {
             for names in &indices {
-                for (i, &st) in (names.start..).zip(&self.starts[names.clone()]) {
-                    let st = st as usize;
-                    if self.fold[st] == q0
-                        && (tail.is_empty() || self.fold.get(st + 1..st + 1 + tail.len()) == Some(tail)) {
-                        let rec = self.recs.get(i);
-                        if rec != NONE && scope.is_none_or(|ancestor| self.descends_from(rec, ancestor)) {
-                            top.offer(meta_key(self.meta.get(i), 0), rec);
+                let mut chunk_start = names.end;
+                let mut might_match = true;
+                // Inserts tend to be recent. Walk backwards so a good cutoff is found early.
+                for offset in memrchr_iter(q0, &self.initials[names.clone()]) {
+                    let i = names.start + offset;
+                    let key = meta_key(meta(i), 0);
+                    if !top.can_offer(key) {
+                        continue;
+                    }
+                    let rec = records(i);
+                    if rec == NONE || scope.is_some_and(|ancestor| !self.descends_from(rec, ancestor)) {
+                        continue;
+                    }
+                    if !tail.is_empty() {
+                        if i < chunk_start {
+                            let chunk = self.name_chunk(i, names.clone());
+                            chunk_start = chunk.rows.start;
+                            might_match = chunk.might_match(&needle);
+                        }
+                        if !might_match || !self.folded_at(i, &mut decoder).starts_with(q) {
+                            continue;
                         }
                     }
+                    top.offer(key, rec);
                 }
             }
         }
@@ -701,24 +850,33 @@ impl Table {
         if !top.full_below((1, Reverse(u64::MAX))) {
             let finder = memmem::Finder::new(q);
             let mut seen = 0usize;
-            'arenas: for names in indices.into_iter().filter(|range| !range.is_empty()) {
-                let mut i = names.start;
-                let mut at = self.starts[i] as usize;
-                let end = self.name_range(names.end - 1).1 + 1;
-                while let Some(p) = finder.find(&self.fold[at..end]) {
-                    let m = at + p;
-                    i = self.seek(i, names.end, m);
-                    let (s, e) = self.name_range(i);
-                    at = e + 1;
-                    let rec = self.recs.get(i);
-                    if m == s || rec == NONE || scope.is_some_and(|ancestor| !self.descends_from(rec, ancestor)) {
+            'arenas: for names in indices {
+                let mut next = names.start;
+                while next < names.end {
+                    let chunk = self.name_chunk(next, next..names.end);
+                    next = chunk.rows.end;
+                    if !chunk.might_match(&needle) {
                         continue;
                     }
-                    let rank = if word_start(self.fold[m - 1]) { 1 } else { 2 };
-                    top.offer(meta_key(self.meta.get(i), rank), rec);
-                    seen += 1;
-                    if scope.is_none() && seen >= INNER_CAP {
-                        break 'arenas;
+                    let mut i = chunk.rows.start;
+                    let base = starts.at(i);
+                    let end = self.name_range(next - 1).1 + 1;
+                    let fold = chunk.read(base..end, &mut decoder);
+                    let mut at = 0;
+                    while let Some(p) = finder.find(&fold[at..]) {
+                        let m = at + p;
+                        i = seek(starts, i, next, base + m);
+                        at = if i + 1 < next { starts.at(i + 1) - base } else { fold.len() };
+                        let rec = records(i);
+                        if m + base == starts.at(i) || rec == NONE || scope.is_some_and(|ancestor| !self.descends_from(rec, ancestor)) {
+                            continue;
+                        }
+                        let rank = if word_start(fold[m - 1]) { 1 } else { 2 };
+                        top.offer(meta_key(meta(i), rank), rec);
+                        seen += 1;
+                        if scope.is_none() && seen >= INNER_CAP {
+                            break 'arenas;
+                        }
                     }
                 }
             }
@@ -800,6 +958,33 @@ mod scope_tests {
 /// Inner matches looked at, at most, per query.
 const INNER_CAP: usize = 60_000;
 
+/// Find which name contains `pos` by galloping forward from the last match, then binary searching.
+#[inline]
+fn seek(starts: HalvesRef<'_, false>, from: usize, end: usize, pos: usize) -> usize {
+    let (mut lo, mut step) = (from, 1usize);
+    let hi = loop {
+        if step >= end - lo {
+            break end;
+        }
+        let hi = lo + step;
+        if starts.at(hi) > pos {
+            break hi;
+        }
+        lo = hi;
+        step *= 2;
+    };
+    let mut end = hi;
+    while lo + 1 < end {
+        let mid = lo + (end - lo) / 2;
+        if starts.at(mid) <= pos {
+            lo = mid;
+        } else {
+            end = mid;
+        }
+    }
+    lo
+}
+
 fn prefix_bit(a: u8, b: u8) -> (usize, u64) {
     let prefix = usize::from(u16::from_be_bytes([a, b]));
     (prefix / 64, 1 << (prefix % 64))
@@ -818,6 +1003,10 @@ struct Top {
 impl Top {
     fn new(max: usize) -> Top {
         Top { heap: std::collections::BinaryHeap::with_capacity(max + 1), max }
+    }
+
+    fn can_offer(&self, k: SortKey) -> bool {
+        self.heap.len() < self.max || self.heap.peek().is_some_and(|&(worst, _)| k <= worst)
     }
 
     fn offer(&mut self, k: SortKey, rec: u32) {
@@ -1089,15 +1278,15 @@ mod tests {
             let name = if i % 2 == 0 { "renamed.txt" } else { "original.txt" };
             t.upsert(16, ROOT, name, false, false, i64::from(i));
         }
-        assert!(t.compact_pending_slice(), "the journal must release the lock before finishing the pass");
-        while t.compact_pending_slice() {}
+        assert!(t.compact_pending_slice().more, "the journal must release the lock before finishing the pass");
+        while t.compact_pending_slice().more {}
         assert_eq!(t.starts.len(), 1);
         let retained_bytes = t.bytes();
         for i in 0..200_010 {
             let name = if i % 2 == 0 { "renamed.txt" } else { "original.txt" };
             t.upsert(16, ROOT, name, false, false, i64::from(i));
         }
-        while t.compact_pending_slice() {}
+        while t.compact_pending_slice().more {}
         assert_eq!(t.starts.len(), 1);
         assert_eq!(t.bytes(), retained_bytes);
         assert_eq!(t.name(16).as_deref(), Some("original.txt"));
@@ -1119,7 +1308,7 @@ mod tests {
         t.remove(30);
         t.remove(33);
         let expected = t.query("final", 10);
-        assert!(t.compact_slice(4));
+        assert!(t.compact_slice(4).more);
         assert_eq!(t.query("final", 10), expected);
         assert_eq!(t.query_scope("final", 10, "D:\\", "D:\\Projects").unwrap(), expected);
         assert!(t.query("stale", 10).is_empty());
@@ -1129,7 +1318,7 @@ mod tests {
         t.remove(35);
         let expected = t.query("final", 10);
         assert_eq!(expected.iter().map(|f| (f.rec, f.modified())).collect::<Vec<_>>(), [(34, 20), (32, 10)]);
-        assert!(!t.compact_slice(3));
+        assert!(!t.compact_slice(3).more);
         assert_eq!(t.query("final", 10), expected);
         assert_eq!(t.dead, 1, "the rename left a dead name in the compacted prefix");
         t.compact();
