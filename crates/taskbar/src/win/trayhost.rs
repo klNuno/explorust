@@ -3,27 +3,24 @@
 //! images, and user input forwarded to each icon's window with its callback message.
 
 use super::log;
+use super::tray_settings::{Registration, Settings};
+use crate::reorder;
 use crate::tray::{self, Change, Event, Icon, Notify, Tray};
-use std::collections::HashMap;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject,
     SelectObject,
 };
-use windows::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, KEY_READ, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegCloseKey, RegEnumKeyExW, RegGetValueW,
-    RegOpenKeyExW,
-};
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, DI_NORMAL, DrawIconEx, GetWindowThreadProcessId, HICON, IsWindow, PostMessageW,
     RegisterWindowMessageW, SendNotifyMessageW, HWND_BROADCAST,
 };
-use windows_core::{PCWSTR, PWSTR, w};
+use windows_core::w;
 
 pub struct TrayHost {
     pub tray: Tray,
-    /// Lower-case exe file name -> IsPromoted, from `HKCU\Control Panel\NotifyIconSettings`.
-    promoted: HashMap<String, bool>,
+    settings: Settings,
+    order: Vec<Registration>,
     logged_raw: bool,
     modify_log: tray::ModifyLog,
     started: std::time::Instant,
@@ -33,11 +30,47 @@ impl TrayHost {
     pub fn new() -> TrayHost {
         TrayHost {
             tray: Tray::default(),
-            promoted: read_promoted(),
+            settings: Settings::new(),
+            order: Vec::new(),
             logged_raw: false,
             modify_log: tray::ModifyLog::default(),
             started: std::time::Instant::now(),
         }
+    }
+
+    pub fn add(&mut self, n: &Notify) -> Change {
+        let promoted = self.settings.register(n, exe_of(HWND(n.hwnd as _)).as_deref());
+        self.tray.apply(n, promoted)
+    }
+
+    pub fn visible(&self) -> Vec<usize> {
+        let mut visible = self.tray.visible();
+        visible.sort_by_cached_key(|i| {
+            let icon = &self.tray.icons[*i];
+            let registration = Registration::icon(icon);
+            (self.order.iter().position(|key| *key == registration).unwrap_or(usize::MAX), self.settings.order(icon))
+        });
+        visible
+    }
+
+    pub fn relocate(&mut self, from: usize, to: Option<usize>) {
+        let mut visible = self.visible();
+        let icon = &mut self.tray.icons[from];
+        if icon.promoted != to.is_some() {
+            if !self.settings.set_promoted(icon, to.is_some()) {
+                log::line("tray: could not save promotion for this notification icon");
+                return;
+            }
+            icon.promoted = to.is_some();
+        }
+        if let Some(slot) = to {
+            reorder::insert_at(&mut visible, from, slot);
+        } else {
+            visible.retain(|&i| i != from);
+        }
+        self.order = visible.iter().map(|&i| Registration::icon(&self.tray.icons[i])).collect();
+        self.settings.save_order(&self.tray.icons, &visible);
+        log::line(&format!("tray icon {:#x}/{} moved to {to:?}", self.tray.icons[from].hwnd, self.tray.icons[from].uid));
     }
 
     /// One `Shell_NotifyIcon` payload: (the call's result for the sender, redraw).
@@ -51,8 +84,18 @@ impl TrayHost {
             log::line(&format!("tray: unreadable payload of {} bytes", data.len()));
             return (false, false);
         };
-        let promoted = self.is_promoted(n.hwnd);
-        let change = self.tray.apply(&n, promoted);
+        let change = if n.msg == tray::NIM_ADD && self.tray.find(&n).is_none() {
+            self.add(&n)
+        } else {
+            self.tray.apply(&n, false)
+        };
+        let promoted = match change {
+            Change::Added(i) | Change::Modified(i) | Change::Done(i) => self.tray.icons[i].promoted,
+            _ => false,
+        };
+        if change == Change::Removed {
+            self.settings.retain(&self.tray.icons);
+        }
         if let Some(skipped) = self.modify_log.admit(&n, change, self.started.elapsed().as_millis() as u64) {
             log_call(&n, change, promoted, data.len(), skipped);
         }
@@ -65,21 +108,16 @@ impl TrayHost {
         (change != Change::Failed, matches!(change, Change::Added(_) | Change::Modified(_) | Change::Removed))
     }
 
-    fn is_promoted(&mut self, hwnd: isize) -> bool {
-        let Some(exe) = exe_of(HWND(hwnd as _)) else { return false };
-        let name = file_name(&exe);
-        if !self.promoted.contains_key(&name) {
-            self.promoted = read_promoted();
-        }
-        self.promoted.get(&name).copied().unwrap_or(false)
-    }
-
     /// Drops icons whose window died without NIM_DELETE; true when one went.
     pub fn prune(&mut self) -> bool {
         // SAFETY: IsWindow only checks a handle.
         let alive = |h: isize| unsafe { IsWindow(Some(HWND(h as _))) }.as_bool();
         self.modify_log.retain(alive);
-        self.tray.retain(alive)
+        let removed = self.tray.retain(alive);
+        if removed {
+            self.settings.retain(&self.tray.icons);
+        }
+        removed
     }
 }
 
@@ -109,40 +147,6 @@ fn exe_of(h: HWND) -> Option<String> {
 
 fn file_name(path: &str) -> String {
     path.rsplit(['\\', '/']).next().unwrap_or(path).to_lowercase()
-}
-
-/// Reads every `NotifyIconSettings` entry: its exe file name and IsPromoted.
-fn read_promoted() -> HashMap<String, bool> {
-    let mut out = HashMap::new();
-    // SAFETY: registry reads into locals; the key is closed before returning.
-    unsafe {
-        let mut key = HKEY::default();
-        if RegOpenKeyExW(HKEY_CURRENT_USER, w!(r"Control Panel\NotifyIconSettings"), Some(0), KEY_READ, &mut key).is_err() {
-            return out;
-        }
-        for i in 0.. {
-            let mut name = [0u16; 64];
-            let mut len = name.len() as u32;
-            if RegEnumKeyExW(key, i, Some(PWSTR(name.as_mut_ptr())), &mut len, None, None, None, None).is_err() {
-                break;
-            }
-            let sub = PCWSTR(name.as_ptr());
-            let mut path = [0u16; 520];
-            let mut plen = (path.len() * 2) as u32;
-            if RegGetValueW(key, sub, w!("ExecutablePath"), RRF_RT_REG_SZ, None, Some(path.as_mut_ptr().cast()), Some(&mut plen)).is_err() {
-                continue;
-            }
-            let n = path.iter().position(|c| *c == 0).unwrap_or(0);
-            let exe = file_name(&String::from_utf16_lossy(&path[..n]));
-            let mut v = 0u32;
-            let mut vlen = 4u32;
-            let promoted = RegGetValueW(key, sub, w!("IsPromoted"), RRF_RT_REG_DWORD, None, Some(&mut v as *mut _ as _), Some(&mut vlen)).is_ok() && v != 0;
-            let e = out.entry(exe).or_insert(false);
-            *e |= promoted;
-        }
-        let _ = RegCloseKey(key);
-    }
-    out
 }
 
 /// Posts the callback messages of `ev` to the icon's window; a click first lets its process take

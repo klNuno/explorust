@@ -19,7 +19,7 @@ use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyS
 use windows::Win32::UI::Shell::{
     FOLDERID_AppsFolder, FOLDERID_UserPinned, GPFIDL_DEFAULT, ILIsParent, IShellItem, IShellItem2, IShellLinkW,
     KF_FLAG_DEFAULT, KF_FLAG_DONT_VERIFY, SHCreateItemFromIDList, SHCreateItemInKnownFolder,
-    SHGetKnownFolderPath, SHGetPathFromIDListEx, SHParseDisplayName, SIGDN_DESKTOPABSOLUTEPARSING,
+    SHGetKnownFolderPath, SHGetNameFromIDList, SHGetPathFromIDListEx, SHParseDisplayName, SIGDN_DESKTOPABSOLUTEPARSING,
     SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY, SLGP_RAWPATH, ShellLink,
 };
 use windows_core::{Interface, PCWSTR, PWSTR};
@@ -123,6 +123,16 @@ pub fn item_from_pidl(pidl: &[u8]) -> Option<IShellItem> {
     }
     // SAFETY: the PIDL buffer is valid and lives for the call.
     unsafe { SHCreateItemFromIDList(pidl.as_ptr().cast()) }.ok()
+}
+
+/// Resolves the pin's namespace identity without opening the shortcut or its target.
+pub fn pin_identity(pidl: &[u8]) -> Option<String> {
+    if !crate::taskband::valid_pidl(pidl) {
+        return None;
+    }
+    // SAFETY: the validated absolute PIDL lives through the call. take frees the name.
+    let name = take(unsafe { SHGetNameFromIDList(pidl.as_ptr().cast(), SIGDN_DESKTOPABSOLUTEPARSING) })?;
+    (!name.is_empty()).then(|| name.to_lowercase())
 }
 
 /// The pins of the taskbar in their order, from the Taskband blob.

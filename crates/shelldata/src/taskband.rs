@@ -5,17 +5,18 @@
 /// The PIDLs of the pins, in the bar's order. Entries that do not parse end the list.
 pub fn pin_pidls(blob: &[u8]) -> Vec<Vec<u8>> {
     let mut out = Vec::new();
-    let mut o = 0usize;
-    while o + 5 <= blob.len() {
-        let n = u32::from_le_bytes([blob[o + 1], blob[o + 2], blob[o + 3], blob[o + 4]]) as usize;
-        let Some(pidl) = blob.get(o + 5..o + 5 + n) else { break };
-        if !valid_pidl(pidl) {
-            break;
-        }
-        out.push(pidl.to_vec());
-        o += 5 + n;
+    let mut rest = blob;
+    while let Some(record) = record(rest) {
+        out.push(record[5..].to_vec());
+        rest = &rest[record.len()..];
     }
     out
+}
+
+fn record(bytes: &[u8]) -> Option<&[u8]> {
+    let len = u32::from_le_bytes(bytes.get(1..5)?.try_into().ok()?) as usize;
+    let entry = bytes.get(..5usize.checked_add(len)?)?;
+    valid_pidl(&entry[5..]).then_some(entry)
 }
 
 /// Whether `p` is a chain of SHITEMIDs ending with the 2-byte zero terminator.
@@ -33,6 +34,10 @@ pub(crate) fn valid_pidl(p: &[u8]) -> bool {
     }
     false
 }
+
+#[path = "taskband_order.rs"]
+mod order;
+pub use order::{align_resolve, permute_favorites, permute_resolve, pin_permutation};
 
 /// File name of the shortcut represented by a filesystem pin.
 pub fn shortcut_name(name: &str) -> Option<&str> {
