@@ -11,10 +11,24 @@ pub struct TaskWin {
     pub flashing: bool,
 }
 
+/// A pin as the grouping sees it: its identity, and the program its shortcut starts.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PinKey {
+    pub key: String,
+    /// Lowercase target path of the pin's shortcut, when it points at a program.
+    pub target: Option<String>,
+}
+
+impl From<&str> for PinKey {
+    fn from(key: &str) -> Self {
+        Self { key: key.to_string(), target: None }
+    }
+}
+
 #[derive(Default)]
 pub struct Model {
-    /// Pin keys in the bar's order.
-    pub pins: Vec<String>,
+    /// Pins in the bar's order.
+    pub pins: Vec<PinKey>,
     /// Windows in first-seen order.
     pub wins: Vec<TaskWin>,
     pub active: Option<Hwnd>,
@@ -108,14 +122,17 @@ impl Model {
 
     pub fn groups(&self) -> Vec<Group> {
         let mut out: Vec<Group> = Vec::new();
-        for (i, key) in self.pins.iter().enumerate() {
-            if out.iter().any(|g| &g.key == key) {
+        for (i, pin) in self.pins.iter().enumerate() {
+            if out.iter().any(|g| g.key == pin.key) {
                 continue;
             }
-            out.push(Group { key: key.clone(), pin: Some(i), wins: Vec::new(), flashing: false });
+            out.push(Group { key: pin.key.clone(), pin: Some(i), wins: Vec::new(), flashing: false });
         }
         for w in &self.wins {
-            let g = match out.iter().position(|g| g.key == w.key) {
+            // A window with no AppUserModelID is keyed by its exe path; Explorer gives it to the
+            // pin whose shortcut starts that exe, whatever AppUserModelID the shortcut carries.
+            let to_pin = |g: &Group| g.pin.is_some_and(|p| self.pins[p].target.as_deref() == Some(w.key.as_str()));
+            let g = match out.iter().position(|g| g.key == w.key).or_else(|| out.iter().position(to_pin)) {
                 Some(i) => &mut out[i],
                 None => {
                     out.push(Group { key: w.key.clone(), pin: None, wins: Vec::new(), flashing: false });
@@ -188,6 +205,39 @@ mod tests {
         assert_eq!(g[2].wins, [10, 13]);
         assert_eq!(g[0].pin, Some(0));
         assert_eq!(g[2].pin, None);
+    }
+
+    #[test]
+    fn a_window_with_no_app_id_joins_the_pin_that_starts_its_exe() {
+        // The pin's shortcut carries an AppUserModelID the app never sets on itself, so its
+        // window is keyed by exe path; Explorer still shows one button.
+        let exe = r"c:\apps\tool\tool.exe";
+        let mut m = Model {
+            pins: vec!["edge".into(), PinKey { key: "vendor.tool".into(), target: Some(exe.into()) }],
+            ..Default::default()
+        };
+        m.upsert(10, exe);
+        m.upsert(11, "vendor.tool");
+        let g = m.groups();
+        assert_eq!(g.iter().map(|g| g.key.as_str()).collect::<Vec<_>>(), ["edge", "vendor.tool"]);
+        assert_eq!(g[1].wins, [10, 11]);
+        assert_eq!(g[1].pin, Some(1));
+    }
+
+    #[test]
+    fn an_exact_pin_key_wins_over_another_pin_with_the_same_target() {
+        let exe = r"c:\apps\tool\tool.exe";
+        let m = {
+            let mut m = Model {
+                pins: vec![PinKey { key: "vendor.tool".into(), target: Some(exe.into()) }, exe.into()],
+                ..Default::default()
+            };
+            m.upsert(10, exe);
+            m
+        };
+        let g = m.groups();
+        assert_eq!(g[0].wins, Vec::<Hwnd>::new());
+        assert_eq!(g[1].wins, [10]);
     }
 
     #[test]

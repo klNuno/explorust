@@ -19,7 +19,7 @@ use super::workarea::WorkArea;
 use super::log;
 use super::notification_state;
 use crate::geom::{self as G, Row};
-use crate::model::{Action, Group, Model};
+use crate::model::{Action, Group, Model, PinKey};
 use crate::pins::{self, Pin};
 use crate::theme::Theme;
 use render::style::{self, Material, Native, Part, WindowStyle};
@@ -720,7 +720,10 @@ impl Bar {
         if changed {
             let mut keys = HashSet::new();
             self.pins.retain(|p| keys.insert(p.key.clone()));
-            self.model.pins = self.pins.iter().map(|p| p.key.clone()).collect();
+            self.model.pins = self.pins.iter().map(|p| PinKey {
+                key: p.key.clone(),
+                target: p.item.as_ref().and_then(|item| item.target.clone()),
+            }).collect();
             // The pointer may still be down over a slot that now shows a different app.
             self.pressed = None;
             self.rebuild();
@@ -1392,9 +1395,9 @@ impl Bar {
                         self.pins.push(Pin {
                             source: None,
                             key: g.key.clone(),
-                            item: Some(PinData { name: item.name, launch: Launch::Pidl(item.pidl), file_explorer: false, icon }),
+                            item: Some(PinData { name: item.name, target: None, launch: Launch::Pidl(item.pidl), file_explorer: false, icon }),
                         });
-                        self.model.pins.push(g.key.clone());
+                        self.model.pins.push(g.key.as_str().into());
                         log::line(&format!("pinned {} (this session; Taskband not written)", g.key));
                     }
                 }

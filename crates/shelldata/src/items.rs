@@ -29,6 +29,8 @@ use std::{collections::HashSet, path::Path};
 pub struct PinItem {
     /// Lowercase AUMID when the item has one, else the shortcut target, else its parsing name.
     pub key: String,
+    /// Lowercase target path of a shortcut pin, which windows without an AUMID group on.
+    pub target: Option<String>,
     pub name: String,
     pub pidl: Vec<u8>,
     pub item: IShellItem,
@@ -132,9 +134,10 @@ pub fn taskbar_pins() -> Vec<PinItem> {
             // SAFETY: `pidl` is a validated, zero-terminated ITEMIDLIST that lives for the call.
             let item2: IShellItem2 = unsafe { SHCreateItemFromIDList(pidl.as_ptr() as *const ITEMIDLIST) }.ok()?;
             let key = item_key(&item2)?;
+            let target = link_target(&item2);
             let name = take(unsafe { item2.GetDisplayName(SIGDN_NORMALDISPLAY) }).unwrap_or_default();
             let item: IShellItem = windows_core::Interface::cast(&item2).ok()?;
-            Some(PinItem { key, name, pidl, item })
+            Some(PinItem { key, target, name, pidl, item })
         })
         .collect()
 }
@@ -196,9 +199,10 @@ fn resolve_pin_inner(mut pidl: Vec<u8>, classify_explorer: bool) -> Option<(PinI
         || (path.is_some() && !Path::new(&key).is_absolute()
             && take(unsafe { item.GetString(&PKEY_Link_TargetParsingPath) })
                 .is_some_and(|target| is_explorer_exe(&target))));
+    let target = link_target(&item);
     let name = take(unsafe { item.GetDisplayName(SIGDN_NORMALDISPLAY) })?;
     let item = windows_core::Interface::cast(&item).ok()?;
-    Some((PinItem { key, name, pidl, item }, explorer))
+    Some((PinItem { key, target, name, pidl, item }, explorer))
 }
 
 fn parse_pidl(path: &str) -> Option<Vec<u8>> {
@@ -225,6 +229,14 @@ pub fn item_key(item: &IShellItem2) -> Option<String> {
             .or_else(|| take(item.GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING)))?;
         Some(s.to_lowercase())
     }
+}
+
+/// The program a shortcut item starts (lowercase absolute path), None for other items.
+pub fn link_target(item: &IShellItem2) -> Option<String> {
+    // SAFETY: a property read on a live shell item.
+    take(unsafe { item.GetString(&PKEY_Link_TargetParsingPath) })
+        .filter(|path| Path::new(path).is_absolute())
+        .map(|path| path.to_lowercase())
 }
 
 /// The raw Taskband `Favorites` value (empty when absent).
