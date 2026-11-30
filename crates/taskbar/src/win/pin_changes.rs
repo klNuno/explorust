@@ -67,7 +67,7 @@ fn apply(request: &Request) -> Option<()> {
                 app?;
                 (items::parse_pidl(&format!(r"shell:AppsFolder\{id}"))?, None)
             } else {
-                let (pidl, shortcut) = pin_links::PendingShortcut::create(app.as_ref(), target.as_deref())?;
+                let (pidl, shortcut) = pin_links::PendingShortcut::create(app.as_ref(), id, target.as_deref())?;
                 (pidl, Some(shortcut))
             };
             let link = pin_links::resolve_link(&pidl)?;
