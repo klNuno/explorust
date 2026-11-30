@@ -115,12 +115,6 @@ pub fn replace_native<T>(
     pins.splice(..0, placeholders(count));
 }
 
-/// Where the record at `source` of the previous snapshot sits in the new one.
-pub fn moved_source(previous: &[Vec<u8>], current: &[Vec<u8>], source: usize) -> Option<usize> {
-    let pidl = previous.get(source)?;
-    current.iter().position(|p| p == pidl)
-}
-
 pub fn placeholders<T>(count: usize) -> Vec<Pin<T>> {
     (0..count)
         .map(|slot| Pin {
@@ -406,17 +400,6 @@ mod tests {
         model.pins.clear();
         Focus::reconcile(&mut focus, &model.groups(), &pins, &[]);
         assert_eq!(focus.as_ref().and_then(|f| f.slot(&model.groups(), &pins, &[])), Some(1));
-    }
-
-    #[test]
-    fn a_dragged_order_follows_its_records_into_the_reloaded_list() {
-        let (a, b, c, d) = (vec![1], vec![2], vec![3], vec![4]);
-        let previous = [a.clone(), b.clone(), c.clone()];
-        let current = [c, a, b, d];
-        let dragged = [2, 0, 1];
-        let moved: Vec<_> = dragged.iter().map(|&s| moved_source(&previous, &current, s)).collect();
-        assert_eq!(moved, [Some(0), Some(1), Some(2)]);
-        assert_eq!(moved_source(&previous, &[vec![9]], 0), None);
     }
 
     #[test]
