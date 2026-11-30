@@ -1,18 +1,19 @@
 //! Each Files window has its own STA for native view calls. The bus thread dispatches jobs.
 
 use super::{frame, gfx, inbox::Inbox, log, shell, ui_language};
+use crate::start_folder::StartFolder;
 use shell::Pidl;
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
 use windows::Win32::Foundation::HWND;
-use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
+use windows::Win32::UI::Shell::ILIsEqual;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub enum Destination {
-    Home,
+    Start(StartFolder),
     Path(String, bool),
     Folder(Pidl),
 }
@@ -25,7 +26,7 @@ pub struct Open {
 }
 
 enum Job {
-    OpenHome(Open),
+    Show(Open),
     Close,
 }
 
@@ -34,6 +35,7 @@ struct Window {
     inbox: Arc<Inbox<Job>>,
     ready: Arc<AtomicBool>,
     folder: Arc<Mutex<Option<String>>>,
+    spare_for: Option<StartFolder>,
 }
 
 struct Sessions {
@@ -69,12 +71,16 @@ impl Windows {
     }
 
     pub fn prewarm(self: &Arc<Self>) {
+        let start = shell::start_folder();
         let mut state = self.sessions.lock().unwrap();
-        if state.closing || state.spare.as_ref().is_some_and(|spare| !spare.inbox.closed()) {
+        if state.closing || state.spare.as_ref().is_some_and(|spare| {
+            spare.spare_for == Some(start) && !spare.inbox.closed()
+        }) {
             return;
         }
+        state.retire_spare();
         let at = state.position();
-        state.spare = self.spawn(at, None);
+        state.spare = self.spawn(at, None, Some(start));
     }
 
     pub fn open(self: &Arc<Self>, request: Open) {
@@ -83,16 +89,20 @@ impl Windows {
             return;
         }
         state.open.retain(|window| !window.inbox.closed());
-        if matches!(request.destination, Destination::Home)
-            && request.position.is_none()
-            && let Some(spare) = state.spare.take_if(|spare| spare.ready.load(Ordering::Acquire))
-            && spare.inbox.send(Job::OpenHome(Open { destination: Destination::Home, ..request }))
-        {
-            state.open.push(spare);
-            return;
+        if let Destination::Start(start) = request.destination {
+            if state.spare.as_ref().is_some_and(|spare| spare.spare_for != Some(start)) {
+                state.retire_spare();
+            }
+            if request.position.is_none()
+                && let Some(spare) = state.spare.take_if(|spare| spare.ready.load(Ordering::Acquire))
+                && spare.inbox.send(Job::Show(Open { destination: Destination::Start(start), ..request }))
+            {
+                state.open.push(spare);
+                return;
+            }
         }
         let at = request.position.unwrap_or_else(|| state.position());
-        if let Some(window) = self.spawn(at, Some(request)) {
+        if let Some(window) = self.spawn(at, Some(request), None) {
             state.open.push(window);
         }
     }
@@ -107,19 +117,18 @@ impl Windows {
     pub fn shutdown(&self) {
         let mut state = self.sessions.lock().unwrap();
         state.closing = true;
-        if let Some(spare) = state.spare.take() {
-            spare.inbox.stop(Job::Close);
-        }
+        state.retire_spare();
         for window in state.open.drain(..) {
             window.inbox.stop(Job::Close);
         }
     }
 
-    fn spawn(self: &Arc<Self>, at: (i32, i32), request: Option<Open>) -> Option<Window> {
+    fn spawn(self: &Arc<Self>, at: (i32, i32), request: Option<Open>, spare_for: Option<StartFolder>) -> Option<Window> {
         let window = Window {
             inbox: Arc::new(Inbox::default()),
             ready: Arc::new(AtomicBool::new(false)),
             folder: Arc::new(Mutex::new(None)),
+            spare_for,
         };
         let worker = window.clone();
         let owner = Arc::downgrade(self);
@@ -135,6 +144,12 @@ impl Windows {
 }
 
 impl Sessions {
+    fn retire_spare(&mut self) {
+        if let Some(spare) = self.spare.take() {
+            spare.inbox.stop(Job::Close);
+        }
+    }
+
     fn position(&mut self) -> (i32, i32) {
         let n = i32::from(self.offset);
         self.offset = (self.offset + 1) % 6;
@@ -163,8 +178,9 @@ fn run(owner: Weak<Windows>, cmd: isize, window: Window, request: Option<Open>, 
     OWNER.with(|slot| *slot.borrow_mut() = owner);
     let start = Instant::now();
     // A blocking provider can only delay its own window.
-    let destination = request.as_ref().map_or(&Destination::Home, |request| &request.destination);
-    let Some((place, selection, label)) = resolve(destination) else { return };
+    let spare = window.spare_for.map(Destination::Start);
+    let Some(destination) = request.as_ref().map(|request| &request.destination).or(spare.as_ref()) else { return };
+    let Some((mut place, selection, label)) = resolve(destination) else { return };
     if window.inbox.closed() {
         return;
     }
@@ -176,7 +192,7 @@ fn run(owner: Weak<Windows>, cmd: isize, window: Window, request: Option<Open>, 
         }
     };
     frame::init(sh, crate::text::for_language(&ui_language()), HWND(cmd as _));
-    let hwnd = match frame::create(&place, at.0, at.1, request.is_none(), window.folder) {
+    let hwnd = match frame::create(&place, at.0, at.1, window.folder) {
         Ok(hwnd) => hwnd,
         Err(error) => {
             log::line(&format!("opening {label:?} failed: {error}"));
@@ -184,23 +200,56 @@ fn run(owner: Weak<Windows>, cmd: isize, window: Window, request: Option<Open>, 
             return;
         }
     };
-    if let Some(request) = request {
-        show(hwnd, &place, selection, &label, &request, false);
-    } else {
-        window.ready.store(true, Ordering::Release);
-        log::line(&format!("Home spare prepared in {:.1} ms", start.elapsed().as_secs_f64() * 1000.0));
+    if let Some(request) = &request {
+        frame::set_opened(hwnd, request.requested);
     }
+    if let Some(item) = selection {
+        frame::select_after(hwnd, item);
+    }
+    let mut pending = request;
+    let mut prepared = false;
     let mut msg = MSG::default();
     loop {
         match jobs.next() {
-            Some(Job::OpenHome(request)) => show(hwnd, &place, None, "Home", &request, true),
+            Some(Job::Show(request)) => {
+                let Some((target, _, _)) = resolve(&request.destination) else { break };
+                // The Shell can consider two ID lists for the same known folder equal even
+                // after redirection. Compare the path the hidden browser actually completed.
+                let target_path = target.item().ok().and_then(|item| shell::fs_path(&item));
+                let prepared_path = frame::location(hwnd).and_then(|(path, _)| path);
+                if prepared_path == target_path && unsafe { ILIsEqual(place.as_ptr(), target.as_ptr()) }.as_bool() {
+                    show(hwnd, &target, &label, &request, true);
+                } else {
+                    if !frame::retarget_spare(hwnd, &target, request.requested) {
+                        break;
+                    }
+                    place = target;
+                    pending = Some(request);
+                    prepared = false;
+                }
+            }
             Some(Job::Close) => break,
             None => {}
+        }
+        if !prepared {
+            match frame::prepare(hwnd) {
+                frame::Preparation::Waiting => {}
+                frame::Preparation::Failed => break,
+                frame::Preparation::Ready => {
+                    prepared = true;
+                    if let Some(request) = pending.take() {
+                        show(hwnd, &place, &label, &request, window.spare_for.is_some());
+                    } else {
+                        window.ready.store(true, Ordering::Release);
+                        log::line(&format!("{label} spare prepared in {:.1} ms", start.elapsed().as_secs_f64() * 1000.0));
+                    }
+                }
+            }
         }
         if unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 <= 0 {
             break;
         }
-        if !frame::middle_click(&msg) && !frame::accelerator(&msg) {
+        if !frame::browser_history(&msg) && !frame::middle_click(&msg) && !frame::accelerator(&msg) {
             unsafe {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
@@ -212,7 +261,15 @@ fn run(owner: Weak<Windows>, cmd: isize, window: Window, request: Option<Open>, 
 
 fn resolve(destination: &Destination) -> Option<(Pidl, Option<Pidl>, String)> {
     match destination {
-        Destination::Home => Some((shell::home()?, None, String::from("Home"))),
+        Destination::Start(start) => {
+            let folder = shell::open_start_folder(*start)?;
+            let label = match start {
+                StartFolder::Home => "Home",
+                StartFolder::ThisPc => "This PC",
+                StartFolder::Downloads => "Downloads",
+            };
+            Some((folder, None, label.into()))
+        }
         Destination::Folder(folder) => Some((folder.clone(), None, folder.display())),
         Destination::Path(path, select) => {
             let item = match Pidl::parse_result(path) {
@@ -229,21 +286,11 @@ fn resolve(destination: &Destination) -> Option<(Pidl, Option<Pidl>, String)> {
     }
 }
 
-fn show(hwnd: HWND, place: &Pidl, selection: Option<Pidl>, label: &str, request: &Open, prepared: bool) {
-    frame::set_opened(hwnd, request.requested);
-    if let Some(item) = selection {
-        frame::select_after(hwnd, item);
-    }
-    let before = request.requested.elapsed().as_secs_f64() * 1000.0;
-    let (show_ms, draw_ms, activate_ms) = frame::show(hwnd);
-    let presented = before + show_ms + draw_ms;
-    let _ = unsafe { DwmFlush() };
-    let composed = request.requested.elapsed().as_secs_f64() * 1000.0;
+fn show(hwnd: HWND, place: &Pidl, label: &str, request: &Open, prepared: bool) {
+    frame::show(hwnd, place);
+    let revealed = request.requested.elapsed().as_secs_f64() * 1000.0;
     let origin = if prepared { "prepared window" } else { "new window" };
     log::line(&format!(
-        "open {label}: first frame presented {presented:.1} ms after the command ({origin}, queued {} ms; \
-         prepare {before:.1}, ShowWindow {show_ms:.1}, draw and Present {draw_ms:.1}), activated after it in \
-         {activate_ms:.1} ms, composed by {composed:.1} ms", request.queued_ms
+        "open {label}: revealed by {revealed:.1} ms after the command ({origin}, queued {} ms)", request.queued_ms
     ));
-    frame::announce(hwnd, place);
 }

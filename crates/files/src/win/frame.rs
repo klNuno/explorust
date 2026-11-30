@@ -11,6 +11,7 @@ use crate::win::details::Pane;
 use crate::win::gfx::{Canvas, Shared};
 use crate::win::shell::{self, Pidl};
 use crate::win::tab::{self, Tab};
+use crate::win::input::{self, BrowserInput};
 use crate::win::{clipboard, log, menus, operations, search, share, shellwindows};
 use render::style::{self, Native, Part, WindowStyle};
 use std::cell::{Cell, RefCell};
@@ -21,7 +22,10 @@ use std::time::Instant;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
 use windows::Win32::Graphics::Dwm::*;
-use windows::Win32::Graphics::Gdi::{BLACK_BRUSH, BeginPaint, ClientToScreen, EndPaint, FillRect, GetStockObject, HBRUSH, HDC, ScreenToClient};
+use windows::Win32::Graphics::Gdi::{
+    BLACK_BRUSH, BeginPaint, ClientToScreen, EndPaint, FillRect, GetStockObject, HBRUSH, HDC,
+    RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow, ScreenToClient,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows::Win32::UI::Controls::{MARGINS, WM_MOUSELEAVE};
@@ -42,6 +46,7 @@ pub const MSG_RELAYOUT: u32 = 0x8000 + 0x123;
 const MSG_BROWSE: u32 = 0x8000 + 0x124;
 /// A middle click on the items view selected what it hit: open it in a tab.
 const MSG_MIDDLE: u32 = 0x8000 + 0x125;
+const MSG_HISTORY: u32 = 0x8000 + 0x12D;
 const TIMER_SEARCH: usize = 2;
 const TIMER_CLIPBOARD_NOTICE: usize = 3;
 const SEARCH_DELAY_MS: u32 = 125;
@@ -71,6 +76,8 @@ pub struct Frame {
     window_active: bool,
     tracking: bool,
     parked: bool,
+    initial_view_themed: bool,
+    initial_navigation_failed: bool,
     /// Client size and DPI of the last layout.
     laid_out: (i32, i32, u32),
     /// When the window was asked for, until its view is ready (logged then).
@@ -85,6 +92,7 @@ pub struct Frame {
 
 struct FrameSlot {
     frame: RefCell<Frame>,
+    navigation_wake: Cell<bool>,
     search_wake: Cell<bool>,
 }
 
@@ -93,6 +101,9 @@ impl FrameSlot {
         let mut frame = self.frame.try_borrow_mut().ok()?;
         let result = f(&mut frame);
         drop(frame);
+        if self.navigation_wake.replace(false) {
+            unsafe { let _ = PostMessageW(Some(hwnd), tab::MSG_NAVIGATION, WPARAM(0), LPARAM(0)); }
+        }
         if self.search_wake.replace(false) {
             unsafe { let _ = PostMessageW(Some(hwnd), search::MSG_RESULTS, WPARAM(0), LPARAM(0)); }
         }
@@ -108,8 +119,7 @@ thread_local! {
     static NAVIGATION: RefCell<Vec<(HWND, usize, tab::Navigation)>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Registers the window class and keeps the shared drawing devices; `cmd` receives the
-/// "new window" requests (Ctrl+N).
+/// Registers the window class and keeps the shared drawing devices and command window.
 pub fn init(sh: Rc<Shared>, s: &'static Strings, cmd: HWND) {
     SHARED.with(|x| *x.borrow_mut() = Some((sh, s)));
     NEW_WINDOW.with(|c| c.set(Some(cmd)));
@@ -191,7 +201,7 @@ fn client(hwnd: HWND) -> RECT {
 }
 
 /// Creates a hidden window on `place`, its view loading; `show` puts it on screen.
-pub fn create(place: &Pidl, x: i32, y: i32, parked: bool, reload_folder: Arc<Mutex<Option<String>>>) -> windows_core::Result<HWND> {
+pub fn create(place: &Pidl, x: i32, y: i32, reload_folder: Arc<Mutex<Option<String>>>) -> windows_core::Result<HWND> {
     let (sh, s) = SHARED.with(|x| x.borrow().clone()).ok_or_else(windows_core::Error::empty)?;
     unsafe {
         let inst = GetModuleHandleW(None)?;
@@ -221,8 +231,7 @@ pub fn create(place: &Pidl, x: i32, y: i32, parked: bool, reload_folder: Arc<Mut
         shell::allow_dark(hwnd);
         let rc = client(hwnd);
         let chrome_height = (L::CHROME_H * k).ceil() as u32;
-        let (width, height) = if parked { (1, 1) } else { (rc.right as u32, chrome_height) };
-        let canvas = match Canvas::new(sh, hwnd, width, height, 96.0 * k) {
+        let canvas = match Canvas::new(sh, hwnd, rc.right as u32, chrome_height, 96.0 * k) {
             Ok(canvas) => canvas,
             Err(error) => {
                 let _ = DestroyWindow(hwnd);
@@ -253,14 +262,18 @@ pub fn create(place: &Pidl, x: i32, y: i32, parked: bool, reload_folder: Arc<Mut
             icons: HashMap::new(),
             window_active: false,
             tracking: false,
-            parked,
+            parked: true,
+            initial_view_themed: false,
+            initial_navigation_failed: false,
             laid_out: (0, 0, 0),
             opened: None,
             sw_cookie: None,
             select: None,
             tear: None,
         };
-        let rc = Rc::new(FrameSlot { frame: RefCell::new(frame), search_wake: Cell::new(false) });
+        let rc = Rc::new(FrameSlot {
+            frame: RefCell::new(frame), navigation_wake: Cell::new(false), search_wake: Cell::new(false),
+        });
         FRAMES.with(|f| f.borrow_mut().push((hwnd, rc.clone())));
         // The frame becomes the whole window except Windows' resize borders.
         let prepared = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)
@@ -278,32 +291,61 @@ pub fn create(place: &Pidl, x: i32, y: i32, parked: bool, reload_folder: Arc<Mut
     }
 }
 
-/// Shows a window made by `create`, draws its first frame and returns when it is presented.
-/// Shows the window without activating it, presents the chrome, then activates it (the view's
-/// focus work runs after the first frame). Returns where the time went: show, draw and Present,
-/// activation (ms).
-pub fn show(hwnd: HWND) -> (f64, f64, f64) {
-    let t = Instant::now();
-    let ms = |t: Instant| t.elapsed().as_secs_f64() * 1000.0;
-    unsafe {
-        let _ = ShowWindow(hwnd, SW_SHOWNA);
-    }
-    let shown = ms(t);
+pub enum Preparation {
+    Waiting,
+    Ready,
+    Failed,
+}
+
+/// Rebuild the initial tab while keeping its prepared frame hidden.
+pub fn retarget_spare(hwnd: HWND, place: &Pidl, requested: Instant) -> bool {
     with(hwnd, |f| {
-        if f.parked {
-            f.parked = false;
-            f.resize_canvas(client(hwnd).right, scale(hwnd));
+        f.parked = true;
+        f.initial_view_themed = false;
+        f.opened = Some(requested);
+        f.tabs.clear();
+        f.icons.clear();
+        f.active = 0;
+        f.add_tab(place).is_ok()
+    }).unwrap_or(false)
+}
+
+/// The first navigation fills the caption, address bar and native items view while hidden.
+pub fn prepare(hwnd: HWND) -> Preparation {
+    with(hwnd, |f| {
+        if f.initial_navigation_failed {
+            return Preparation::Failed;
         }
+        let Some(browser) = f.tab().filter(|tab| tab.history.current().is_some()).map(|tab| tab.browser().id) else {
+            return Preparation::Waiting;
+        };
+        // An initial view notification may have arrived while BrowseToIDList held the frame.
+        if !f.initial_view_themed {
+            f.view_created(browser);
+        }
+        f.parked = false;
         f.window_active = true;
         f.draw();
-    });
-    let drawn = ms(t);
+        Preparation::Ready
+    }).unwrap_or(Preparation::Failed)
+}
+
+/// Paint native children once the HWND is visible to User32, then reveal the composed tree.
+pub fn show(hwnd: HWND, place: &Pidl) {
+    // ShellWindows registration can pump messages. Finish it before exposing the window, so
+    // a taskbar request posted as it appears reaches the Files message loop.
+    let cookie = shellwindows::register(hwnd, place);
     unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOWNA);
+        let _ = RedrawWindow(Some(hwnd), None, None, RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW | RDW_ALLCHILDREN);
+        let _ = DwmFlush();
         cloak(hwnd, false);
         let _ = windows::Win32::System::DataExchange::AddClipboardFormatListener(hwnd);
         let _ = SetForegroundWindow(hwnd);
     }
-    (shown, drawn - shown, ms(t) - drawn)
+    if with(hwnd, |f| f.sw_cookie = cookie).is_none() && let Some(cookie) = cookie {
+        shellwindows::revoke(cookie);
+    }
 }
 
 fn cloak(hwnd: HWND, hide: bool) {
@@ -311,13 +353,6 @@ fn cloak(hwnd: HWND, hide: bool) {
     if let Err(error) = unsafe { DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, (&value as *const i32).cast(), 4) } {
         log::line(&format!("Files window {:#x}, cloak {hide}: {error}", hwnd.0 as usize));
     }
-}
-
-/// Puts `hwnd` in the shell's window list, showing `place`.
-pub fn announce(hwnd: HWND, place: &Pidl) {
-    // Outside the frame's borrow: the cross-process call can let callers in.
-    let cookie = shellwindows::register(hwnd, place);
-    with(hwnd, |f| f.sw_cookie = cookie);
 }
 
 /// Selects `item` (absolute) once the active tab shows its folder.
@@ -400,11 +435,33 @@ pub fn clear_thread() {
     let all: Vec<HWND> = FRAMES.with(|f| f.borrow().iter().map(|(h, _)| *h).collect());
     for h in all {
         unsafe {
-            let _ = SendMessageW(h, WM_CLOSE, None, None);
+            let _ = ShowWindow(h, SW_HIDE);
+            // DWM gets the intact window for its hide transition, before the browser drops its view.
+            let _ = DwmFlush();
+            let _ = DestroyWindow(h);
         }
     }
     SHARED.with(|shared| shared.borrow_mut().take());
     shellwindows::clear_thread();
+}
+
+/// Intercept queued input before native browser children consume it. Sent app commands can also
+/// reach the frame directly, via DefWindowProc's parent forwarding.
+pub fn browser_history(msg: &MSG) -> bool {
+    let Some(action) = input::browser_history(msg.message, msg.wParam, msg.lParam) else { return false };
+    let root = unsafe { GetAncestor(msg.hwnd, GA_ROOT) };
+    if find(root).is_none() {
+        return false;
+    }
+    post_history(root, action);
+    true
+}
+
+fn post_history(hwnd: HWND, action: BrowserInput) {
+    if let BrowserInput::Navigate(direction) = action {
+        let forward = usize::from(direction == Move::Forward);
+        unsafe { let _ = PostMessageW(Some(hwnd), MSG_HISTORY, WPARAM(forward), LPARAM(0)); }
+    }
 }
 
 /// Keys of the message loop: Explorer's shortcuts, then the view's own accelerators (F2,
@@ -664,9 +721,7 @@ impl Frame {
             return;
         }
         self.laid_out = now;
-        if !self.parked {
-            self.resize_canvas(r.right, k);
-        }
+        self.resize_canvas(r.right, k);
         let details = self.detail_rect();
         if let Some(pane) = self.details.as_mut() {
             if let Err(error) = pane.place(details, k) {
@@ -788,6 +843,7 @@ impl Frame {
             },
             Hit::Close => unsafe {
                 let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                return;
             },
             Hit::None | Hit::Caption => {}
         }
@@ -928,6 +984,7 @@ impl Frame {
             VK_UP if alt => Some(Hit::Up),
             VK_BACK if !ctrl && !alt && crate::edit::backspace_navigates(in_edit, items.is_some()) => Some(Hit::Back),
             VK_F5 => Some(Hit::Refresh),
+            VK_F4 if alt => Some(Hit::Close),
             VK_F4 if !alt => Some(Hit::Address),
             VK_L if ctrl => Some(Hit::Address),
             VK_D if alt => Some(Hit::Address),
@@ -943,9 +1000,11 @@ impl Frame {
         }
         if vk == VK_TAB && ctrl {
             let n = self.tabs.len();
-            let next = if key_down(VK_SHIFT) { (self.active + n - 1) % n } else { (self.active + 1) % n };
-            self.switch(next);
-            self.draw();
+            if n > 1 {
+                let next = if key_down(VK_SHIFT) { (self.active + n - 1) % n } else { (self.active + 1) % n };
+                self.switch(next);
+                self.draw();
+            }
             return Accelerator::Handled;
         }
         if vk == VK_N && ctrl && !key_down(VK_SHIFT) {
@@ -1245,6 +1304,18 @@ impl Frame {
         self.draw();
     }
 
+    fn drain_navigation(&mut self) {
+        loop {
+            let event = NAVIGATION.with(|pending| {
+                let mut pending = pending.borrow_mut();
+                let index = pending.iter().position(|(window, _, _)| *window == self.hwnd)?;
+                Some(pending.remove(index))
+            });
+            let Some((_, browser, event)) = event else { break };
+            self.navigation_event(browser, event);
+        }
+    }
+
     fn navigation_event(&mut self, browser: usize, event: tab::Navigation) {
         let Some(index) = self.tabs.iter().position(|t| t.folder_browser(browser)) else { return };
         let id = self.tabs[index].id;
@@ -1264,6 +1335,9 @@ impl Frame {
                 self.navigated(id, place);
             }
             tab::Navigation::Failed(target) => {
+                if self.parked && index == self.active && !self.view_ready() {
+                    self.initial_navigation_failed = true;
+                }
                 log::line(&format!("tab {id}: navigation failed for {:?} (ExplorerBrowser event)", target.map(|p| p.display())));
             }
         }
@@ -1303,6 +1377,9 @@ impl Frame {
         let Some((tab, browser)) = self.tabs.iter().find_map(|tab| Some((tab, tab.source(id)?))) else { return };
         if let Some(root) = browser.window() {
             shell::dark_children(root);
+            if self.parked && tab.id == self.tabs[self.active].id {
+                self.initial_view_themed = true;
+            }
         }
         if let Some(view) = browser.shell_view() {
             menu::hook_with_clipboard(&view, context_clipboard);
@@ -1331,6 +1408,10 @@ fn track(hwnd: HWND, nonclient: bool) {
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if let Some(action) = input::browser_history(msg, wp, lp) {
+        post_history(hwnd, action);
+        return LRESULT(1);
+    }
     unsafe {
         match msg {
             WM_NCCALCSIZE if wp.0 != 0 => {
@@ -1529,6 +1610,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 LRESULT(0)
             }
             WM_ACTIVATE => {
+                if !IsWindowVisible(hwnd).as_bool() {
+                    return DefWindowProcW(hwnd, msg, wp, lp);
+                }
                 let cookie = with(hwnd, |f| {
                     f.window_active = (wp.0 & 0xffff) != 0;
                     f.draw();
@@ -1574,13 +1658,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 LRESULT(0)
             }
             tab::MSG_NAVIGATION => {
-                let event = NAVIGATION.with(|pending| {
-                    let mut pending = pending.borrow_mut();
-                    let index = pending.iter().position(|(window, _, _)| *window == hwnd)?;
-                    Some(pending.remove(index))
-                });
-                if let Some((_, browser, event)) = event {
-                    with(hwnd, |f| f.navigation_event(browser, event));
+                if let Some(slot) = find(hwnd) && slot.with(hwnd, Frame::drain_navigation).is_none() {
+                    slot.navigation_wake.set(true);
                 }
                 LRESULT(0)
             }
@@ -1638,13 +1717,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 });
                 LRESULT(0)
             }
-            WM_CLOSE => {
-                with(hwnd, |f| {
-                    f.operations.take();
-                    f.search_worker.take();
-                    f.tabs.clear();
-                });
-                let _ = DestroyWindow(hwnd);
+            WM_CLOSE | WM_SYSCOMMAND
+                if msg == WM_CLOSE || wp.0 & 0xfff0 == SC_CLOSE as usize => {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+                PostQuitMessage(0);
                 LRESULT(0)
             }
             WM_DESTROY => {
@@ -1654,6 +1730,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 if let Some(Some(c)) = with(hwnd, |f| {
                     f.operations.take();
                     f.search_worker.take();
+                    f.tabs.clear();
                     f.reload_folder.lock().unwrap().take();
                     f.sw_cookie.take()
                 }) {
@@ -1683,6 +1760,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             MSG_MIDDLE => {
                 with(hwnd, |f| f.middle_open());
+                LRESULT(0)
+            }
+            MSG_HISTORY => {
+                with(hwnd, |f| f.act(if wp.0 == 0 { Hit::Back } else { Hit::Forward }));
                 LRESULT(0)
             }
             _ => DefWindowProcW(hwnd, msg, wp, lp),

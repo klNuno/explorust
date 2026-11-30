@@ -125,6 +125,10 @@ pub struct Cache {
 }
 
 impl Cache {
+    pub fn back_arenas(&self, names: &mut Table) -> io::Result<()> {
+        names.back_arenas(self.file.parent().expect("cache file has a directory"))
+    }
+
     pub fn for_volume(device: &HSTRING, letter: char) -> Option<Self> {
         let dir = DIRECTORY.get()?;
         let device = device.to_string_lossy();

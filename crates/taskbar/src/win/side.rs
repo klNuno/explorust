@@ -79,7 +79,7 @@ impl Side {
         let mut tray = TrayHost::new();
         let logo = context::Logo::new(hwnd);
         if let Some(logo) = &logo {
-            let _ = tray.tray.apply(&logo.registration(hwnd), false);
+            let _ = tray.add(&logo.registration(hwnd));
             log::line("explorust tray icon registered in the overflow");
         } else {
             log::line("explorust tray icon could not be loaded");
@@ -117,7 +117,7 @@ impl Side {
 
     /// Recomputes the layout for the clock's width and the promoted icons.
     pub fn relayout(&mut self, width: f32, clock_right: f32, clock_w: f32) {
-        let icons = self.tray.tray.visible().len();
+        let icons = self.tray.visible().len();
         let chevron = !self.tray.tray.overflow().is_empty();
         let l = Layout::new(width, clock_right, clock_w, icons, chevron, self.glyphs().len());
         if l != self.layout {
@@ -131,7 +131,7 @@ impl Side {
 
     /// Icon handles of the promoted icons, left to right.
     pub fn visible_hicons(&self) -> Vec<isize> {
-        self.tray.tray.visible().iter().map(|&i| self.tray.tray.icons[i].hicon).collect()
+        self.tray.visible().iter().map(|&i| self.tray.tray.icons[i].hicon).collect()
     }
 
     pub fn all_hicons(&self) -> Vec<isize> {
@@ -182,9 +182,9 @@ impl Side {
         a
     }
 
-    fn icon_at(&self, hit: Option<Hit>) -> Option<usize> {
+    pub fn icon_at(&self, hit: Option<Hit>) -> Option<usize> {
         match hit {
-            Some(Hit::Icon(i)) => self.tray.tray.visible().get(i).copied(),
+            Some(Hit::Icon(i)) => self.tray.visible().get(i).copied(),
             _ => None,
         }
     }
@@ -265,6 +265,11 @@ impl Side {
         hit.is_some()
     }
 
+    pub fn hold_icon(&mut self, hit: Option<Hit>) {
+        self.leave_tip();
+        self.pressed = hit;
+    }
+
     /// A button came up on the right side: the click's action.
     pub fn on_up(&mut self, hit: Option<Hit>, right_button: bool, cx: &Ctx) -> Asks {
         let mut a = Asks { redraw: true, ..Default::default() };
@@ -310,9 +315,16 @@ impl Side {
         if self.flyout_closed.is_some_and(|t| t.elapsed().as_millis() < 300) {
             return;
         }
+        self.open_flyout(cx, true);
+    }
+
+    pub fn open_flyout(&mut self, cx: &Ctx, activate: bool) {
+        if self.flyout.is_some() {
+            return;
+        }
         let icons = self.tray.tray.overflow();
-        let Some((a, b)) = self.layout.chevron else { return };
-        let anchor = cx.screen_x((a + b) / 2.0);
+        let x = self.layout.chevron.map_or(self.layout.left() - crate::right::TRAY_SLOT / 2.0, |(a, b)| (a + b) / 2.0);
+        let anchor = cx.screen_x(x);
         self.flyout = Flyout::open(icons.clone(), anchor, cx.bar_rect().top, cx.scale, cx.theme);
         let Some(f) = self.flyout.as_mut() else {
             log::line("flyout: not created");
@@ -328,8 +340,8 @@ impl Side {
         f.draw(cx.theme, &hicons);
         // SAFETY: shows and activates our flyout; the click on the bar gave us the foreground right.
         let fg = unsafe {
-            let _ = ShowWindow(f.popup.hwnd, SW_SHOW);
-            SetForegroundWindow(f.popup.hwnd).as_bool()
+            let _ = ShowWindow(f.popup.hwnd, if activate { SW_SHOW } else { windows::Win32::UI::WindowsAndMessaging::SW_SHOWNOACTIVATE });
+            activate && SetForegroundWindow(f.popup.hwnd).as_bool()
         };
         let mut r = RECT::default();
         // SAFETY: reads our own window's rect.

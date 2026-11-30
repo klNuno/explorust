@@ -4,11 +4,13 @@
 
 use std::{collections::HashSet, ffi::c_void};
 use std::sync::{Arc, Mutex};
+use crate::start_folder::StartFolder;
 use windows::Win32::Foundation::{E_ABORT, E_INVALIDARG, HWND, LPARAM, POINTL};
 use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree, IDataObject};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Ole::{DROPEFFECT_COPY, DROPEFFECT_MOVE, DROPEFFECT_NONE, IDropTarget};
+use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::System::SystemServices::{MK_CONTROL, MK_SHIFT, SFGAO_BROWSABLE, SFGAO_FOLDER, SFGAO_LINK};
 use windows::Win32::UI::Controls::SetWindowTheme;
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
@@ -173,6 +175,40 @@ pub fn crumbs(item: &IShellItem) -> Vec<(String, Pidl)> {
 /// The Home folder of Windows 11, else This PC.
 pub fn home() -> Option<Pidl> {
     Pidl::parse("shell:::{f874310e-b6b7-47dc-bc84-b9e6b38f5903}").or_else(|| Pidl::parse("shell:MyComputerFolder"))
+}
+
+/// This PC (`::{20D04FE0-3AEA-1069-A2D8-08002B30309D}`).
+pub fn this_pc() -> Option<Pidl> {
+    Pidl::parse("shell:MyComputerFolder")
+}
+
+pub fn start_folder() -> StartFolder {
+    let mut value = 0u32;
+    let mut size = size_of::<u32>() as u32;
+    let result = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced"),
+            w!("LaunchTo"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&mut value as *mut u32).cast()),
+            Some(&mut size),
+        )
+    };
+    StartFolder::from_launch_to(result.is_ok().then_some(value))
+}
+
+pub fn open_start_folder(folder: StartFolder) -> Option<Pidl> {
+    match folder {
+        StartFolder::Home => home(),
+        StartFolder::ThisPc => this_pc(),
+        // The known-folder ID list keeps the same Shell identity after redirection. Parse the
+        // current path to bind this view and its display name to the actual folder.
+        StartFolder::Downloads => unsafe { SHGetKnownFolderPath(&FOLDERID_Downloads, KF_FLAG_DEFAULT, None) }
+            .ok().map(take_str).and_then(|path| Pidl::parse(&path))
+            .or_else(home),
+    }
 }
 
 pub fn data_object(items: &[Pidl]) -> Result<IDataObject> {

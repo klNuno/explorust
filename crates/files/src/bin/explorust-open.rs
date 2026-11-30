@@ -1,7 +1,7 @@
 //! explorust-open.exe [path]: hands a folder to the resident File Explorer of explorust
 //! (`explorust.files`) through `WM_COPYDATA` and exits 0. When no explorust answers, it starts
-//! nothing and exits 1. No path opens the current directory. Explorer's `/select,<path>` opens the
-//! item's folder with it selected.
+//! nothing and exits 1. No path opens the configured starting folder. Explorer's `/select,<path>`
+//! opens the item's folder with it selected.
 //!
 //! `--register-folder-handler` points the per-user open and explore verbs of folders, directories
 //! and drives at this exe (the shell then starts it for Run, desktop double-clicks and apps that
@@ -42,7 +42,10 @@ mod win {
 
     pub fn send(args: &[String]) -> i32 {
         let (path, select) = handler::parse_args(args);
-        let path = resolve(&path.unwrap_or_else(|| ".".into()));
+        let Some(path) = path else {
+            return i32::from(!bus::post(bus::Command::FilesOpen, 0));
+        };
+        let path = resolve(&path);
         let Some(target) = bus::target(bus::Owner::Files) else { return 1 };
         let payload = files::handover::encode(&path);
         let cds = COPYDATASTRUCT {
