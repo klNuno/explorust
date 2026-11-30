@@ -1,26 +1,30 @@
-use super::{NONE, reserve_append};
+use super::{Arena, NONE};
+use std::io;
+use std::path::Path;
 
 const MAX_PACKED: u64 = 0xFF_FFFE;
 
 /// Reverse lookups need three bytes on most volumes. A higher record number widens
 /// this column once so even unusually sparse MFTs retain the complete record number.
 pub(super) enum Records {
-    Packed(Vec<[u8; 3]>),
-    Wide(Vec<u32>),
+    Packed(Arena<[u8; 3]>),
+    Wide(Arena<u32>),
 }
 
 impl Default for Records {
     fn default() -> Self {
-        Self::Packed(Vec::new())
+        Self::Packed(Arena::default())
     }
 }
 
 impl Records {
     pub fn cover(&mut self, highest: u64) {
-        if highest > MAX_PACKED && let Self::Packed(records) = self {
+        if highest > MAX_PACKED
+            && let Self::Packed(records) = self
+        {
             let mut wide = Vec::with_capacity(records.len() + 1);
             wide.extend(records.iter().copied().map(decode));
-            *self = Self::Wide(wide);
+            *self = Self::Wide(records.with_backing(wide));
         }
     }
 
@@ -28,6 +32,20 @@ impl Records {
         match self {
             Self::Packed(records) => decode(records[i]),
             Self::Wide(records) => records[i],
+        }
+    }
+
+    pub fn reader(&self) -> impl Fn(usize) -> u32 + '_ {
+        let (packed, wide): (&[[u8; 3]], &[u32]) = match self {
+            Self::Packed(records) => (records, &[]),
+            Self::Wide(records) => (&[], records),
+        };
+        move |i| {
+            if wide.is_empty() {
+                decode(packed[i])
+            } else {
+                wide[i]
+            }
         }
     }
 
@@ -42,11 +60,11 @@ impl Records {
         self.cover(u64::from(rec));
         match self {
             Self::Packed(records) => {
-                reserve_append(records, 1, compact);
+                records.reserve_append(1, compact);
                 records.push(encode(rec));
             }
             Self::Wide(records) => {
-                reserve_append(records, 1, compact);
+                records.reserve_append(1, compact);
                 records.push(rec);
             }
         }
@@ -56,6 +74,20 @@ impl Records {
         match self {
             Self::Packed(records) => records.capacity() * size_of::<[u8; 3]>(),
             Self::Wide(records) => records.capacity() * size_of::<u32>(),
+        }
+    }
+
+    pub fn mapped_bytes(&self) -> usize {
+        match self {
+            Self::Packed(records) => records.mapped_bytes(),
+            Self::Wide(records) => records.mapped_bytes(),
+        }
+    }
+
+    pub fn back(&mut self, directory: &Path) -> io::Result<()> {
+        match self {
+            Self::Packed(records) => records.back(directory),
+            Self::Wide(records) => records.back(directory),
         }
     }
 

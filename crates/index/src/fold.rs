@@ -27,14 +27,19 @@ pub fn upper(c: char) -> char {
 }
 
 /// Appends the folded `s` to `out`; `changed` gets the offset in `s` of each lowered character.
-pub fn push_folded(s: &str, out: &mut Vec<u8>, mut changed: impl FnMut(usize)) {
+pub fn push_folded(s: &str, out: &mut Vec<u8>, changed: impl FnMut(usize)) {
+    let start = out.len();
+    out.resize(start + s.len(), 0);
+    fold_into(s, &mut out[start..], changed);
+}
+
+pub(crate) fn fold_into(s: &str, out: &mut [u8], mut changed: impl FnMut(usize)) {
     for (i, c) in s.char_indices() {
         let l = lower(c);
         if l != c {
             changed(i);
         }
-        let mut b = [0u8; 4];
-        out.extend_from_slice(l.encode_utf8(&mut b).as_bytes());
+        l.encode_utf8(&mut out[i..]);
     }
 }
 

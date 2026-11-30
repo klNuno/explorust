@@ -34,7 +34,7 @@ mod tests {
     fn files_frame_uses_the_explorer_pin_and_activates_from_another_app() {
         let pid = 10;
         let mut model = Model::default();
-        model.pins.push(EXPLORER_ID.to_lowercase());
+        model.pins.push(EXPLORER_ID.to_lowercase().as_str().into());
         if classify(FILES_FRAME_CLASS, pid, pid) == Some(Kind::Files) {
             model.upsert(42, EXPLORER_KEY);
         }
