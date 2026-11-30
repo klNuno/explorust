@@ -1,14 +1,13 @@
-//! The hover thumbnail flyout above a task button: one card per window of the group with its
-//! app icon, title and close button over a live DWM thumbnail (`DwmRegisterThumbnail`). It never
-//! takes the activation; the bar drives its timers and clicks.
+//! The non-activating window chooser above a task button. The bar drives its timers and clicks.
 
 use crate::theme::Theme;
-use crate::thumbs::{self as T, Layout};
+use crate::thumbs::{self as T, Layout, R};
+use crate::volume::Wheel;
 use render::text::{Align, Text};
 use render::{Surface, rgba};
-use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
-use windows::Win32::Graphics::Direct2D::{D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_ROUNDED_RECT, ID2D1Bitmap1};
+use windows::Win32::Graphics::Direct2D::{D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_ROUNDED_RECT, ID2D1Bitmap1};
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
     IDWriteTextFormat,
@@ -18,6 +17,7 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmQueryThumbnailSourceSize, DwmRegisterThumbnail,
     DwmSetWindowAttribute, DwmUnregisterThumbnail, DwmUpdateThumbnailProperties,
 };
+use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_core::{Result, w};
@@ -28,6 +28,8 @@ pub struct ThumbFlyout {
     pub slot: usize,
     pub wins: Vec<HWND>,
     pub hover: Option<(usize, bool)>,
+    pub middle_press: Option<usize>,
+    wheel: Wheel,
     surface: Surface,
     text: Text,
     title_fmt: IDWriteTextFormat,
@@ -87,6 +89,24 @@ impl ThumbFlyout {
     pub fn open(slot: usize, wins: Vec<HWND>, icon: Option<shelldata::Image>, anchor_x: i32, bar_top: i32, scale: f32, theme: &Theme) -> Result<ThumbFlyout> {
         // SAFETY: window creation, DWM thumbnails and drawing on this thread's own windows.
         unsafe {
+            let monitor = MonitorFromPoint(POINT { x: anchor_x, y: bar_top }, MONITOR_DEFAULTTONEAREST);
+            let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+            GetMonitorInfoW(monitor, &mut info).ok()?;
+            let work = info.rcWork;
+            let margin = (T::ABOVE_BAR * scale).round() as i32;
+            let left = work.left + margin;
+            let right = work.right - margin;
+            let bottom = work.bottom.min(bar_top - margin);
+            let available = ((right - left) as f32 / scale, (bottom - work.top) as f32 / scale);
+            if available.0 < T::CARD_MIN_W || available.1 < T::TITLE_H + 2.0 * T::GAP {
+                return Err(windows_core::Error::from_hresult(windows::Win32::Foundation::E_INVALIDARG));
+            }
+            let text = Text::new()?;
+            let title_fmt = text.format("Segoe UI Variable Text", 12.0, DWRITE_FONT_WEIGHT_NORMAL, Align::Leading)?;
+            let _ = title_fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            let trim = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 };
+            let _ = title_fmt.SetTrimming(&trim, None);
+            let glyph_fmt = text.format("Segoe Fluent Icons", 10.0, DWRITE_FONT_WEIGHT_NORMAL, Align::Center)?;
             let inst = GetModuleHandleW(None)?;
             let ex = WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP | WS_EX_NOACTIVATE;
             let hwnd = CreateWindowExW(ex, super::popup::CLASS, w!(""), WS_POPUP, 0, 0, 1, 1, None, None, Some(inst.into()), None)?;
@@ -100,26 +120,24 @@ impl ThumbFlyout {
                 thumbs.push(id);
                 sizes.push((sz.cx as f32, sz.cy as f32));
             }
-            let layout = T::layout(&sizes);
+            let layout = T::layout(&sizes, available);
+            if layout.cards.iter().all(|c| c.thumb.is_none()) {
+                unregister(&mut thumbs);
+            }
             let (w, h) = ((layout.w * scale).round() as i32, (layout.h * scale).round() as i32);
-            let mut work = RECT::default();
-            let _ = SystemParametersInfoW(SPI_GETWORKAREA, 0, Some(&mut work as *mut _ as _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
-            let x = T::place_x(anchor_x as f32, w as f32, (work.left + 12) as f32, (work.right - 12) as f32) as i32;
-            let y = bar_top - h - (T::ABOVE_BAR * scale) as i32;
+            let x = T::place_x(anchor_x as f32, w as f32, left as f32, right as f32) as i32;
+            let y = bottom - h;
             let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE);
             render::backdrop::apply(hwnd, render::backdrop::Backdrop::Acrylic { tint_abgr: theme.tint_abgr });
             let round = DWMWCP_ROUND.0;
             let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &round as *const _ as _, 4);
-            let surface = Surface::new(hwnd, w as u32, h as u32)?;
-            let text = Text::new()?;
-            let title_fmt = text.format("Segoe UI Variable Text", 12.0, DWRITE_FONT_WEIGHT_NORMAL, Align::Leading)?;
-            let _ = title_fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-            let trim = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 };
-            let _ = title_fmt.SetTrimming(&trim, None);
-            let glyph_fmt = text.format("Segoe Fluent Icons", 10.0, DWRITE_FONT_WEIGHT_NORMAL, Align::Center)?;
+            let surface = Surface::new(hwnd, w as u32, h as u32).inspect_err(|_| {
+                unregister(&mut thumbs);
+                let _ = DestroyWindow(hwnd);
+            })?;
             let icon = icon.and_then(|i| surface.bitmap(i.width, i.height, &i.to_premultiplied_bgra()).ok());
             let titles = wins.iter().map(|h| title_of(*h)).collect();
-            let f = ThumbFlyout { hwnd, slot, wins, hover: None, surface, text, title_fmt, glyph_fmt, titles, icon, thumbs, layout, scale, peeking: false };
+            let f = ThumbFlyout { hwnd, slot, wins, hover: None, middle_press: None, wheel: Wheel::default(), surface, text, title_fmt, glyph_fmt, titles, icon, thumbs, layout, scale, peeking: false };
             f.place_thumbs();
             f.draw(theme);
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -134,7 +152,7 @@ impl ThumbFlyout {
             if *id == 0 {
                 continue;
             }
-            let r = c.thumb;
+            let Some(r) = c.thumb else { continue };
             let props = DWM_THUMBNAIL_PROPERTIES {
                 dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY | DWM_TNP_SOURCECLIENTAREAONLY,
                 rcDestination: RECT { left: px(r.x), top: px(r.y), right: px(r.x + r.w), bottom: px(r.y + r.h) },
@@ -151,6 +169,26 @@ impl ThumbFlyout {
     /// The card and close button under a client point in px.
     pub fn hit(&self, x_px: i32, y_px: i32) -> Option<(usize, bool)> {
         T::hit(&self.layout, x_px as f32 / self.scale, y_px as f32 / self.scale)
+    }
+
+    pub fn scroll_at(&self, x_px: i32, y_px: i32) -> Option<isize> {
+        self.layout.scroll_at(x_px as f32 / self.scale, y_px as f32 / self.scale)
+    }
+
+    pub fn scroll_wheel(&mut self, delta: i16, theme: &Theme) -> bool {
+        let step = -self.wheel.push(delta);
+        self.scroll(step as isize, theme)
+    }
+
+    pub fn scroll(&mut self, step: isize, theme: &Theme) -> bool {
+        if !self.layout.scroll(step) {
+            return false;
+        }
+        self.middle_press = None;
+        self.end_peek();
+        self.hover = None;
+        self.draw(theme);
+        true
     }
 
     pub fn peek(&mut self) {
@@ -180,7 +218,8 @@ impl ThumbFlyout {
             let ctx = &s.ctx;
             ctx.SetTransform(&Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: 0.0, M32: 0.0 });
             let ink = s.brush(rgba(fg.0, fg.1, fg.2, fg.3));
-            for (i, c) in self.layout.cards.iter().enumerate() {
+            for (row, c) in self.layout.cards.iter().enumerate() {
+                let i = self.layout.first + row;
                 let hovered = self.hover.map(|h| h.0) == Some(i);
                 if hovered {
                     if let Ok(b) = s.brush(rgba(card_hover.0, card_hover.1, card_hover.2, card_hover.3)) {
@@ -202,7 +241,7 @@ impl ThumbFlyout {
                     let wt: Vec<u16> = title.encode_utf16().collect();
                     if let Ok(l) = self.text.factory.CreateTextLayout(&wt, &self.title_fmt, (text_right - text_x).max(1.0), t.h) {
                         let top = t.y + (t.h - 16.0) / 2.0;
-                        ctx.DrawTextLayout(Vector2 { X: text_x, Y: top }, &l, b, Default::default());
+                        ctx.DrawTextLayout(Vector2 { X: text_x, Y: top }, &l, b, D2D1_DRAW_TEXT_OPTIONS_CLIP);
                     }
                 }
                 if hovered {
@@ -214,31 +253,44 @@ impl ThumbFlyout {
                             ctx.FillRoundedRectangle(&rr, &b);
                         }
                     }
-                    let gb = if on_close { s.brush(rgba(255, 255, 255, 1.0)) } else { s.brush(rgba(fg.0, fg.1, fg.2, fg.3)) };
-                    if let Ok(b) = gb {
-                        let wt: Vec<u16> = "\u{E8BB}".encode_utf16().collect();
-                        if let Ok(l) = self.text.factory.CreateTextLayout(&wt, &self.glyph_fmt, cr.w, cr.h) {
-                            ctx.DrawTextLayout(Vector2 { X: cr.x, Y: cr.y + (cr.h - 13.0) / 2.0 }, &l, &b, Default::default());
-                        }
-                    }
+                    self.draw_glyph(cr, 0xE8BB, if on_close { (255, 255, 255, 1.0) } else { fg });
+                }
+            }
+            if let Some([up, down]) = self.layout.scroll_buttons {
+                for (rect, glyph, step) in [(up, 0xE70E, -1), (down, 0xE70D, 1)] {
+                    let alpha = if self.layout.can_scroll(step) { fg.3 } else { fg.3 * 0.35 };
+                    self.draw_glyph(rect, glyph, (fg.0, fg.1, fg.2, alpha));
                 }
             }
         }
         let _ = s.end();
+    }
+
+    fn draw_glyph(&self, rect: R, glyph: u16, (r, g, b, a): (u8, u8, u8, f32)) {
+        let Ok(brush) = self.surface.brush(rgba(r, g, b, a)) else { return };
+        // SAFETY: the caller draws into this surface between BeginDraw and EndDraw.
+        unsafe {
+            if let Ok(l) = self.text.factory.CreateTextLayout(&[glyph], &self.glyph_fmt, rect.w, rect.h) {
+                self.surface.ctx.DrawTextLayout(
+                    Vector2 { X: rect.x, Y: rect.y + (rect.h - 13.0) / 2.0 }, &l, &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                );
+            }
+        }
+    }
+}
+
+fn unregister(thumbs: &mut Vec<isize>) {
+    for id in thumbs.drain(..).filter(|id| *id != 0) {
+        // SAFETY: each id is a thumbnail registered on our window.
+        let _ = unsafe { DwmUnregisterThumbnail(id) };
     }
 }
 
 impl Drop for ThumbFlyout {
     fn drop(&mut self) {
         self.end_peek();
-        // SAFETY: thumbnails and the window this flyout owns.
-        unsafe {
-            for id in self.thumbs.drain(..) {
-                if id != 0 {
-                    let _ = DwmUnregisterThumbnail(id);
-                }
-            }
-            let _ = DestroyWindow(self.hwnd);
-        }
+        unregister(&mut self.thumbs);
+        // SAFETY: the window this flyout owns.
+        let _ = unsafe { DestroyWindow(self.hwnd) };
     }
 }
