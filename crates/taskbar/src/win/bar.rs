@@ -706,6 +706,7 @@ impl Bar {
         for update in updates {
             match update {
                 Update::Slots(pidls) => {
+                    self.center_drag.remap(self.native_pins.pidls(), &pidls);
                     pins::replace_native(&mut self.pins, &mut self.focus, self.native_pins.pidls(), pidls.len());
                     self.pin_order = super::pin_order::PinOrder::new(pidls.clone());
                     self.native_pins.replace(pidls);
@@ -735,7 +736,15 @@ impl Bar {
         }
         if changed {
             let native = &self.native_pins;
-            self.pins.retain(|p| !p.source.is_some_and(|source| native.hides(source, &p.key)));
+            self.pins.retain(|p| {
+                // A session unpin of File Explorer covers every shortcut that merges into its group.
+                let key = if p.item.as_ref().is_some_and(|item| item.file_explorer) {
+                    crate::task_windows::EXPLORER_KEY
+                } else {
+                    p.key.as_str()
+                };
+                !p.source.is_some_and(|source| native.hides(source, key))
+            });
             self.model.pins = pins::model_keys(
                 &mut self.pins,
                 self.focus.as_mut(),

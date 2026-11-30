@@ -32,6 +32,16 @@ fn id<T>(group: &Group, pins: &[Pin<T>]) -> GroupId {
 }
 
 impl CenterDrag {
+    /// Keeps the dragged order on the same native records when Favorites is read again.
+    pub(super) fn remap(&mut self, previous: &[Vec<u8>], current: &[Vec<u8>]) {
+        self.order.retain_mut(|id| match id {
+            GroupId::Pin(source) => crate::pins::moved_source(previous, current, *source)
+                .map(|moved| *source = moved)
+                .is_some(),
+            GroupId::App(_) => true,
+        });
+    }
+
     pub(super) fn arrange<T>(&self, groups: &mut [Group], pins: &[Pin<T>]) {
         if self.order.is_empty() {
             return;

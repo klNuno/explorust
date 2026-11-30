@@ -15,6 +15,7 @@ pub enum Focus {
     ReloadingApp {
         key: Option<String>,
         pidl: Option<Vec<u8>>,
+        win: Option<Hwnd>,
     },
 }
 
@@ -35,7 +36,7 @@ impl Focus {
         let (key, win) = match self {
             Self::Start => return Some(0),
             Self::App { key, win, .. } => (Some(key), *win),
-            Self::ReloadingApp { key, .. } => (key.as_ref(), None),
+            Self::ReloadingApp { key, win, .. } => (key.as_ref(), *win),
         };
         groups
             .iter()
@@ -99,7 +100,7 @@ pub fn replace_native<T>(
     if let Some(Focus::App {
         key,
         source: Some(source),
-        ..
+        win,
     }) = focus
     {
         // The incoming list can reuse the same slot for a different app.
@@ -107,10 +108,17 @@ pub fn replace_native<T>(
         *focus = Some(Focus::ReloadingApp {
             key,
             pidl: previous.get(*source).cloned(),
+            win: *win,
         });
     }
     pins.retain(|pin| pin.source.is_none());
     pins.splice(..0, placeholders(count));
+}
+
+/// Where the record at `source` of the previous snapshot sits in the new one.
+pub fn moved_source(previous: &[Vec<u8>], current: &[Vec<u8>], source: usize) -> Option<usize> {
+    let pidl = previous.get(source)?;
+    current.iter().position(|p| p == pidl)
 }
 
 pub fn placeholders<T>(count: usize) -> Vec<Pin<T>> {
@@ -379,6 +387,36 @@ mod tests {
             target: Some(r"c:\apps\tool\tool.exe".into()),
         }];
         assert_eq!(focus.slot(&model.groups(), &pins, &[]), Some(1));
+    }
+
+    #[test]
+    fn removing_a_native_pin_keeps_focus_on_the_window_it_grouped() {
+        let previous = [vec![1]];
+        let mut pins = placeholders(1);
+        let mut model = Model::default();
+        model.upsert(10, r"c:\apps\tool\tool.exe");
+        assert!(resolve(&mut pins, 0, Some(("vendor.tool".into(), ()))));
+        model.pins = vec![crate::model::PinKey {
+            key: "vendor.tool".into(),
+            target: Some(r"c:\apps\tool\tool.exe".into()),
+        }];
+        let mut focus = Some(Focus::at(1, &model.groups(), &pins));
+
+        replace_native(&mut pins, &mut focus, &previous, 0);
+        model.pins.clear();
+        Focus::reconcile(&mut focus, &model.groups(), &pins, &[]);
+        assert_eq!(focus.as_ref().and_then(|f| f.slot(&model.groups(), &pins, &[])), Some(1));
+    }
+
+    #[test]
+    fn a_dragged_order_follows_its_records_into_the_reloaded_list() {
+        let (a, b, c, d) = (vec![1], vec![2], vec![3], vec![4]);
+        let previous = [a.clone(), b.clone(), c.clone()];
+        let current = [c, a, b, d];
+        let dragged = [2, 0, 1];
+        let moved: Vec<_> = dragged.iter().map(|&s| moved_source(&previous, &current, s)).collect();
+        assert_eq!(moved, [Some(0), Some(1), Some(2)]);
+        assert_eq!(moved_source(&previous, &[vec![9]], 0), None);
     }
 
     #[test]
