@@ -1,4 +1,6 @@
-use crate::model::{Group, Hwnd};
+use crate::model::{Group, Hwnd, PinKey};
+use crate::task_windows::EXPLORER_KEY;
+use std::collections::HashSet;
 
 pub struct Pin<T> {
     pub source: Option<usize>,
@@ -65,6 +67,32 @@ pub fn resolve<T>(pins: &mut Vec<Pin<T>>, slot: usize, item: Option<(String, T)>
     true
 }
 
+pub fn model_keys<T>(
+    pins: &mut Vec<Pin<T>>,
+    mut focus: Option<&mut Focus>,
+    is_explorer: impl Fn(&T) -> bool,
+    target: impl Fn(&T) -> Option<String>,
+) -> Vec<PinKey> {
+    let mut keys = HashSet::new();
+    pins.retain_mut(|pin| {
+        if pin.key != EXPLORER_KEY && pin.item.as_ref().is_some_and(&is_explorer) {
+            pin.key = EXPLORER_KEY.to_owned();
+        }
+        let keep = keys.insert(pin.key.clone());
+        if !keep
+            && let Some(Focus::App { key, source, .. }) = focus.as_deref_mut()
+            && source.is_some()
+            && *source == pin.source
+        {
+            // The selected source is disappearing. Follow its group to the surviving pin.
+            key.clone_from(&pin.key);
+            *source = None;
+        }
+        keep
+    });
+    pins.iter().map(|p| PinKey { key: p.key.clone(), target: p.item.as_ref().and_then(&target) }).collect()
+}
+
 #[derive(Clone, Copy)]
 pub enum Read {
     Shortcut,
@@ -105,6 +133,71 @@ impl Reads {
 mod tests {
     use super::*;
     use crate::model::Model;
+
+    #[test]
+    fn explorer_shortcut_and_files_share_one_group() {
+        let mut pins = placeholders(1);
+        let mut model = Model::default();
+        model.upsert(42, EXPLORER_KEY);
+        resolve(&mut pins, 0, Some((r"c:\windows\explorer.exe".into(), true)));
+
+        model.pins = model_keys(&mut pins, None, |explorer| *explorer, |_| None);
+        let groups = model.groups();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(model.click(&groups[0], false), crate::model::Action::Activate(42));
+    }
+
+    #[test]
+    fn late_explorer_identity_merges_with_the_files_group() {
+        let mut pins = placeholders(2);
+        let mut model = Model::default();
+        model.upsert(42, EXPLORER_KEY);
+        resolve(&mut pins, 0, Some((r"c:\links\open files.lnk".into(), false)));
+        resolve(&mut pins, 1, Some((EXPLORER_KEY.into(), true)));
+        model.pins = model_keys(&mut pins, None, |explorer| *explorer, |_| None);
+        let mut focus = Focus::at(1, &model.groups(), &pins);
+
+        pins[0].item = Some(true);
+        model.pins = model_keys(&mut pins, Some(&mut focus), |explorer| *explorer, |_| None);
+        let groups = model.groups();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(pins[0].source, Some(0));
+        assert_eq!(focus.slot(&groups, &pins), Some(1));
+        assert_eq!(model.click(&groups[0], false), crate::model::Action::Activate(42));
+    }
+
+    #[test]
+    fn focus_follows_a_selected_explorer_alias_to_the_surviving_pin() {
+        let mut pins = placeholders(2);
+        let mut model = Model::default();
+        model.upsert(42, EXPLORER_KEY);
+        resolve(&mut pins, 0, Some((EXPLORER_KEY.into(), true)));
+        resolve(&mut pins, 1, Some((r"c:\links\open files.lnk".into(), false)));
+        model.pins = model_keys(&mut pins, None, |explorer| *explorer, |_| None);
+        let mut focus = Focus::at(2, &model.groups(), &pins);
+
+        pins[1].item = Some(true);
+        model.pins = model_keys(&mut pins, Some(&mut focus), |explorer| *explorer, |_| None);
+        let groups = model.groups();
+        assert_eq!(pins[0].source, Some(0));
+        let slot = focus.slot(&groups, &pins);
+        assert_eq!(slot, Some(1));
+        assert_eq!(model.click(&groups[slot.unwrap() - 1], false), crate::model::Action::Activate(42));
+    }
+
+    #[test]
+    fn focus_follows_a_selected_placeholder_resolving_to_explorer() {
+        let mut pins = placeholders(2);
+        let mut model = Model::default();
+        resolve(&mut pins, 0, Some((EXPLORER_KEY.into(), true)));
+        model.pins = model_keys(&mut pins, None, |explorer| *explorer, |_| None);
+        let mut focus = Focus::at(2, &model.groups(), &pins);
+
+        resolve(&mut pins, 1, Some((r"c:\windows\explorer.exe".into(), true)));
+        model.pins = model_keys(&mut pins, Some(&mut focus), |explorer| *explorer, |_| None);
+        assert_eq!(pins[0].source, Some(0));
+        assert_eq!(focus.slot(&model.groups(), &pins), Some(1));
+    }
 
     #[test]
     fn removing_a_placeholder_keeps_focus_on_the_same_running_app() {

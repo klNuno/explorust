@@ -19,6 +19,8 @@ mod pins;
 pub mod right;
 pub mod settings;
 pub mod taskband;
+#[cfg(any(windows, test))]
+mod task_windows;
 pub mod theme;
 pub mod thumbs;
 pub mod tray;

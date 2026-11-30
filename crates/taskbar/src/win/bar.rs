@@ -3,7 +3,7 @@
 //! that can send messages back to our windows (activation, capture, the work area broadcast)
 //! are queued as effects and run once the state is released.
 
-use super::actions::{self, Launch};
+use super::actions::{self, Launch, LaunchClick};
 use super::embedded::{self, Embedded};
 use super::pin_worker::{self, PinData, Update};
 use super::scene::{RightView, Scene, Slot};
@@ -19,13 +19,13 @@ use super::workarea::WorkArea;
 use super::log;
 use super::notification_state;
 use crate::geom::{self as G, Row};
-use crate::model::{Action, Group, Model, PinKey};
+use crate::model::{Action, Group, Model};
 use crate::pins::{self, Pin};
 use crate::theme::Theme;
 use render::style::{self, Material, Native, Part, WindowStyle};
 use shelldata::items;
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::time::Instant;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::{
@@ -86,7 +86,7 @@ thread_local! {
 enum Effect {
     Activate(HWND),
     Minimize(HWND),
-    Launch(Launch),
+    Launch(Launch, Option<LaunchClick>),
     Post(bus::Command),
     Capture(bool),
     CaptureWindow(HWND),
@@ -315,16 +315,18 @@ fn create(class: &HSTRING) -> windows_core::Result<()> {
         let mut task_lookup = task_lookup::Lookup::start(hwnd)
             .map_err(|e| windows_core::Error::new(E_FAIL, format!("task identity worker: {e}")))?;
         let mut hooks = Vec::new();
-        for (a, b, flags) in [
-            (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, WINEVENT_SKIPOWNPROCESS),
-            (EVENT_MINIMIZESTART, EVENT_MINIMIZEEND, WINEVENT_SKIPOWNPROCESS),
-            (EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE, 0),
-            (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, 0),
-            (EVENT_OBJECT_PARENTCHANGE, EVENT_OBJECT_PARENTCHANGE, 0),
-            (EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE, WINEVENT_SKIPOWNPROCESS),
-            (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED, WINEVENT_SKIPOWNPROCESS),
+        // Own-process events are filtered in on_winevent: the Files frame and embedded
+        // children need them, the shell's other windows do not.
+        for (a, b) in [
+            (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
+            (EVENT_MINIMIZESTART, EVENT_MINIMIZEEND),
+            (EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE),
+            (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
+            (EVENT_OBJECT_PARENTCHANGE, EVENT_OBJECT_PARENTCHANGE),
+            (EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE),
+            (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
         ] {
-            let h = SetWinEventHook(a, b, None, Some(on_winevent), 0, 0, WINEVENT_OUTOFCONTEXT | flags);
+            let h = SetWinEventHook(a, b, None, Some(on_winevent), 0, 0, WINEVENT_OUTOFCONTEXT);
             if !h.is_invalid() {
                 hooks.push(h);
             }
@@ -468,7 +470,7 @@ fn run_effect(e: Effect) {
             log::line(&format!("minimize {:?}", h.0));
             actions::minimize(h);
         }
-        Effect::Launch(l) => actions::launch(l),
+        Effect::Launch(launch, click) => actions::launch_with_click(launch, click),
         Effect::Post(c) => {
             let ok = bus::post(c, 0);
             log::line(&format!("bus {c:?}: {}", if ok { "posted" } else { "no owner" }));
@@ -573,13 +575,9 @@ unsafe extern "system" fn on_winevent(_: HWINEVENTHOOK, event: u32, hwnd: HWND, 
     if event == EVENT_OBJECT_LOCATIONCHANGE && hwnd != unsafe { GetForegroundWindow() } {
         return;
     }
-    if matches!(event, EVENT_OBJECT_SHOW | EVENT_OBJECT_HIDE | EVENT_OBJECT_LOCATIONCHANGE) {
-        let mut pid = 0;
-        // SAFETY: writes to a local. These hooks also cover our own embedded windows.
-        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
-        if pid == std::process::id() {
-            return;
-        }
+    // The Files frame is in our process and needs the same lifecycle events as other apps.
+    if tasks::is_internal(hwnd) {
+        return;
     }
     // SAFETY: posts to our own window; handled in order with the shell hook messages.
     let _ = unsafe { PostMessageW(Some(bar), WM_APP_EVENT, WPARAM(hwnd.0 as usize), LPARAM(event as isize)) };
@@ -719,6 +717,7 @@ impl Bar {
                 Update::FileExplorer(slot) => {
                     if let Some(item) = self.pins.iter_mut().find(|pin| pin.source == Some(slot))
                         .and_then(|pin| pin.item.as_mut()) {
+                        changed |= !item.file_explorer;
                         item.file_explorer = true;
                     }
                 }
@@ -732,12 +731,12 @@ impl Bar {
             }
         }
         if changed {
-            let mut keys = HashSet::new();
-            self.pins.retain(|p| keys.insert(p.key.clone()));
-            self.model.pins = self.pins.iter().map(|p| PinKey {
-                key: p.key.clone(),
-                target: p.item.as_ref().and_then(|item| item.target.clone()),
-            }).collect();
+            self.model.pins = pins::model_keys(
+                &mut self.pins,
+                self.focus.as_mut(),
+                |item| item.file_explorer,
+                |item| item.target.clone(),
+            );
             // The pointer may still be down over a slot that now shows a different app.
             self.pressed = None;
             self.rebuild();
@@ -1050,33 +1049,42 @@ impl Bar {
             self.effects.push(Effect::Post(bus::Command::StartToggle));
             return;
         }
-        let Some(g) = self.groups.get(i - 1).cloned() else { return };
+        let Some(g) = self.groups.get(i - 1) else { return };
         let pin = g.pin.and_then(|p| self.pins[p].item.as_ref());
         if g.pin.is_some() && pin.is_none() {
             return;
         }
-        let action = self.model.click(&g, new_instance);
-        log::line(&format!("click {} {}: {action:?}", i, g.key));
+        let action = self.model.click(g, new_instance);
+        if action != Action::Launch {
+            log::line(&format!("click {i} {}: {action:?}", g.key));
+        }
         match action {
             Action::Activate(h) => self.effects.push(Effect::Activate(HWND(h as _))),
             Action::Minimize(h) => self.effects.push(Effect::Minimize(HWND(h as _))),
             Action::Launch => {
-                let explorer = g.key == "microsoft.windows.explorer" || g.key.ends_with("\\explorer.exe")
+                let explorer = g.key == crate::task_windows::EXPLORER_KEY || g.key.ends_with("\\explorer.exe")
                     || pin.is_some_and(|pin| pin.file_explorer);
                 if explorer {
                     // Starting explorer.exe would make it the shell: File Explorer is our Files part.
                     self.effects.push(Effect::Post(bus::Command::FilesOpen));
-                } else if let Some(pin) = pin {
-                    self.effects.push(Effect::Launch(pin.launch.clone()));
-                } else if !g.key.contains('\\') {
-                    let id = self.ids.get(&g.key).cloned().unwrap_or_else(|| g.key.clone());
-                    let exe = g.wins.iter().filter_map(|h| self.exes.get(h))
-                        .find_map(|path| crate::model::relaunch_exe(path))
-                        .map(str::to_owned);
-                    self.effects.push(Effect::Launch(Launch::Aumid { id, exe }));
-                } else if let Some(exe) = g.wins.first().and_then(|h| self.exes.get(h)) {
-                    self.effects.push(Effect::Launch(Launch::Path(exe.clone())));
+                } else {
+                    let launch = if let Some(pin) = pin {
+                        pin.launch.clone()
+                    } else if !g.key.contains('\\') {
+                        let id = self.ids.get(&g.key).cloned().unwrap_or_else(|| g.key.clone());
+                        let exe = g.wins.iter().filter_map(|h| self.exes.get(h))
+                            .find_map(|path| crate::model::relaunch_exe(path))
+                            .map(str::to_owned);
+                        Launch::Aumid { id, exe }
+                    } else {
+                        let Some(exe) = g.wins.first().and_then(|h| self.exes.get(h)) else { return };
+                        Launch::Path(exe.clone())
+                    };
+                    let click = LaunchClick { slot: i, key: g.key.clone() };
+                    self.effects.push(Effect::Launch(launch, Some(click)));
                 }
+                G::acknowledge_launch(&mut self.press_v[i]);
+                self.animate();
             }
         }
     }
@@ -1427,7 +1435,7 @@ impl Bar {
             }
             jump::Pick::Recent(n) => {
                 if let Some(path) = recent.get(n) {
-                    self.effects.push(Effect::Launch(Launch::Path(path.clone())));
+                    self.effects.push(Effect::Launch(Launch::Path(path.clone()), None));
                 }
             }
             jump::Pick::Pinned(_) | jump::Pick::Task(_) => {}
