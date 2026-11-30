@@ -32,14 +32,10 @@ fn id<T>(group: &Group, pins: &[Pin<T>]) -> GroupId {
 }
 
 impl CenterDrag {
-    /// Keeps the dragged order on the same native records when Favorites is read again.
-    pub(super) fn remap(&mut self, previous: &[Vec<u8>], current: &[Vec<u8>]) {
-        self.order.retain_mut(|id| match id {
-            GroupId::Pin(source) => crate::pins::moved_source(previous, current, *source)
-                .map(|moved| *source = moved)
-                .is_some(),
-            GroupId::App(_) => true,
-        });
+    /// A fresh Favorites list owns the pin order: a drag saved it there, and a later change
+    /// made elsewhere (Explorer, another pin) must show as it is.
+    pub(super) fn forget_pins(&mut self) {
+        self.order.retain(|id| matches!(id, GroupId::App(_)));
     }
 
     pub(super) fn arrange<T>(&self, groups: &mut [Group], pins: &[Pin<T>]) {
