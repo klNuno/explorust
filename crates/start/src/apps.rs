@@ -30,16 +30,17 @@ pub struct App {
     pub icon: Option<Image>,
     /// Unix seconds the app was installed, when Windows tells.
     pub installed: Option<i64>,
-    can_pin: bool,
+    pub taskbar: Option<TaskbarApp>,
+}
+
+#[derive(PartialEq, Eq)]
+pub struct TaskbarApp {
     shortcut: Option<Shortcut>,
 }
 
-impl App {
-    pub(crate) fn taskbar_pin_state(&self) -> Option<bool> {
-        if !self.can_pin {
-            return None;
-        }
-        TASKBAR_PINS.lock().unwrap().is_pinned(&self.aumid, self.shortcut.as_ref())
+impl TaskbarApp {
+    pub(crate) fn is_pinned(&self, id: &str) -> Option<bool> {
+        TASKBAR_PINS.lock().unwrap().is_pinned(id, self.shortcut.as_ref())
     }
 }
 
@@ -108,9 +109,10 @@ pub fn load(icon_px: i32) -> Option<Vec<App>> {
                 _ => None,
             };
             let icon = item.cast::<IShellItemImageFactory>().ok().and_then(|f| image(&f, icon_px));
-            let can_pin = item2.as_ref().is_some_and(items::app_can_pin);
-            let shortcut = item2.as_ref().filter(|_| can_pin && !aumid.contains('!')).and_then(items::pin_shortcut);
-            out.push(App { name, aumid, icon, installed, can_pin, shortcut });
+            let taskbar = item2.as_ref().filter(|item| items::app_can_pin(item)).map(|item| TaskbarApp {
+                shortcut: (!aumid.contains('!')).then(|| items::pin_shortcut(item)).flatten(),
+            });
+            out.push(App { name, aumid, icon, installed, taskbar });
         }
     }
     out.sort_by_key(|a| model::sort_key(&a.name));

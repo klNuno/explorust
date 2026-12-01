@@ -1,7 +1,7 @@
 //! Start's state and its drawing: Direct2D on the composition swap chain of `render`, DirectWrite
 //! text in Segoe UI Variable, Segoe Fluent Icons glyphs, shell icons as D2D bitmaps.
 
-use crate::{all_apps, apps::App, edit::Edit};
+use crate::{all_apps, apps::{App, TaskbarApp}, edit::Edit};
 use crate::layout::{self as L, Hit, Rect};
 use crate::model::{self, Line};
 use crate::recent::Recent;
@@ -53,6 +53,7 @@ pub struct AppEntry {
     pub aumid: String,
     pub icon: Option<ID2D1Bitmap1>,
     pub installed: Option<i64>,
+    pub taskbar: Option<TaskbarApp>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -225,7 +226,7 @@ impl Start {
         if self.app_icon_px == icon_px && self.apps.len() == apps.len()
             && self.apps.iter().zip(&apps).all(|(old, new)| {
                 old.name == new.name && old.aumid == new.aumid && old.installed == new.installed
-                    && old.icon.is_some() == new.icon.is_some()
+                    && old.icon.is_some() == new.icon.is_some() && old.taskbar == new.taskbar
             })
         {
             return;
@@ -238,6 +239,7 @@ impl Start {
                 name: a.name,
                 aumid: a.aumid,
                 installed: a.installed,
+                taskbar: a.taskbar,
             })
             .collect();
         let names: Vec<&str> = self.apps.iter().map(|a| a.name.as_str()).collect();

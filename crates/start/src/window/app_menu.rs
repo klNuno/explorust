@@ -31,7 +31,7 @@ pub(super) fn show(hit: Hit, x: f32, y: f32) {
         let id = app.aumid.clone();
         let pinned = s.pins.iter().position(|p| p.eq_ignore_ascii_case(&id));
         let all_apps = s.view == View::AllApps;
-        let taskbar_pin_state = all_apps.then(|| app.taskbar_pin_state()).flatten();
+        let taskbar_pin_state = app.taskbar.as_ref().filter(|_| all_apps).and_then(|pin| pin.is_pinned(&id));
         Some((s.hwnd, id, pinned, s.s, all_apps, taskbar_pin_state))
     })
     .flatten() else {

@@ -3,7 +3,7 @@
 use std::{borrow::Borrow, collections::HashMap};
 use std::sync::{LazyLock, Mutex};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Shortcut {
     pub target: String,
     pub arguments: String,
