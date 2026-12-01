@@ -207,8 +207,7 @@ fn editor(c: &Canvas, e: &LineEdit, x0: f32, x1: f32, baseline: f32, hint: &str,
     let f = &c.sh.fonts.ui14;
     c.round(rect(x0, L::BOX_TOP, x1 - x0, L::BOX_H), L::BOX_RADIUS, CONTROL_FOCUS);
     c.fill(rect(x0 + 1.0, L::BOX_TOP + L::BOX_H - 2.0, x1 - x0 - 2.0, 2.0), FOCUS_LINE);
-    let left = x0 + EDIT_PAD;
-    let right = (x1 - trailing - 8.0).max(left + 1.0);
+    let (left, right) = editor_bounds(x0, x1, trailing);
     let s = e.text();
     if s.is_empty() && !hint.is_empty() {
         c.text(f, hint, left, right, baseline, TEXT_DIM);
@@ -233,15 +232,27 @@ fn scroll_for_caret(caret: f32, width: f32) -> f32 {
     (caret - (width - 1.0).max(0.0)).max(0.0)
 }
 
-pub fn address_scroll(c: &Canvas, e: &LineEdit, width: f32) -> f32 {
-    let left = L::ADDR_X + EDIT_PAD;
-    let available = (L::search_left(width) - 16.0 - left).max(1.0);
-    let caret = c.caret_x(&c.sh.fonts.ui14, &e.text(), e.caret_utf16());
-    scroll_for_caret(caret, available)
+fn editor_bounds(x0: f32, x1: f32, trailing: f32) -> (f32, f32) {
+    let left = x0 + EDIT_PAD;
+    (left, (x1 - trailing - 8.0).max(left + 1.0))
 }
 
-pub fn address_hit(c: &Canvas, e: &LineEdit, scroll: f32, x: f32) -> usize {
-    c.hit_text(&c.sh.fonts.ui14, &e.text(), x - (L::ADDR_X + EDIT_PAD) + scroll)
+pub fn address_hit(c: &Canvas, e: &LineEdit, width: f32, scroll: Option<f32>, x: f32, drag: bool) -> (usize, f32, bool) {
+    let (left, right) = editor_bounds(L::ADDR_X, L::search_left(width) - 8.0, 0.0);
+    let text = e.text();
+    let font = &c.sh.fonts.ui14;
+    let scroll = scroll.unwrap_or_else(|| scroll_for_caret(c.caret_x(font, &text, e.caret_utf16()), right - left));
+    let edge = x.clamp(left, right);
+    let (scroll, keep_scrolling) = if drag && x != edge {
+        let last = scroll_for_caret(c.measure(font, &text), right - left);
+        let limit = if x < left { 0.0 } else { last };
+        let step = (x - edge).abs().clamp(8.0, 48.0).copysign(x - edge);
+        let next = (scroll + step).clamp(0.0, last);
+        (next, next != limit)
+    } else {
+        (scroll, false)
+    };
+    (c.hit_text(font, &text, edge - left + scroll), scroll, keep_scrolling)
 }
 
 fn command_bar(c: &Canvas, v: &View) {

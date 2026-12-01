@@ -50,7 +50,9 @@ const MSG_MIDDLE: u32 = 0x8000 + 0x125;
 const MSG_HISTORY: u32 = 0x8000 + 0x12D;
 const TIMER_SEARCH: usize = 2;
 const TIMER_CLIPBOARD_NOTICE: usize = 3;
+const TIMER_ADDRESS_SCROLL: usize = 4;
 const SEARCH_DELAY_MS: u32 = 125;
+const ADDRESS_SCROLL_INTERVAL_MS: u32 = 30;
 
 pub struct Frame {
     pub hwnd: HWND,
@@ -68,6 +70,7 @@ pub struct Frame {
     address: Option<LineEdit>,
     address_pointer_x: Option<i32>,
     address_scroll: Option<f32>,
+    address_scroll_timer: bool,
     addresses: address::Addresses,
     search: LineEdit,
     search_focus: bool,
@@ -270,6 +273,7 @@ pub fn create(place: &Pidl, x: i32, y: i32, reload_folder: Arc<Mutex<Option<Stri
             address: None,
             address_pointer_x: None,
             address_scroll: None,
+            address_scroll_timer: false,
             addresses: address::Addresses::new(),
             search: LineEdit::default(),
             search_focus: false,
@@ -649,7 +653,6 @@ impl Frame {
             t.set_rect(self.view_rect());
             t.show(true);
         }
-        self.address = None;
         self.sync_edit();
         self.submit_search();
         self.title();
@@ -818,6 +821,7 @@ impl Frame {
 
     fn edit_address(&mut self) {
         self.addresses.close();
+        self.release_address_pointer();
         self.address_scroll = None;
         let text = self
             .tab()
@@ -834,28 +838,62 @@ impl Frame {
         self.draw();
     }
 
-    fn address_pointer(&mut self, x: i32, extend: bool) {
+    fn address_pointer(&mut self, x: i32, extend: bool, drag: bool) -> bool {
         let k = self.scale();
         let width = client(self.hwnd).right as f32 / k;
-        if let Some(edit) = self.address.as_mut() {
-            let scroll = *self.address_scroll.get_or_insert_with(|| chrome::address_scroll(&self.canvas, edit, width));
-            let pos = chrome::address_hit(&self.canvas, edit, scroll, x as f32 / k);
-            edit.seek_utf16(pos, extend);
-            self.draw();
-        }
+        let Some(edit) = self.address.as_mut() else { return false };
+        let (position, scroll, keep_scrolling) =
+            chrome::address_hit(&self.canvas, edit, width, self.address_scroll, x as f32 / k, drag);
+        self.address_scroll = Some(scroll);
+        edit.seek_utf16(position, extend);
+        self.draw();
+        keep_scrolling
     }
 
     fn move_address_pointer(&mut self, x: i32) -> bool {
         let Some(last) = self.address_pointer_x else { return false };
         self.address_pointer_x = Some(x);
         if x != last {
-            self.address_pointer(x, true);
+            self.scroll_address_drag();
         }
         true
     }
 
+    fn scroll_address_drag(&mut self) {
+        let scrolling = self.address_pointer_x.is_some_and(|x| self.address_pointer(x, true, true));
+        if scrolling == self.address_scroll_timer {
+            return;
+        }
+        if scrolling {
+            // The pointer can stop moving at a monitor edge while text remains hidden.
+            self.address_scroll_timer = unsafe {
+                SetTimer(Some(self.hwnd), TIMER_ADDRESS_SCROLL, ADDRESS_SCROLL_INTERVAL_MS, None)
+            } != 0;
+        } else {
+            self.stop_address_drag_timer();
+        }
+    }
+
+    fn stop_address_drag_timer(&mut self) {
+        if std::mem::take(&mut self.address_scroll_timer) {
+            unsafe { let _ = KillTimer(Some(self.hwnd), TIMER_ADDRESS_SCROLL); }
+        }
+    }
+
+    fn cancel_address_drag(&mut self) -> bool {
+        self.stop_address_drag_timer();
+        self.address_pointer_x.take().is_some()
+    }
+
+    fn release_address_pointer(&mut self) {
+        if self.cancel_address_drag() {
+            unsafe { let _ = ReleaseCapture(); }
+        }
+    }
+
     fn edit_search(&mut self) {
         self.addresses.close();
+        self.release_address_pointer();
         self.address = None;
         self.search_focus = true;
         self.search.select_all();
@@ -867,9 +905,7 @@ impl Frame {
 
     fn end_edit(&mut self) {
         self.addresses.close();
-        if self.address_pointer_x.take().is_some() {
-            unsafe { let _ = ReleaseCapture(); }
-        }
+        self.release_address_pointer();
         self.address = None;
         self.search_focus = false;
         self.draw();
@@ -1354,6 +1390,7 @@ impl Frame {
     }
 
     fn sync_edit(&mut self) {
+        self.release_address_pointer();
         self.address = None;
         self.addresses.close();
         let query = self.tab().map(|t| t.query.clone()).unwrap_or_default();
@@ -1723,7 +1760,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     f.crumb_menu = None;
                     if h == Hit::Address && f.address.is_some() {
                         f.address_pointer_x = Some(x);
-                        f.address_pointer(x, key_down(VK_SHIFT));
+                        f.address_pointer(x, key_down(VK_SHIFT), false);
                         let _ = SetCapture(hwnd);
                         return;
                     }
@@ -1743,9 +1780,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             WM_LBUTTONUP => {
                 let (x, y) = point(lp);
                 if with(hwnd, |f| {
-                    let moving = f.move_address_pointer(x);
-                    f.address_pointer_x = None;
-                    moving
+                    f.move_address_pointer(x);
+                    f.cancel_address_drag()
                 }).unwrap_or(false) {
                     let _ = ReleaseCapture();
                     return LRESULT(0);
@@ -1770,7 +1806,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 LRESULT(0)
             }
             WM_CAPTURECHANGED => {
-                with(hwnd, |f| f.address_pointer_x = None);
+                with(hwnd, Frame::cancel_address_drag);
                 DefWindowProcW(hwnd, msg, wp, lp)
             }
             WM_MBUTTONUP => {
@@ -1959,6 +1995,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 with(hwnd, |f| {
                     if let Some(tip) = &mut f.clipboard_notice {
                         tip.hide();
+                    }
+                });
+                LRESULT(0)
+            }
+            WM_TIMER if wp.0 == TIMER_ADDRESS_SCROLL => {
+                with(hwnd, |f| {
+                    if f.address_scroll_timer {
+                        f.scroll_address_drag();
                     }
                 });
                 LRESULT(0)
