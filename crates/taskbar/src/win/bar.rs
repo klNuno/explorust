@@ -1379,7 +1379,7 @@ impl Bar {
     fn thumbs_mouse(&mut self, msg: u32, x: i32, y: i32) {
         let Some(f) = self.thumbs.as_mut() else { return };
         let hwnd = self.hwnd;
-        if matches!(msg, WM_MOUSEMOVE | WM_MBUTTONDOWN | WM_MBUTTONDBLCLK) {
+        if matches!(msg, WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_MBUTTONDOWN | WM_MBUTTONDBLCLK) {
             let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: f.hwnd, dwHoverTime: 0 };
             // SAFETY: tracks the pointer leaving our flyout; stops its close timer.
             unsafe {
@@ -1406,7 +1406,7 @@ impl Bar {
                 }
             }
             WM_MOUSELEAVE => {
-                f.middle_press = None;
+                f.presses.cancel();
                 f.end_peek();
                 f.hover = None;
                 f.draw(&self.theme);
@@ -1416,11 +1416,14 @@ impl Bar {
                     SetTimer(Some(hwnd), TIMER_THUMB_CLOSE, THUMB_CLOSE_MS, None);
                 }
             }
-            WM_CANCELMODE | WM_CAPTURECHANGED => f.middle_press = None,
-            WM_MBUTTONDOWN | WM_MBUTTONDBLCLK => f.middle_press = f.hit(x, y).map(|(i, _)| i),
+            WM_CANCELMODE | WM_CAPTURECHANGED => f.presses.cancel(),
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_MBUTTONDOWN | WM_MBUTTONDBLCLK => {
+                f.presses.down(f.hit(x, y), matches!(msg, WM_MBUTTONDOWN | WM_MBUTTONDBLCLK), f.hover);
+            }
             WM_LBUTTONUP | WM_MBUTTONUP => {
                 use crate::thumbs::Release;
                 let middle = msg == WM_MBUTTONUP;
+                let action = f.presses.release(f.hit(x, y), middle);
                 if !middle && let Some(step) = f.scroll_at(x, y) {
                     if f.scroll(step, &self.theme) {
                         // SAFETY: the previous row's dwell timer belongs to our bar.
@@ -1428,8 +1431,7 @@ impl Bar {
                     }
                     return;
                 }
-                let press = if middle { f.middle_press.take() } else { None };
-                match crate::thumbs::release(f.hit(x, y), middle, press) {
+                match action {
                     Some(Release::Close(i)) => {
                         let w = f.wins[i];
                         log::line(&format!("thumbnail close {:?}", w.0));
@@ -2096,7 +2098,7 @@ fn popup_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT
     if is_thumbs {
         return match msg {
             WM_MOUSEACTIVATE => Some(LRESULT(MA_NOACTIVATE as isize)),
-            WM_MOUSEMOVE | WM_MOUSELEAVE | WM_LBUTTONUP | WM_MBUTTONDOWN | WM_MBUTTONDBLCLK | WM_MBUTTONUP
+            WM_MOUSEMOVE | WM_MOUSELEAVE | WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_LBUTTONUP | WM_MBUTTONDOWN | WM_MBUTTONDBLCLK | WM_MBUTTONUP
             | WM_CANCELMODE | WM_CAPTURECHANGED => {
                 let (x, y) = ((lp.0 & 0xffff) as i16 as i32, (lp.0 >> 16 & 0xffff) as i16 as i32);
                 with_bar(|b| {
@@ -2111,7 +2113,6 @@ fn popup_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT
                 }
                 LRESULT(0)
             }),
-            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => Some(LRESULT(0)),
             _ => None,
         };
     }

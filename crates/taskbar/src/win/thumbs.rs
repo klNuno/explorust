@@ -1,7 +1,7 @@
 //! The non-activating window chooser above a task button. The bar drives its timers and clicks.
 
 use crate::theme::Theme;
-use crate::thumbs::{self as T, Layout, R};
+use crate::thumbs::{self as T, Layout, Presses, R};
 use crate::volume::Wheel;
 use render::text::{Align, Text};
 use render::{Surface, rgba};
@@ -28,7 +28,7 @@ pub struct ThumbFlyout {
     pub slot: usize,
     pub wins: Vec<HWND>,
     pub hover: Option<(usize, bool)>,
-    pub middle_press: Option<usize>,
+    pub presses: Presses,
     wheel: Wheel,
     surface: Surface,
     text: Text,
@@ -137,7 +137,7 @@ impl ThumbFlyout {
             })?;
             let icon = icon.and_then(|i| surface.bitmap(i.width, i.height, &i.to_premultiplied_bgra()).ok());
             let titles = wins.iter().map(|h| title_of(*h)).collect();
-            let f = ThumbFlyout { hwnd, slot, wins, hover: None, middle_press: None, wheel: Wheel::default(), surface, text, title_fmt, glyph_fmt, titles, icon, thumbs, layout, scale, peeking: false };
+            let f = ThumbFlyout { hwnd, slot, wins, hover: None, presses: Presses::default(), wheel: Wheel::default(), surface, text, title_fmt, glyph_fmt, titles, icon, thumbs, layout, scale, peeking: false };
             f.place_thumbs();
             f.draw(theme);
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -176,6 +176,7 @@ impl ThumbFlyout {
     }
 
     pub fn scroll_wheel(&mut self, delta: i16, theme: &Theme) -> bool {
+        self.presses.cancel();
         let step = -self.wheel.push(delta);
         self.scroll(step as isize, theme)
     }
@@ -184,7 +185,7 @@ impl ThumbFlyout {
         if !self.layout.scroll(step) {
             return false;
         }
-        self.middle_press = None;
+        self.presses.cancel();
         self.end_peek();
         self.hover = None;
         self.draw(theme);

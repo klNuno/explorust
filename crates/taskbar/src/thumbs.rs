@@ -175,12 +175,33 @@ pub enum Release {
     Close(usize),
 }
 
-pub fn release(hit: Option<(usize, bool)>, middle: bool, middle_press: Option<usize>) -> Option<Release> {
-    let (index, close) = hit?;
-    if middle && middle_press != Some(index) {
-        return None;
+#[derive(Default)]
+pub struct Presses {
+    left_close: Option<usize>,
+    middle: Option<usize>,
+}
+
+impl Presses {
+    pub fn cancel(&mut self) {
+        *self = Self::default();
     }
-    Some(if middle || close { Release::Close(index) } else { Release::Activate(index) })
+
+    pub fn down(&mut self, hit: Option<(usize, bool)>, middle: bool, hover: Option<(usize, bool)>) {
+        if middle {
+            self.middle = hit.map(|(i, _)| i);
+        } else {
+            self.left_close = hit.filter(|&(i, close)| close && hover.is_some_and(|(row, _)| row == i)).map(|(i, _)| i);
+        }
+    }
+
+    pub fn release(&mut self, hit: Option<(usize, bool)>, middle: bool) -> Option<Release> {
+        let pressed = if middle { self.middle.take() } else { self.left_close.take() };
+        let (index, close) = hit?;
+        if middle || pressed.is_some() {
+            return (pressed == Some(index) && (middle || close)).then_some(Release::Close(index));
+        }
+        Some(Release::Activate(index))
+    }
 }
 
 #[cfg(test)]
@@ -242,17 +263,53 @@ mod tests {
 
     #[test]
     fn middle_click_closes_the_hovered_thumbnail() {
-        assert_eq!(release(Some((1, false)), true, Some(1)), Some(Release::Close(1)));
-        assert_eq!(release(Some((1, true)), true, Some(1)), Some(Release::Close(1)));
-        assert_eq!(release(None, true, Some(1)), None);
-        assert_eq!(release(Some((2, false)), false, None), Some(Release::Activate(2)));
-        assert_eq!(release(Some((2, true)), false, None), Some(Release::Close(2)));
+        let mut presses = Presses::default();
+        for close in [false, true] {
+            let hit = Some((1, close));
+            presses.down(hit, true, None);
+            assert_eq!(presses.release(hit, true), Some(Release::Close(1)));
+        }
+        presses.down(Some((1, false)), true, None);
+        assert_eq!(presses.release(None, true), None);
     }
 
     #[test]
     fn middle_release_requires_a_press_on_the_same_card() {
-        assert_eq!(release(Some((0, false)), true, None), None);
-        assert_eq!(release(Some((0, true)), true, Some(1)), None);
+        let mut presses = Presses::default();
+        assert_eq!(presses.release(Some((0, false)), true), None);
+        presses.down(Some((1, false)), true, None);
+        assert_eq!(presses.release(Some((0, true)), true), None);
+    }
+
+    #[test]
+    fn left_click_on_hidden_close_target_selects_the_window_after_scrolling() {
+        let mut l = layout(&[(1920.0, 1080.0); 40], (1256.0, 130.0));
+        let target = l.cards[0].close;
+        let hit_close = |l: &Layout| hit(l, target.x + 1.0, target.y + 1.0);
+        let mut presses = Presses::default();
+        presses.down(hit_close(&l), false, Some((0, true)));
+        assert!(l.scroll(1));
+        presses.cancel();
+        let next = hit_close(&l);
+        assert_eq!(next, Some((1, true)));
+        assert_eq!(presses.release(next, false), Some(Release::Activate(1)));
+        presses.down(next, false, None);
+        assert_eq!(presses.release(next, false), Some(Release::Activate(1)));
+    }
+
+    #[test]
+    fn left_close_requires_press_on_visible_close_and_release_on_same_close() {
+        let mut presses = Presses::default();
+        let close = Some((2, true));
+        let title = Some((2, false));
+        presses.down(close, false, title);
+        assert_eq!(presses.release(close, false), Some(Release::Close(2)));
+        presses.down(close, false, title);
+        assert_eq!(presses.release(Some((3, true)), false), None);
+        presses.down(close, false, title);
+        assert_eq!(presses.release(title, false), None);
+        presses.down(title, false, title);
+        assert_eq!(presses.release(title, false), Some(Release::Activate(2)));
     }
 
     #[test]
