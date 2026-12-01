@@ -346,6 +346,10 @@ pub enum Event {
     Menu,
 }
 
+pub fn left_press(double_click: bool, same_icon: bool) -> Event {
+    if double_click && same_icon { Event::LeftDouble } else { Event::LeftDown }
+}
+
 /// The (wParam, lParam) pairs posted with the icon's callback message for `ev`, as explorer does:
 /// version 0 gets the mouse message with wParam = uID; version 3 adds NIN_SELECT after a left
 /// click and WM_CONTEXTMENU after a right click; version 4 packs (message, uID) in lParam and the
@@ -574,5 +578,16 @@ mod tests {
         assert!(messages(&i, Event::Hover(true), 1, 2).is_empty());
         let neg = messages(&i, Event::Move, -5, 10);
         assert_eq!(neg[0].0 & 0xffff, 0xfffb);
+    }
+
+    #[test]
+    fn double_click_replaces_the_second_down_only_for_the_same_icon() {
+        assert_eq!(left_press(true, true), Event::LeftDouble);
+        assert_eq!(left_press(true, false), Event::LeftDown);
+        assert_eq!(left_press(false, true), Event::LeftDown);
+        let mut i = Icon { hwnd: 1, uid: 5, guid: None, callback: 0x8001, hicon: 0, tip: String::new(), hidden: false, shared: false, show_tip: false, version: 0, promoted: true };
+        assert_eq!(messages(&i, left_press(true, true), 10, 20), vec![(5, WM_LBUTTONDBLCLK as isize)]);
+        i.version = 4;
+        assert_eq!(messages(&i, left_press(true, true), 10, 20), vec![(10 | 20 << 16, (WM_LBUTTONDBLCLK | 5 << 16) as isize)]);
     }
 }

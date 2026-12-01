@@ -27,7 +27,7 @@ pub fn register(proc_: WNDPROC) {
     // SAFETY: class registration for this module.
     unsafe {
         let Ok(inst) = GetModuleHandleW(None) else { return };
-        let wc = WNDCLASSW { lpfnWndProc: proc_, hInstance: inst.into(), lpszClassName: CLASS, hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(), ..Default::default() };
+        let wc = WNDCLASSW { style: CS_DBLCLKS, lpfnWndProc: proc_, hInstance: inst.into(), lpszClassName: CLASS, hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(), ..Default::default() };
         RegisterClassW(&wc);
     }
 }
@@ -94,7 +94,7 @@ fn text_width(text: &Text, format: &IDWriteTextFormat, s: &str) -> f32 {
 }
 
 /// A tray icon's tooltip, centered over `anchor_x` (screen px) above the bar top `bar_top`.
-pub fn tooltip(tip: &str, anchor_x: i32, bar_top: i32, scale: f32, theme: &Theme) -> Option<Popup> {
+pub fn tooltip(tip: &str, anchor_x: i32, bar_top: i32, scale: f32, theme: &Theme, monitor: RECT) -> Option<Popup> {
     let first = tip.lines().next().unwrap_or("");
     let lines: Vec<&str> = tip.lines().collect();
     let text = Text::new().ok()?;
@@ -102,7 +102,7 @@ pub fn tooltip(tip: &str, anchor_x: i32, bar_top: i32, scale: f32, theme: &Theme
     let tw = lines.iter().map(|l| text_width(&text, &fmt, l)).fold(text_width(&text, &fmt, first), f32::max);
     let n = lines.len().max(1) as f32;
     let (w, h) = (((tw + 2.0 * TIP_PAD_X) * scale).ceil() as i32, ((TIP_H + 16.0 * (n - 1.0)) * scale).ceil() as i32);
-    let x = anchor_x - w / 2;
+    let x = (anchor_x - w / 2).clamp(monitor.left, (monitor.right - w).max(monitor.left));
     let y = bar_top - h - (TIP_GAP * scale) as i32;
     let hwnd = create(x, y, w, h, false, DWMWCP_ROUNDSMALL.0).ok()?;
     let p = Popup::new(hwnd, w, h, scale).ok()?;
@@ -143,6 +143,17 @@ pub struct Flyout {
     pub icons: Vec<usize>,
     pub hover: Option<usize>,
     bitmaps: HashMap<isize, Option<ID2D1Bitmap1>>,
+}
+
+pub(super) fn show_flyout(hwnd: HWND, count: usize, activate: bool) {
+    let mut r = RECT::default();
+    // SAFETY: the bar owns the window. An activating show runs outside the bar-state borrow.
+    unsafe {
+        let _ = ShowWindow(hwnd, if activate { SW_SHOW } else { SW_SHOWNOACTIVATE });
+        let _ = GetWindowRect(hwnd, &mut r);
+    }
+    let foreground = activate && super::actions::activate(hwnd);
+    super::log::line(&format!("flyout open: {count} icons at {},{} {}x{}, foreground {foreground}", r.left, r.top, r.right - r.left, r.bottom - r.top));
 }
 
 impl Flyout {
