@@ -24,7 +24,7 @@ use crate::model::{Action, Group, Model};
 use crate::pins::{self, Pin};
 use crate::theme::Theme;
 use render::style::{self, Material, Native, Part, WindowStyle};
-use shelldata::items;
+use shelldata::{items, pin_identity::TASKBAR_PINS};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::time::Instant;
@@ -44,6 +44,16 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_core::{HSTRING, PCWSTR, w};
+
+struct JumpMenu {
+    owner: HWND,
+    x: i32,
+    y: i32,
+    key: String,
+    nodes: Vec<menu::Node>,
+    recent: Vec<String>,
+    pin_request: PinRequest,
+}
 
 #[path = "bar_drag.rs"]
 mod drag;
@@ -194,6 +204,7 @@ pub fn run() {
 fn teardown() {
     let bar = BAR.with(|b| b.borrow_mut().take());
     if let Some(mut bar) = bar {
+        *TASKBAR_PINS.lock().unwrap() = Default::default();
         for h in bar.hooks.drain(..) {
             // SAFETY: hooks set by this thread.
             unsafe {
@@ -531,13 +542,13 @@ fn run_effect(e: Effect) {
             }
         }
         Effect::JumpList(i) => {
-            let Some((owner, x, y, key, nodes, recent)) = with_bar(|b| b.jump_list(i)).flatten() else { return };
+            let Some(jump) = with_bar(|b| b.jump_list(i)).flatten() else { return };
             let _ = with_bar(|b| b.set_menu_up(true));
-            let id = menu::track(owner, x, y, &nodes, true);
+            let id = menu::track(jump.owner, jump.x, jump.y, &jump.nodes, true);
             let _ = with_bar(|b| b.set_menu_up(false));
             log::line(&format!("jump list {i}: picked {id}"));
             if let Some(p) = jump::pick(id) {
-                let _ = with_bar(|b| b.jump_pick(&key, p, &recent));
+                let _ = with_bar(|b| b.jump_pick(jump, p));
             }
         }
         Effect::Context(kind, x, y) => {
@@ -708,6 +719,7 @@ impl Bar {
         for update in updates {
             match update {
                 Update::Slots(pidls) => {
+                    TASKBAR_PINS.lock().unwrap().replace(&pidls);
                     self.center_drag.forget_pins();
                     pins::replace_native(&mut self.pins, &mut self.focus, &self.native_pins, pidls.len());
                     self.pin_order = super::pin_order::PinOrder::new(pidls.clone());
@@ -715,6 +727,13 @@ impl Bar {
                     changed = true;
                 }
                 Update::Resolved(slot, item) => {
+                    if let Some(pidl) = self.native_pins.get(slot) {
+                        match item.as_ref().map(|(_, pin)| pin.identity.as_ref()) {
+                            Some(Some(identity)) => TASKBAR_PINS.lock().unwrap().resolved(pidl, identity.clone()),
+                            Some(None) => {}
+                            None => TASKBAR_PINS.lock().unwrap().forget(pidl),
+                        }
+                    }
                     if let Some((key, pin)) = &item {
                         log::line(&format!("pin slot {slot}: {} = {key}", pin.name));
                     }
@@ -1351,9 +1370,7 @@ impl Bar {
         }
     }
 
-    /// Jump list of slot `i`: (owner, anchor, app key, menu, recent paths).
-    #[allow(clippy::type_complexity)]
-    fn jump_list(&mut self, i: usize) -> Option<(HWND, i32, i32, String, Vec<menu::Node>, Vec<String>)> {
+    fn jump_list(&mut self, i: usize) -> Option<JumpMenu> {
         self.close_thumbs();
         let g = self.groups.get(i - 1)?.clone();
         let pinned = match g.pin {
@@ -1384,7 +1401,7 @@ impl Bar {
                 jump::Entry::Item(id, l) => {
                     let glyph = match id {
                         jump::ID_LAUNCH => '\u{E8A7}',
-                        jump::ID_PIN if input.pinned_to_bar => '\u{E77A}',
+                        jump::ID_UNPIN => '\u{E77A}',
                         jump::ID_PIN => '\u{E718}',
                         jump::ID_CLOSE => '\u{E711}',
                         jump::ID_END_TASK => '\u{E71A}',
@@ -1401,10 +1418,32 @@ impl Bar {
         let k = self.scale();
         let wr = self.window_rect();
         let x = wr.left + (self.row().cx(i) * k).round() as i32;
-        Some((self.hwnd, x, wr.top, g.key, nodes, recent.into_iter().map(|r| r.1).collect()))
+        let pin_request = if let Some(pin) = g.pin {
+            let pidl = self.pins[pin].source.and_then(|slot| self.native_pins.get(slot))?;
+            PinRequest::RemoveButton { key: g.key.clone(), pidl: pidl.clone() }
+        } else {
+            PinRequest::App { id, exe: g.wins.first().and_then(|h| self.exes.get(h)).cloned(), pin: true }
+        };
+        Some(JumpMenu {
+            owner: self.hwnd,
+            x,
+            y: wr.top,
+            key: g.key,
+            nodes,
+            recent: recent.into_iter().map(|r| r.1).collect(),
+            pin_request,
+        })
     }
 
-    fn jump_pick(&mut self, key: &str, p: jump::Pick, recent: &[String]) {
+    fn jump_pick(&mut self, menu: JumpMenu, p: jump::Pick) {
+        let JumpMenu { key, recent, pin_request, .. } = menu;
+        if matches!(p, jump::Pick::Pin | jump::Pick::Unpin) {
+            log::line(&format!("jump list {key}: {p:?}"));
+            if self.pin_changes.send(pin_request).is_err() {
+                log::line("Taskband pin worker unavailable");
+            }
+            return;
+        }
         let Some(index) = self.groups.iter().position(|g| g.key == key) else { return };
         let g = self.groups[index].clone();
         let i = index + 1;
@@ -1421,27 +1460,12 @@ impl Bar {
                 let others: Vec<isize> = self.groups.iter().filter(|o| o.key != g.key).flat_map(|o| o.wins.iter().copied()).collect();
                 actions::end_task(&g.wins, &others);
             }
-            jump::Pick::Pin => {
-                let request = if let Some(pi) = g.pin {
-                    let Some(pidl) = self.pins[pi].source.and_then(|slot| self.native_pins.get(slot)) else { return };
-                    PinRequest::RemoveButton { key: g.key, pidl: pidl.clone() }
-                } else {
-                    PinRequest::App {
-                        id: self.ids.get(&g.key).cloned().unwrap_or(g.key),
-                        exe: g.wins.first().and_then(|h| self.exes.get(h)).cloned(),
-                        pin: true,
-                    }
-                };
-                if self.pin_changes.send(request).is_err() {
-                    log::line("Taskband pin worker unavailable");
-                }
-            }
             jump::Pick::Recent(n) => {
                 if let Some(path) = recent.get(n) {
                     self.effects.push(Effect::Launch(Launch::Path(path.clone()), None));
                 }
             }
-            jump::Pick::Pinned(_) | jump::Pick::Task(_) => {}
+            jump::Pick::Pin | jump::Pick::Unpin | jump::Pick::Pinned(_) | jump::Pick::Task(_) => {}
         }
     }
 

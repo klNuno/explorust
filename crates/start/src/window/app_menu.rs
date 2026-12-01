@@ -3,7 +3,6 @@
 use super::{data, hide, popup, redraw, taskband_watch::Watch, with};
 use crate::app_actions::{self, Action};
 use crate::{apps, layout::Hit, log, scene::View, sources};
-use shelldata::items as shell_items;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
@@ -22,15 +21,18 @@ const LAST_NATIVE: u32 = 0x7fff;
 const TASKBAR_FALLBACK: u32 = 4;
 
 pub(super) fn show(hit: Hit, x: f32, y: f32) {
-    let Some((hwnd, app, pinned, strings, all_apps)) = with(|s| {
+    let Some((hwnd, app, pinned, strings, all_apps, taskbar_pin_state)) = with(|s| {
         let index = match hit {
             Hit::Tile(i) => s.tile_app(i),
             Hit::Row(i) => s.row_app(i),
             _ => None,
         }?;
-        let id = s.apps.get(index)?.aumid.clone();
+        let app = s.apps.get(index)?;
+        let id = app.aumid.clone();
         let pinned = s.pins.iter().position(|p| p.eq_ignore_ascii_case(&id));
-        Some((s.hwnd, id, pinned, s.s, s.view == View::AllApps))
+        let all_apps = s.view == View::AllApps;
+        let taskbar_pin_state = all_apps.then(|| app.taskbar_pin_state()).flatten();
+        Some((s.hwnd, id, pinned, s.s, all_apps, taskbar_pin_state))
     })
     .flatten() else {
         return;
@@ -50,9 +52,7 @@ pub(super) fn show(hit: Hit, x: f32, y: f32) {
     let actions = native.as_ref().map_or(&[][..], |menu| menu.actions.as_slice());
     let fallback = all_apps
         .then(|| {
-            app_actions::taskbar_fallback(actions.iter().map(|&(_, action)| action), || {
-                shell_items::app_taskbar_state(&app)
-            })
+            app_actions::taskbar_fallback(actions.iter().map(|&(_, action)| action), taskbar_pin_state)
         })
         .flatten();
     let fallback_label = fallback.map(|action| {

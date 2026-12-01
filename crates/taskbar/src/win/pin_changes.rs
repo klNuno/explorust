@@ -1,11 +1,10 @@
 //! Serializes the taskbar's pin changes on a COM worker and refreshes the bar after commit.
 
 use super::{log, pin_links, pin_order::PinStore, pin_worker};
-use shelldata::{items, taskband};
+use shelldata::{items, pin_identity::{Shortcut, matching_pin}, taskband};
 use std::path::Path;
 use std::sync::mpsc::{self, Sender};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_PreventPinning;
 use windows::Win32::UI::Shell::IShellItem2;
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 use windows_core::Interface;
@@ -45,29 +44,30 @@ fn apply(request: &Request) -> Option<()> {
     match request {
         Request::App { id, exe, pin } => {
             let app: Option<IShellItem2> = items::apps_folder_item(id).and_then(|item| item.cast().ok());
-            if let Some(app) = &app {
-                // SAFETY: reads a shell item property on this COM apartment.
-                if unsafe { app.GetBool(&PKEY_AppUserModel_PreventPinning) }.is_ok_and(|value| value.as_bool()) {
-                    return None;
-                }
+            if app.as_ref().is_some_and(|app| !items::app_can_pin(app)) {
+                return None;
             }
-            let target = app.as_ref().and_then(items::link_target)
-                .or_else(|| exe.clone().filter(|path| Path::new(path).is_absolute()));
-            let matches: Vec<&[u8]> = pidls.iter().filter(|pidl| {
-                items::resolve_pin(pidl.to_vec())
-                    .is_some_and(|item| item.matches_app(id, target.as_deref()))
-            }).map(Vec::as_slice).collect();
+            let shortcut = app.as_ref().and_then(items::pin_shortcut).or_else(|| {
+                let target = exe.as_ref().filter(|path| Path::new(path).is_absolute())?.clone();
+                Some(Shortcut { target, arguments: String::new() })
+            });
+            let identities = pidls.iter().filter_map(|pidl| {
+                let item = items::resolve_pin(pidl.clone())?;
+                Some((pidl.as_slice(), item.pin_identity()))
+            });
+            let matched = matching_pin(identities, id, shortcut.as_ref());
             if !pin {
-                return remove(&store, &matches);
+                return matched.map_or(Some(()), |pidl| remove(&store, &[pidl]));
             }
-            if !matches.is_empty() {
+            if matched.is_some() {
                 return Some(());
             }
             let (pidl, shortcut) = if id.contains('!') {
                 app?;
                 (items::parse_pidl(&format!(r"shell:AppsFolder\{id}"))?, None)
             } else {
-                let (pidl, shortcut) = pin_links::PendingShortcut::create(app.as_ref(), id, target.as_deref())?;
+                let target = shortcut.as_ref().map(|link| link.target.as_str());
+                let (pidl, shortcut) = pin_links::PendingShortcut::create(app.as_ref(), id, target)?;
                 (pidl, Some(shortcut))
             };
             let link = pin_links::resolve_link(&pidl)?;
@@ -77,13 +77,12 @@ fn apply(request: &Request) -> Option<()> {
             }
             Some(())
         }
-        Request::RemoveButton { key, pidl } => {
-            let matches: Vec<&[u8]> = pidls.iter().filter(|candidate| {
-                *candidate == pidl || items::resolve_taskbar_pin(candidate.to_vec()).is_some_and(|(pin, explorer)| {
-                    (explorer && key == crate::task_windows::EXPLORER_KEY) || pin.matches_app(key, None)
-                })
-            }).map(Vec::as_slice).collect();
-            remove(&store, &matches)
+        Request::RemoveButton { pidl, .. } => {
+            if pidls.contains(pidl) {
+                remove(&store, &[pidl])
+            } else {
+                Some(())
+            }
         }
     }
 }

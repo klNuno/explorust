@@ -13,6 +13,7 @@ pub mod icons;
 #[cfg(target_os = "windows")]
 pub mod items;
 pub mod layout;
+pub mod pin_identity;
 pub mod taskband;
 
 /// A 32-bit BGRA image with straight (non-premultiplied) alpha, rows top-down.

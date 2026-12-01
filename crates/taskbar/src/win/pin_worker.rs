@@ -4,6 +4,7 @@ use crate::pins::{Read, ReadUpdate, Reads};
 use shelldata::{
     Image, icons,
     items::{self, PinItem},
+    pin_identity::PinIdentity,
     taskband,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -21,6 +22,7 @@ pub struct PinData {
     pub name: String,
     /// The program the pin's shortcut starts, lowercase (see `model::PinKey`).
     pub target: Option<String>,
+    pub identity: Option<PinIdentity>,
     pub launch: Launch,
     pub file_explorer: bool,
     pub icon: Option<Image>,
@@ -194,6 +196,7 @@ fn load_pins(
                 return job.post(sink, slot, Read::Identity, None);
             };
             let data = PinData {
+                identity: Some(item.pin_identity()),
                 name: item.name,
                 target: item.target,
                 launch: Launch::Pidl(item.pidl.clone()),
@@ -221,6 +224,7 @@ fn load_pins(
             let data = PinData {
                 name: shortcut.name,
                 target: None,
+                identity: None,
                 launch: Launch::Path(shortcut.path),
                 file_explorer: shortcut.explorer,
                 icon: None,

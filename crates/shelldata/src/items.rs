@@ -2,10 +2,10 @@
 //! AppUserModelID of a window (its property store, then its process), process paths, and the
 //! AppsFolder item of an AUMID. COM must be initialised on the calling thread.
 
-use crate::wide;
+use crate::{pin_identity::{PinIdentity, Shortcut}, wide};
 use windows::Win32::Foundation::{CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, HWND};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
-use windows::Win32::Storage::EnhancedStorage::{PKEY_AppUserModel_ID, PKEY_AppUserModel_PreventPinning, PKEY_Link_TargetParsingPath};
+use windows::Win32::Storage::EnhancedStorage::{PKEY_AppUserModel_ID, PKEY_AppUserModel_PreventPinning, PKEY_Link_Arguments, PKEY_Link_TargetParsingPath};
 use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
 use windows::Win32::Storage::FileSystem::GetDriveTypeW;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree, IPersistFile, STGM_READ};
@@ -37,14 +37,11 @@ pub struct PinItem {
 }
 
 impl PinItem {
-    /// Desktop apps can have a synthesized AppsFolder ID while their pins are keyed by executable.
-    pub fn matches_app(&self, id: &str, target: Option<&str>) -> bool {
-        self.key.eq_ignore_ascii_case(id)
-            || target.is_some_and(|target| {
-                self.target.as_ref().is_some_and(|path| {
-                    path.eq_ignore_ascii_case(target) && path.eq_ignore_ascii_case(&self.key)
-                })
-            })
+    /// Reads the shortcut's persisted launch arguments on the caller's COM worker.
+    pub fn pin_identity(&self) -> PinIdentity {
+        let shortcut = self.target.clone().zip(self.item.cast::<IShellItem2>().ok())
+            .map(|(target, item)| shortcut(&item, target));
+        PinIdentity { key: self.key.clone(), shortcut }
     }
 }
 
@@ -294,6 +291,16 @@ pub fn link_target(item: &IShellItem2) -> Option<String> {
         .map(|path| path.to_lowercase())
 }
 
+pub fn pin_shortcut(item: &IShellItem2) -> Option<Shortcut> {
+    Some(shortcut(item, link_target(item)?))
+}
+
+fn shortcut(item: &IShellItem2, target: String) -> Shortcut {
+    // SAFETY: reads the arguments stored on the current shell item, without launching it.
+    let arguments = take(unsafe { item.GetString(&PKEY_Link_Arguments) }).unwrap_or_default();
+    Shortcut { target, arguments }
+}
+
 /// The raw Taskband `Favorites` value (empty when absent).
 pub fn taskband_blob() -> Vec<u8> {
     read_taskband_blob().unwrap_or_default()
@@ -370,17 +377,10 @@ pub fn apps_folder_item(aumid: &str) -> Option<IShellItem> {
     unsafe { SHCreateItemInKnownFolder(&FOLDERID_AppsFolder, KF_FLAG_DEFAULT, PCWSTR(w.as_ptr())).ok() }
 }
 
-/// Whether Start should offer its fallback and which action matches the saved pin list.
-pub fn app_taskbar_state(id: &str) -> Option<bool> {
-    let app: IShellItem2 = apps_folder_item(id)?.cast().ok()?;
+/// Whether Windows allows pinning the AppsFolder item.
+pub fn app_can_pin(app: &IShellItem2) -> bool {
     // SAFETY: reads a shell item property on the calling COM apartment.
-    if unsafe { app.GetBool(&PKEY_AppUserModel_PreventPinning) }.is_ok_and(|value| value.as_bool()) {
-        return None;
-    }
-    let target = link_target(&app);
-    let data = read_taskband_blob().ok()?;
-    let pins = crate::taskband::pin_snapshot(&data)?;
-    Some(pins.into_iter().filter_map(resolve_pin).any(|pin| pin.matches_app(id, target.as_deref())))
+    !unsafe { app.GetBool(&PKEY_AppUserModel_PreventPinning) }.is_ok_and(|value| value.as_bool())
 }
 
 /// Whether DWM hides the window (another virtual desktop, a suspended UWP frame).
