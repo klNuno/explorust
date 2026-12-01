@@ -1,6 +1,8 @@
 //! The Files part on its UI thread: the command window `explorust.files` (bus commands and the
 //! `WM_COPYDATA` handover) and the message loop.
 
+mod address;
+mod breadcrumb;
 mod chrome;
 mod clipboard;
 mod details;
@@ -17,6 +19,8 @@ mod share;
 mod shell;
 mod shellwindows;
 mod tab;
+mod typed_paths;
+mod view_state;
 mod views;
 
 use crate::handover;

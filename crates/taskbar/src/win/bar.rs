@@ -708,7 +708,7 @@ impl Bar {
         for update in updates {
             match update {
                 Update::Slots(pidls) => {
-                    self.center_drag.remap(&self.native_pins, &pidls);
+                    self.center_drag.forget_pins();
                     pins::replace_native(&mut self.pins, &mut self.focus, &self.native_pins, pidls.len());
                     self.pin_order = super::pin_order::PinOrder::new(pidls.clone());
                     self.native_pins = pidls;

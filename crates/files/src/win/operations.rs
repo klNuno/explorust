@@ -14,6 +14,7 @@ pub const MSG_OPERATION: u32 = WM_APP + 0x12B;
 
 pub enum Action {
     Address { text: String, request: usize },
+    RecordAddress(String),
     Delete { items: Vec<Pidl>, results: Option<usize> },
     Paste(PasteTarget, clipboard::Pending),
     NewFolder(Pidl, &'static str),
@@ -27,7 +28,7 @@ impl Action {
 }
 
 pub enum Response {
-    Address { tab: usize, request: usize, destination: Result<Option<Pidl>> },
+    Address { tab: usize, request: usize, text: String, destination: Result<Pidl> },
     Refresh { tab: usize, folder: Pidl },
     Deleted { tab: usize, results: usize, items: Vec<Pidl> },
     ClipboardTimedOut,
@@ -188,7 +189,9 @@ impl Drop for Worker {
     fn drop(&mut self) {
         self.output.lock().unwrap().take();
         // Keep accepted mutations in FIFO order. Work that only serves the closed frame can go.
-        self.input.close(None, |job| job.as_ref().is_some_and(|job| job.mutation.is_some()));
+        self.input.close(None, |job| job.as_ref().is_some_and(|job| {
+            job.mutation.is_some() || matches!(job.action, Action::RecordAddress(_))
+        }));
     }
 }
 
@@ -274,10 +277,21 @@ fn perform(owner: HWND, job: Job) -> Option<Response> {
                     shell::open_item(owner, &item).map(|()| None)
                 }
             });
-            if let Err(error) = &destination {
-                log::line(&format!("address: navigation failed for {text:?} (HRESULT {:#010x}): {error}", error.code().0 as u32));
+            match destination {
+                Ok(None) => {
+                    super::typed_paths::record(text);
+                    return None;
+                }
+                Ok(Some(folder)) => return Some(Response::Address { tab, request, text, destination: Ok(folder) }),
+                Err(error) => {
+                    log::line(&format!("address: navigation failed for {text:?} (HRESULT {:#010x}): {error}", error.code().0 as u32));
+                    return Some(Response::Address { tab, request, text, destination: Err(error) });
+                }
             }
-            return Some(Response::Address { tab, request, destination });
+        }
+        Action::RecordAddress(text) => {
+            super::typed_paths::record(text);
+            return None;
         }
         Action::Delete { items, results } => {
             let result = with_dialog_owner(owner, || shell::delete_items(owner, &items));

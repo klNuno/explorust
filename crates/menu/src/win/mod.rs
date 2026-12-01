@@ -2,6 +2,7 @@
 
 mod classic;
 mod log;
+mod new_item;
 mod paint;
 mod popup;
 mod read;
@@ -9,6 +10,7 @@ mod tip;
 mod uia;
 mod worker;
 
+pub use new_item::new_item;
 pub use tip::Tip as TrackingTip;
 
 use crate::{ClipboardVerb, model};

@@ -2,6 +2,7 @@
 //! `ExplorerBrowser` (one per tab) below it. The frame is custom (the tab strip is the caption)
 //! but keeps Windows' resize borders, shadow, rounded corners and animations.
 
+use crate::address::TypedAddress;
 use crate::edit::LineEdit;
 use crate::history::Move;
 use crate::layout::{self as L, Cmd, Hit};
@@ -12,7 +13,7 @@ use crate::win::gfx::{Canvas, Shared};
 use crate::win::shell::{self, Pidl};
 use crate::win::tab::{self, Tab};
 use crate::win::input::{self, BrowserInput};
-use crate::win::{clipboard, log, menus, operations, search, share, shellwindows};
+use crate::win::{address, breadcrumb, clipboard, log, menus, operations, search, share, shellwindows};
 use render::style::{self, Native, Part, WindowStyle};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -49,7 +50,9 @@ const MSG_MIDDLE: u32 = 0x8000 + 0x125;
 const MSG_HISTORY: u32 = 0x8000 + 0x12D;
 const TIMER_SEARCH: usize = 2;
 const TIMER_CLIPBOARD_NOTICE: usize = 3;
+const TIMER_ADDRESS_SCROLL: usize = 4;
 const SEARCH_DELAY_MS: u32 = 125;
+const ADDRESS_SCROLL_INTERVAL_MS: u32 = 30;
 
 pub struct Frame {
     pub hwnd: HWND,
@@ -60,8 +63,15 @@ pub struct Frame {
     next_id: usize,
     hover: Hit,
     pressed: Hit,
-    spans: Vec<(f32, f32)>,
+    spans: Vec<L::HitSpan>,
+    crumb_request: usize,
+    crumb_menu: Option<(POINT, Pidl)>,
+    crumb_worker: Option<breadcrumb::Worker>,
     address: Option<LineEdit>,
+    address_pointer_x: Option<i32>,
+    address_scroll: Option<f32>,
+    address_scroll_timer: bool,
+    addresses: address::Addresses,
     search: LineEdit,
     search_focus: bool,
     search_timer: bool,
@@ -71,6 +81,7 @@ pub struct Frame {
     sharing: Option<share::Registration>,
     share_available: bool,
     details: Option<Pane>,
+    navigation_pane: bool,
     s: &'static Strings,
     icons: HashMap<usize, ID2D1Bitmap1>,
     window_active: bool,
@@ -94,6 +105,8 @@ struct FrameSlot {
     frame: RefCell<Frame>,
     navigation_wake: Cell<bool>,
     search_wake: Cell<bool>,
+    crumb_wake: Cell<bool>,
+    operation_wake: Cell<Option<usize>>,
 }
 
 impl FrameSlot {
@@ -106,6 +119,12 @@ impl FrameSlot {
         }
         if self.search_wake.replace(false) {
             unsafe { let _ = PostMessageW(Some(hwnd), search::MSG_RESULTS, WPARAM(0), LPARAM(0)); }
+        }
+        if self.crumb_wake.replace(false) {
+            unsafe { let _ = PostMessageW(Some(hwnd), breadcrumb::MSG_CHILDREN, WPARAM(0), LPARAM(0)); }
+        }
+        if let Some(worker) = self.operation_wake.take() {
+            unsafe { let _ = PostMessageW(Some(hwnd), operations::MSG_OPERATION, WPARAM(worker), LPARAM(0)); }
         }
         Some(result)
     }
@@ -248,7 +267,14 @@ pub fn create(place: &Pidl, x: i32, y: i32, reload_folder: Arc<Mutex<Option<Stri
             hover: Hit::None,
             pressed: Hit::None,
             spans: Vec::new(),
+            crumb_request: 0,
+            crumb_menu: None,
+            crumb_worker: None,
             address: None,
+            address_pointer_x: None,
+            address_scroll: None,
+            address_scroll_timer: false,
+            addresses: address::Addresses::new(),
             search: LineEdit::default(),
             search_focus: false,
             search_timer: false,
@@ -258,6 +284,7 @@ pub fn create(place: &Pidl, x: i32, y: i32, reload_folder: Arc<Mutex<Option<Stri
             sharing: None,
             share_available: share::available(),
             details: None,
+            navigation_pane: shell::navigation_pane_visible(),
             s,
             icons: HashMap::new(),
             window_active: false,
@@ -273,6 +300,8 @@ pub fn create(place: &Pidl, x: i32, y: i32, reload_folder: Arc<Mutex<Option<Stri
         };
         let rc = Rc::new(FrameSlot {
             frame: RefCell::new(frame), navigation_wake: Cell::new(false), search_wake: Cell::new(false),
+            crumb_wake: Cell::new(false),
+            operation_wake: Cell::new(None),
         });
         FRAMES.with(|f| f.borrow_mut().push((hwnd, rc.clone())));
         // The frame becomes the whole window except Windows' resize borders.
@@ -516,7 +545,7 @@ impl Frame {
     fn view_rect(&self) -> RECT {
         let r = client(self.hwnd);
         let right = if self.details.is_some() { self.detail_rect().left } else { r.right };
-        RECT { left: 0, top: self.chrome_px(), right, bottom: r.bottom.max(self.chrome_px()) }
+        RECT { left: 0, top: self.chrome_px(), right, bottom: r.bottom }
     }
 
     fn detail_rect(&self) -> RECT {
@@ -541,6 +570,23 @@ impl Frame {
         Ok(())
     }
 
+    fn toggle_navigation_pane(&mut self) -> windows_core::Result<()> {
+        self.drain_navigation();
+        let visible = !self.navigation_pane;
+        let focused = unsafe { GetFocus() };
+        let focused_view = self.tab().is_some_and(|tab| tab.focused_items(focused).is_some());
+        let hosts = self.tabs.iter().map(|tab| tab.navigation_browser(visible)).collect::<windows_core::Result<Vec<_>>>()?;
+        for (index, (tab, host)) in self.tabs.iter_mut().zip(hosts).enumerate() {
+            tab.replace_navigation_browser(host, index == self.active);
+        }
+        if focused_view {
+            self.focus_view();
+        }
+        self.navigation_pane = visible;
+        shell::set_navigation_pane_visible(visible);
+        Ok(())
+    }
+
     fn tab(&self) -> Option<&Tab> {
         self.tabs.get(self.active)
     }
@@ -552,7 +598,7 @@ impl Frame {
     fn add_tab(&mut self, place: &Pidl) -> windows_core::Result<()> {
         let id = self.next_id;
         self.next_id += 1;
-        let t = Tab::new(self.hwnd, id, self.view_rect())?;
+        let t = Tab::new(self.hwnd, id, self.view_rect(), self.navigation_pane)?;
         t.browse(place)?;
         self.suspend_search();
         if let Some(old) = self.tab() {
@@ -567,7 +613,7 @@ impl Frame {
     fn add_background_tab(&mut self, place: &Pidl) -> windows_core::Result<()> {
         let id = self.next_id;
         self.next_id += 1;
-        let t = Tab::new(self.hwnd, id, self.view_rect())?;
+        let t = Tab::new(self.hwnd, id, self.view_rect(), self.navigation_pane)?;
         t.show(false);
         t.browse(place)?;
         self.tabs.insert(self.active + 1, t);
@@ -607,7 +653,6 @@ impl Frame {
             t.set_rect(self.view_rect());
             t.show(true);
         }
-        self.address = None;
         self.sync_edit();
         self.submit_search();
         self.title();
@@ -681,6 +726,7 @@ impl Frame {
             can_up: t.is_some_and(|t| t.can_up() || !t.query.is_empty()),
             crumbs: t.map(|t| t.crumbs.iter().map(|c| c.0.as_str()).collect()).unwrap_or_default(),
             address: self.address.as_ref(),
+            address_scroll: self.address_scroll,
             search: &self.search,
             search_focus: self.search_focus,
             hover: self.hover,
@@ -721,7 +767,9 @@ impl Frame {
             return;
         }
         self.laid_out = now;
+        self.address_scroll = None;
         self.resize_canvas(r.right, k);
+        self.addresses.place(self.hwnd, k, r.right as f32 / k);
         let details = self.detail_rect();
         if let Some(pane) = self.details.as_mut() {
             if let Err(error) = pane.place(details, k) {
@@ -772,6 +820,9 @@ impl Frame {
     }
 
     fn edit_address(&mut self) {
+        self.addresses.close();
+        self.release_address_pointer();
+        self.address_scroll = None;
         let text = self
             .tab()
             .and_then(|t| t.item.as_ref())
@@ -787,7 +838,62 @@ impl Frame {
         self.draw();
     }
 
+    fn address_pointer(&mut self, x: i32, extend: bool, drag: bool) -> bool {
+        let k = self.scale();
+        let width = client(self.hwnd).right as f32 / k;
+        let Some(edit) = self.address.as_mut() else { return false };
+        let (position, scroll, keep_scrolling) =
+            chrome::address_hit(&self.canvas, edit, width, self.address_scroll, x as f32 / k, drag);
+        self.address_scroll = Some(scroll);
+        edit.seek_utf16(position, extend);
+        self.draw();
+        keep_scrolling
+    }
+
+    fn move_address_pointer(&mut self, x: i32) -> bool {
+        let Some(last) = self.address_pointer_x else { return false };
+        self.address_pointer_x = Some(x);
+        if x != last {
+            self.scroll_address_drag();
+        }
+        true
+    }
+
+    fn scroll_address_drag(&mut self) {
+        let scrolling = self.address_pointer_x.is_some_and(|x| self.address_pointer(x, true, true));
+        if scrolling == self.address_scroll_timer {
+            return;
+        }
+        if scrolling {
+            // The pointer can stop moving at a monitor edge while text remains hidden.
+            self.address_scroll_timer = unsafe {
+                SetTimer(Some(self.hwnd), TIMER_ADDRESS_SCROLL, ADDRESS_SCROLL_INTERVAL_MS, None)
+            } != 0;
+        } else {
+            self.stop_address_drag_timer();
+        }
+    }
+
+    fn stop_address_drag_timer(&mut self) {
+        if std::mem::take(&mut self.address_scroll_timer) {
+            unsafe { let _ = KillTimer(Some(self.hwnd), TIMER_ADDRESS_SCROLL); }
+        }
+    }
+
+    fn cancel_address_drag(&mut self) -> bool {
+        self.stop_address_drag_timer();
+        self.address_pointer_x.take().is_some()
+    }
+
+    fn release_address_pointer(&mut self) {
+        if self.cancel_address_drag() {
+            unsafe { let _ = ReleaseCapture(); }
+        }
+    }
+
     fn edit_search(&mut self) {
+        self.addresses.close();
+        self.release_address_pointer();
         self.address = None;
         self.search_focus = true;
         self.search.select_all();
@@ -798,6 +904,8 @@ impl Frame {
     }
 
     fn end_edit(&mut self) {
+        self.addresses.close();
+        self.release_address_pointer();
         self.address = None;
         self.search_focus = false;
         self.draw();
@@ -805,6 +913,7 @@ impl Frame {
 
     fn act(&mut self, h: Hit) {
         let k = self.scale();
+        self.crumb_menu = None;
         match h {
             Hit::Back => self.go(Move::Back),
             Hit::Forward => self.go(Move::Forward),
@@ -826,6 +935,7 @@ impl Frame {
                     self.browse_active(&p);
                 }
             }
+            Hit::CrumbChildren(_) | Hit::CrumbAncestors(_) => self.open_breadcrumb_menu(h, k),
             Hit::Address => self.edit_address(),
             Hit::Search => self.edit_search(),
             Hit::Tab(i) => self.switch(i),
@@ -848,6 +958,53 @@ impl Frame {
             Hit::None | Hit::Caption => {}
         }
         self.draw();
+    }
+
+    fn open_breadcrumb_menu(&mut self, hit: Hit, scale: f32) {
+        let Some(span) = self.spans.iter().find(|span| span.hit == hit) else { return };
+        let Some(tab) = self.tab() else { return };
+        let mut at = POINT {
+            x: (span.left * scale).round() as i32,
+            y: ((L::BOX_TOP + L::BOX_H) * scale).round() as i32,
+        };
+        unsafe { let _ = ClientToScreen(self.hwnd, &mut at); }
+        match hit {
+            Hit::CrumbAncestors(count) => {
+                let entries: Vec<_> = tab.crumbs.iter().take(count).cloned().collect();
+                if let Some(folder) = breadcrumb::choose(self.hwnd, &entries, at) {
+                    self.browse_active(folder);
+                }
+            }
+            Hit::CrumbChildren(index) => {
+                let Some((_, parent)) = tab.crumbs.get(index) else { return };
+                let Some(source) = tab.history.current().cloned() else { return };
+                let parent = parent.clone();
+                let id = tab.id;
+                self.crumb_request = self.crumb_request.wrapping_add(1);
+                self.crumb_menu = Some((at, source));
+                if self.crumb_worker.is_none() {
+                    match breadcrumb::Worker::new(self.hwnd) {
+                        Ok(worker) => self.crumb_worker = Some(worker),
+                        Err(error) => log::line(&format!("Files breadcrumb worker failed: {error}")),
+                    }
+                }
+                if let Some(worker) = &self.crumb_worker {
+                    worker.submit(id, self.crumb_request, parent);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn breadcrumb_results(&mut self) {
+        if let Some(reply) = self.crumb_worker.as_ref().and_then(breadcrumb::Worker::take)
+            && reply.generation == self.crumb_request
+            && let Some((at, source)) = self.crumb_menu.take()
+            && self.tab().is_some_and(|t| t.id == reply.tab && t.history.current() == Some(&source))
+            && let Some(folder) = breadcrumb::choose(self.hwnd, &reply.entries, at)
+        {
+            self.browse_active(folder);
+        }
     }
 
     fn go(&mut self, m: Move) {
@@ -920,9 +1077,8 @@ impl Frame {
                 return;
             }
             Cmd::New => {
-                if t.path.is_some() && t.query.is_empty() && let Some(folder) = t.history.current() {
-                    self.submit_operation(t.id, operations::Action::NewFolder(folder.clone(), self.s.new_folder));
-                }
+                let (cmd, _, x, _, _, l, r) = L::CMD_LABELLED[0];
+                self.new_item(below(L::label_bounds(w, cmd, x, l, r).1), false);
                 return;
             }
             Cmd::Sort => {
@@ -936,7 +1092,12 @@ impl Frame {
             Cmd::View => {
                 if let Some(v) = &fv {
                     let (cmd, _, x, _, _, l, r) = L::CMD_LABELLED[2];
-                    menus::view(self.hwnd, v, self.s, below(L::label_bounds(w, cmd, x, l, r).1))
+                    match menus::view(self.hwnd, v, self.s, below(L::label_bounds(w, cmd, x, l, r).1), self.navigation_pane, self.details.is_some()) {
+                        Ok(menus::ViewAction::NavigationPane) => self.toggle_navigation_pane(),
+                        Ok(menus::ViewAction::DetailsPane) => self.toggle_details(),
+                        Ok(menus::ViewAction::None) => Ok(()),
+                        Err(error) => Err(error),
+                    }
                 } else {
                     Ok(())
                 }
@@ -967,13 +1128,42 @@ impl Frame {
         log::line(&format!("command {c:?}: {r:?}"));
     }
 
+    fn new_item(&mut self, at: POINT, folder_only: bool) {
+        let Some(tab) = self.tab().filter(|tab| tab.path.is_some() && tab.query.is_empty()) else { return };
+        let folder_label = folder_only.then_some(self.s.folder);
+        if tab.shell_view().is_some_and(|view| menu::new_item(&view, at, self.s.new, folder_label)) {
+            return;
+        }
+        if folder_only && let Some(folder) = tab.history.current().cloned() {
+            self.submit_operation(tab.id, operations::Action::NewFolder(folder, self.s.new_folder));
+        }
+    }
+
     fn accelerator(&mut self, msg: &MSG) -> Accelerator {
         let vk = VIRTUAL_KEY(msg.wParam.0 as u16);
         let ctrl = key_down(VK_CONTROL);
         let alt = key_down(VK_MENU);
+        let shift = key_down(VK_SHIFT);
         let in_frame = msg.hwnd == self.hwnd;
         let in_edit = if in_frame { self.address.is_some() || self.search_focus } else { class_of(msg.hwnd) == "Edit" };
         let items = self.tab().filter(|_| !in_frame && !in_edit).and_then(|t| t.focused_items(msg.hwnd));
+        if vk == VK_N && crate::file_commands::new_folder_shortcut(in_frame, ctrl, shift, alt) {
+            if in_edit {
+                self.end_edit();
+            }
+            let mut at = POINT { x: 0, y: self.chrome_px() };
+            unsafe { let _ = ClientToScreen(self.hwnd, &mut at); }
+            self.new_item(at, true);
+            return Accelerator::Handled;
+        }
+        if vk == VK_F4 && !alt {
+            if self.address.is_none() {
+                self.edit_address();
+            }
+            let k = self.scale();
+            self.addresses.history(self.hwnd, k, client(self.hwnd).right as f32 / k);
+            return Accelerator::Handled;
+        }
         let ours = match vk {
             VK_ESCAPE if !in_edit && self.clear_search() => {
                 self.draw();
@@ -985,7 +1175,6 @@ impl Frame {
             VK_BACK if !ctrl && !alt && crate::edit::backspace_navigates(in_edit, items.is_some()) => Some(Hit::Back),
             VK_F5 => Some(Hit::Refresh),
             VK_F4 if alt => Some(Hit::Close),
-            VK_F4 if !alt => Some(Hit::Address),
             VK_L if ctrl => Some(Hit::Address),
             VK_D if alt => Some(Hit::Address),
             VK_E | VK_F if ctrl => Some(Hit::Search),
@@ -1036,21 +1225,32 @@ impl Frame {
     /// Keys while the address or search box has the focus.
     fn edit_key(&mut self, vk: VIRTUAL_KEY) -> bool {
         let ctrl = key_down(VK_CONTROL);
+        let shift = key_down(VK_SHIFT);
         let searching = self.search_focus;
         let Some(e) = (if searching { Some(&mut self.search) } else { self.address.as_mut() }) else { return false };
         match vk {
-            VK_LEFT => e.left(),
-            VK_RIGHT => e.right(),
-            VK_HOME => e.home(),
-            VK_END => e.end(),
+            VK_UP | VK_DOWN if !searching => return self.addresses.step(vk == VK_DOWN),
+            VK_LEFT => e.left_with_selection(shift),
+            VK_RIGHT => e.right_with_selection(shift),
+            VK_HOME => e.edge(false, shift),
+            VK_END => e.edge(true, shift),
             VK_DELETE => e.delete(),
             VK_A if ctrl => e.select_all(),
+            VK_C | VK_X if ctrl => {
+                let text = e.selected_text();
+                if !text.is_empty() && menus::copy_text(self.hwnd, &text) && vk == VK_X {
+                    e.delete();
+                }
+            }
             VK_V if ctrl => {
                 if let Some(s) = menus::clipboard_text(self.hwnd) {
                     e.insert(&s);
                 }
             }
             VK_ESCAPE => {
+                if !searching && self.addresses.close() {
+                    return true;
+                }
                 if searching {
                     self.clear_search();
                 }
@@ -1059,23 +1259,43 @@ impl Frame {
                 return true;
             }
             VK_RETURN => {
-                let text = e.text();
-                self.end_edit();
                 if searching {
+                    self.end_edit();
                     self.submit_search();
+                    self.focus_view();
                 } else {
-                    self.go_to(&text);
+                    let text = self.addresses.selected().map(str::to_owned).unwrap_or_else(|| e.text());
+                    self.navigate_address(&text);
                 }
-                self.focus_view();
                 return true;
             }
             _ => return false,
         }
         if searching {
             self.search_changed();
+        } else {
+            if vk != VK_C {
+                self.address_scroll = None;
+            }
+            if vk == VK_DELETE || (ctrl && (vk == VK_V || vk == VK_X)) {
+                self.address_changed();
+            }
         }
         self.draw();
         true
+    }
+
+    fn address_changed(&mut self) {
+        self.address_scroll = None;
+        if let Some(edit) = &self.address {
+            self.addresses.changed(self.hwnd, edit.text());
+        }
+    }
+
+    fn navigate_address(&mut self, text: &str) {
+        self.end_edit();
+        self.go_to(text);
+        self.focus_view();
     }
 
     fn go_to(&mut self, text: &str) {
@@ -1102,15 +1322,15 @@ impl Frame {
     }
 
     fn operation_results(&mut self, worker_id: usize) {
+        self.drain_navigation();
         let Some(worker) = self.operations.as_ref().filter(|worker| worker.id == worker_id) else { return };
         for response in worker.take() {
             match response {
-                operations::Response::Address { tab, request, destination } => {
-                    if self.tabs.iter().any(|t| t.id == tab && t.address_generation == request) {
+                operations::Response::Address { tab, request, text, destination } => {
+                    if let Some(index) = self.tabs.iter().position(|t| t.id == tab && t.address_generation == request) {
                         match destination {
-                            Ok(Some(folder)) => self.browse_tab(tab, &folder),
+                            Ok(folder) => self.browse_tab_at(index, &folder, Some(TypedAddress { request, text })),
                             Err(_) => unsafe { let _ = MessageBeep(MB_ICONWARNING); },
-                            Ok(None) => {}
                         }
                     }
                 }
@@ -1152,19 +1372,27 @@ impl Frame {
     fn browse_tab(&mut self, id: usize, folder: &Pidl) {
         let index = if id == 0 { Some(self.active) } else { self.tabs.iter().position(|t| t.id == id) };
         let Some(index) = index else { return };
+        self.browse_tab_at(index, folder, None);
+    }
+
+    fn browse_tab_at(&mut self, index: usize, folder: &Pidl, typed: Option<TypedAddress>) {
         if index == self.active {
             self.clear_search();
         }
-        if let Some(tab) = self.tabs.get_mut(index) {
+        let tab = &mut self.tabs[index];
+        if typed.is_none() {
             tab.invalidate_address();
-            if index != self.active {
-                tab.clear_search(false);
-            }
-            let _ = tab.browse(folder);
         }
+        if index != self.active {
+            tab.clear_search(false);
+        }
+        let _ = tab.browse_with_address(folder, typed);
     }
 
     fn sync_edit(&mut self) {
+        self.release_address_pointer();
+        self.address = None;
+        self.addresses.close();
         let query = self.tab().map(|t| t.query.clone()).unwrap_or_default();
         self.search.set(&query);
         self.search.end();
@@ -1320,10 +1548,11 @@ impl Frame {
         let Some(index) = self.tabs.iter().position(|t| t.folder_browser(browser)) else { return };
         let id = self.tabs[index].id;
         match event {
-            tab::Navigation::Complete(place) => {
-                let changed = self.tabs[index].history.current().is_some_and(|old| {
-                    !unsafe { windows::Win32::UI::Shell::ILIsEqual(old.as_ptr(), place.as_ptr()) }.as_bool()
-                });
+            tab::Navigation::Complete(place, typed) => {
+                if let Some(text) = typed.and_then(|typed| typed.accepted(self.tabs[index].address_generation)) {
+                    self.submit_operation(id, operations::Action::RecordAddress(text));
+                }
+                let changed = self.tabs[index].history.current().is_some_and(|old| !old.equivalent(&place));
                 if changed {
                     self.tabs[index].invalidate_address();
                     if index == self.active {
@@ -1495,6 +1724,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             WM_MOUSEMOVE => {
                 let (x, y) = point(lp);
                 with(hwnd, |f| {
+                    if f.move_address_pointer(x) {
+                        return;
+                    }
                     if !f.tracking {
                         track(hwnd, false);
                         f.tracking = true;
@@ -1525,6 +1757,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let (x, y) = point(lp);
                 with(hwnd, |f| {
                     let h = f.hit(x, y);
+                    f.crumb_menu = None;
+                    if h == Hit::Address && f.address.is_some() {
+                        f.address_pointer_x = Some(x);
+                        f.address_pointer(x, key_down(VK_SHIFT), false);
+                        let _ = SetCapture(hwnd);
+                        return;
+                    }
                     if matches!(h, Hit::Address | Hit::Search) {
                         f.act(h);
                         return;
@@ -1540,6 +1779,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_LBUTTONUP => {
                 let (x, y) = point(lp);
+                if with(hwnd, |f| {
+                    f.move_address_pointer(x);
+                    f.cancel_address_drag()
+                }).unwrap_or(false) {
+                    let _ = ReleaseCapture();
+                    return LRESULT(0);
+                }
                 let _ = ReleaseCapture();
                 if let Some(Some(place)) = with(hwnd, |f| f.tear_off()) {
                     let mut at = POINT::default();
@@ -1558,6 +1804,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     }
                 });
                 LRESULT(0)
+            }
+            WM_CAPTURECHANGED => {
+                with(hwnd, Frame::cancel_address_drag);
+                DefWindowProcW(hwnd, msg, wp, lp)
             }
             WM_MBUTTONUP => {
                 let (x, y) = point(lp);
@@ -1588,6 +1838,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     }
                     if searching {
                         f.search_changed();
+                    } else {
+                        f.address_changed();
                     }
                     f.draw();
                 });
@@ -1627,6 +1879,28 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 if with(hwnd, |f| f.layout()).is_none() {
                     let _ = PostMessageW(Some(hwnd), MSG_RELAYOUT, WPARAM(0), LPARAM(0));
                 }
+                LRESULT(0)
+            }
+            WM_MOVE => {
+                with(hwnd, |f| {
+                    let k = f.scale();
+                    f.addresses.place(hwnd, k, client(hwnd).right as f32 / k);
+                });
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+            address::MSG_COMPLETE => {
+                with(hwnd, |f| {
+                    let k = f.scale();
+                    f.addresses.complete(hwnd, k, client(hwnd).right as f32 / k);
+                });
+                LRESULT(0)
+            }
+            address::MSG_PICK => {
+                with(hwnd, |f| {
+                    if let Some(path) = f.addresses.pick(wp.0, lp.0 as usize).map(str::to_owned) {
+                        f.navigate_address(&path);
+                    }
+                });
                 LRESULT(0)
             }
             MSG_RELAYOUT => {
@@ -1705,7 +1979,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 LRESULT(0)
             }
             operations::MSG_OPERATION => {
-                with(hwnd, |f| f.operation_results(wp.0));
+                if let Some(slot) = find(hwnd) && slot.with(hwnd, |f| f.operation_results(wp.0)).is_none() {
+                    slot.operation_wake.set(Some(wp.0));
+                }
+                LRESULT(0)
+            }
+            breadcrumb::MSG_CHILDREN => {
+                if let Some(slot) = find(hwnd) && slot.with(hwnd, Frame::breadcrumb_results).is_none() {
+                    slot.crumb_wake.set(true);
+                }
                 LRESULT(0)
             }
             WM_TIMER if wp.0 == TIMER_CLIPBOARD_NOTICE => {
@@ -1713,6 +1995,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 with(hwnd, |f| {
                     if let Some(tip) = &mut f.clipboard_notice {
                         tip.hide();
+                    }
+                });
+                LRESULT(0)
+            }
+            WM_TIMER if wp.0 == TIMER_ADDRESS_SCROLL => {
+                with(hwnd, |f| {
+                    if f.address_scroll_timer {
+                        f.scroll_address_drag();
                     }
                 });
                 LRESULT(0)

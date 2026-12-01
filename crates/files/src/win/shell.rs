@@ -10,7 +10,7 @@ use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree, IDataObject};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Ole::{DROPEFFECT_COPY, DROPEFFECT_MOVE, DROPEFFECT_NONE, IDropTarget};
-use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+use windows::Win32::System::Registry::{HKEY_CURRENT_USER, REG_DWORD, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::System::SystemServices::{MK_CONTROL, MK_SHIFT, SFGAO_BROWSABLE, SFGAO_FOLDER, SFGAO_LINK};
 use windows::Win32::UI::Controls::SetWindowTheme;
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
@@ -53,6 +53,10 @@ impl Pidl {
 
     pub fn as_ptr(&self) -> *const ITEMIDLIST {
         self.0.as_ptr() as *const ITEMIDLIST
+    }
+
+    pub fn equivalent(&self, other: &Self) -> bool {
+        unsafe { ILIsEqual(self.as_ptr(), other.as_ptr()).as_bool() }
     }
 
     pub fn item(&self) -> Result<IShellItem> {
@@ -197,6 +201,27 @@ pub fn start_folder() -> StartFolder {
         )
     };
     StartFolder::from_launch_to(result.is_ok().then_some(value))
+}
+
+const FILES_SETTINGS: PCWSTR = w!("Software\\explorust\\Files");
+const NAVIGATION_PANE: PCWSTR = w!("NavigationPane");
+
+pub fn navigation_pane_visible() -> bool {
+    let mut value = 1u32;
+    let mut size = size_of::<u32>() as u32;
+    unsafe {
+        RegGetValueW(HKEY_CURRENT_USER, FILES_SETTINGS, NAVIGATION_PANE, RRF_RT_REG_DWORD, None,
+            Some((&mut value as *mut u32).cast()), Some(&mut size)).is_err()
+            || value != 0
+    }
+}
+
+pub fn set_navigation_pane_visible(visible: bool) {
+    let value = u32::from(visible);
+    unsafe {
+        let _ = SHSetValueW(HKEY_CURRENT_USER, FILES_SETTINGS, NAVIGATION_PANE, REG_DWORD.0,
+            Some((&value as *const u32).cast()), size_of::<u32>() as u32);
+    }
 }
 
 pub fn open_start_folder(folder: StartFolder) -> Option<Pidl> {

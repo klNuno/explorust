@@ -33,6 +33,15 @@ impl<T> Inbox<T> {
         true
     }
 
+    pub fn replace_pending(&self, job: T) {
+        let mut state = self.0.lock().unwrap();
+        if !state.closed {
+            state.jobs.clear();
+            state.jobs.push_back(job);
+            state.wake();
+        }
+    }
+
     pub fn stop(&self, last: T) {
         self.close(last, |_| false);
     }

@@ -2,30 +2,40 @@
 //! the process asked for, and the clipboard text the edit boxes paste.
 
 use crate::text::Strings;
-use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND, POINT};
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND, POINT};
 use windows::Win32::Storage::EnhancedStorage::{PKEY_DateModified, PKEY_ItemNameDisplay, PKEY_ItemTypeText, PKEY_Size};
-use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
-use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData};
+use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_core::PCWSTR;
 
-fn popup(hwnd: HWND, items: &[(u32, &str, bool)], at: POINT) -> u32 {
+pub(super) fn popup(hwnd: HWND, items: &[(u32, &str, bool)], at: POINT) -> u32 {
     unsafe {
         let Ok(m) = CreatePopupMenu() else { return 0 };
-        for &(id, label, checked) in items {
+        append_items(m, items);
+        let r = track(m, hwnd, at);
+        let _ = DestroyMenu(m);
+        r
+    }
+}
+
+fn append_items(menu: HMENU, items: &[(u32, &str, bool)]) {
+    for &(id, label, checked) in items {
+        unsafe {
             if id == 0 {
-                let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
+                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             } else {
                 let w = shelldata::wide(label);
                 let flags = if checked { MF_STRING | MF_CHECKED } else { MF_STRING };
-                let _ = AppendMenuW(m, flags, id as usize, PCWSTR(w.as_ptr()));
+                let _ = AppendMenuW(menu, flags, id as usize, PCWSTR(w.as_ptr()));
             }
         }
-        let r = TrackPopupMenuEx(m, (TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN).0, at.x, at.y, hwnd, None);
-        let _ = DestroyMenu(m);
-        r.0 as u32
     }
+}
+
+fn track(menu: HMENU, owner: HWND, at: POINT) -> u32 {
+    unsafe { TrackPopupMenuEx(menu, (TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN).0, at.x, at.y, owner, None) }.0 as u32
 }
 
 pub fn sort(hwnd: HWND, v: &IFolderView2, s: &Strings, at: POINT) -> windows_core::Result<()> {
@@ -62,18 +72,45 @@ const VIEWS: [(FOLDERVIEWMODE, i32); 8] = [
     (FVM_CONTENT, 32),
 ];
 
-pub fn view(hwnd: HWND, v: &IFolderView2, s: &Strings, at: POINT) -> windows_core::Result<()> {
+pub enum ViewAction {
+    None,
+    NavigationPane,
+    DetailsPane,
+}
+
+pub fn view(hwnd: HWND, v: &IFolderView2, s: &Strings, at: POINT, navigation: bool, details: bool) -> windows_core::Result<ViewAction> {
     let (mut mode, mut size) = (FVM_AUTO, 0);
     let _ = unsafe { v.GetViewModeAndIconSize(&mut mode, &mut size) };
     let current = VIEWS.iter().position(|&(m, sz)| m == mode && (m != FVM_ICON || sz == size));
     let items: Vec<(u32, &str, bool)> =
         (0..VIEWS.len()).map(|i| (i as u32 + 1, s.views[i], current == Some(i))).collect();
-    let pick = popup(hwnd, &items, at) as usize;
-    if (1..=VIEWS.len()).contains(&pick) {
-        let (m, sz) = VIEWS[pick - 1];
-        return unsafe { v.SetViewModeAndIconSize(m, sz) };
+    const NAVIGATION: u32 = 20;
+    const DETAILS: u32 = 21;
+    let pick = unsafe {
+        let menu = CreatePopupMenu()?;
+        append_items(menu, &items);
+        if let Ok(show) = CreatePopupMenu() {
+            append_items(show, &[(NAVIGATION, s.navigation_pane, navigation), (DETAILS, s.details_pane, details)]);
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            let label = shelldata::wide(s.show);
+            if AppendMenuW(menu, MF_POPUP, show.0 as usize, PCWSTR(label.as_ptr())).is_err() {
+                let _ = DestroyMenu(show);
+            }
+        }
+        let pick = track(menu, hwnd, at);
+        let _ = DestroyMenu(menu);
+        pick
+    };
+    match pick {
+        NAVIGATION => Ok(ViewAction::NavigationPane),
+        DETAILS => Ok(ViewAction::DetailsPane),
+        _ => {
+            if let Some(&(mode, size)) = (pick as usize).checked_sub(1).and_then(|i| VIEWS.get(i)) {
+                unsafe { v.SetViewModeAndIconSize(mode, size)? };
+            }
+            Ok(ViewAction::None)
+        }
     }
-    Ok(())
 }
 
 /// See more: select all, select none, properties.
@@ -93,9 +130,33 @@ pub fn more(hwnd: HWND, v: &IFolderView2, s: &Strings, at: POINT) -> windows_cor
     Ok(false)
 }
 
+const CF_UNICODETEXT: u32 = 13;
+
+pub fn copy_text(hwnd: HWND, text: &str) -> bool {
+    let wide = shelldata::wide(text);
+    unsafe {
+        let Ok(memory) = GlobalAlloc(GMEM_MOVEABLE, wide.len() * size_of::<u16>()) else { return false };
+        let ptr = GlobalLock(memory).cast::<u16>();
+        if ptr.is_null() {
+            let _ = GlobalFree(Some(memory));
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+        let _ = GlobalUnlock(memory);
+        let mut copied = false;
+        if OpenClipboard(Some(hwnd)).is_ok() {
+            copied = EmptyClipboard().is_ok() && SetClipboardData(CF_UNICODETEXT, Some(HANDLE(memory.0))).is_ok();
+            let _ = CloseClipboard();
+        }
+        if !copied {
+            let _ = GlobalFree(Some(memory));
+        }
+        copied
+    }
+}
+
 /// Unicode text on the clipboard.
 pub fn clipboard_text(hwnd: HWND) -> Option<String> {
-    const CF_UNICODETEXT: u32 = 13;
     unsafe {
         OpenClipboard(Some(hwnd)).ok()?;
         let h: HANDLE = GetClipboardData(CF_UNICODETEXT).unwrap_or_default();
