@@ -9,9 +9,7 @@ use windows::Win32::System::Registry::{
     RegCloseKey, RegNotifyChangeKeyValue, RegOpenKeyExW,
 };
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
-use windows::Win32::UI::WindowsAndMessaging::{
-    PostMessageW, SMTO_ABORTIFHUNG, SMTO_BLOCK, SendMessageTimeoutW,
-};
+use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 use windows_core::{PCWSTR, w};
 
 struct Key(isize);
@@ -82,21 +80,7 @@ pub(super) struct Watch {
 }
 
 impl Watch {
-    pub(super) fn arm(pinning: bool) -> Self {
-        if pinning && let Some(hwnd) = bus::target(bus::Owner::Taskbar) {
-            // SAFETY: the synchronous message carries no pointers. The taskbar reads only Favorites.
-            let _ = unsafe {
-                SendMessageTimeoutW(
-                    hwnd,
-                    bus::MSG_TASKBAR_BEFORE_PIN,
-                    WPARAM(0),
-                    LPARAM(0),
-                    SMTO_ABORTIFHUNG | SMTO_BLOCK,
-                    200,
-                    None,
-                )
-            };
-        }
+    pub(super) fn arm() -> Self {
         Self {
             notify: Notify::open(),
             before: snapshot(),

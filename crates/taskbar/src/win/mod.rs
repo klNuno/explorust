@@ -13,6 +13,8 @@ mod log;
 mod menu;
 mod notification_state;
 mod peek;
+mod pin_changes;
+mod pin_links;
 mod pin_worker;
 mod pin_order;
 mod popup;

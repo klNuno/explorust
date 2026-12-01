@@ -6,6 +6,7 @@ pub const ID_LAUNCH: u32 = 1;
 pub const ID_PIN: u32 = 2;
 pub const ID_CLOSE: u32 = 3;
 pub const ID_END_TASK: u32 = 4;
+pub const ID_UNPIN: u32 = 5;
 pub const ID_PINNED: u32 = 100;
 pub const ID_RECENT: u32 = 300;
 pub const ID_TASK: u32 = 500;
@@ -37,6 +38,7 @@ pub enum Entry {
 pub enum Pick {
     Launch,
     Pin,
+    Unpin,
     Close,
     EndTask,
     Pinned(usize),
@@ -48,6 +50,7 @@ pub fn pick(id: u32) -> Option<Pick> {
     Some(match id {
         ID_LAUNCH => Pick::Launch,
         ID_PIN => Pick::Pin,
+        ID_UNPIN => Pick::Unpin,
         ID_CLOSE => Pick::Close,
         ID_END_TASK => Pick::EndTask,
         i if (ID_PINNED..ID_RECENT).contains(&i) => Pick::Pinned((i - ID_PINNED) as usize),
@@ -55,6 +58,11 @@ pub fn pick(id: u32) -> Option<Pick> {
         i if (ID_TASK..ID_TASK + 200).contains(&i) => Pick::Task((i - ID_TASK) as usize),
         _ => return None,
     })
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn pin_action_log(key: &str, pick: Pick) -> String {
+    format!("jump list {}: {pick:?}", crate::model::app_key(key))
 }
 
 /// Escapes `&` so a file name is not read as an access key.
@@ -80,12 +88,12 @@ pub fn build(i: &Input, french: bool) -> Vec<Entry> {
     section(&mut out, recent_title, &i.recent, ID_RECENT);
     section(&mut out, t("Tasks", "Tâches"), &i.tasks, ID_TASK);
     out.push(Entry::Item(ID_LAUNCH, plain(&i.app)));
-    let pin = if i.pinned_to_bar {
-        t("Unpin from taskbar", "Détacher de la barre des tâches")
+    let (id, pin) = if i.pinned_to_bar {
+        (ID_UNPIN, t("Unpin from taskbar", "Détacher de la barre des tâches"))
     } else {
-        t("Pin to taskbar", "Épingler à la barre des tâches")
+        (ID_PIN, t("Pin to taskbar", "Épingler à la barre des tâches"))
     };
-    out.push(Entry::Item(ID_PIN, pin.to_string()));
+    out.push(Entry::Item(id, pin.to_string()));
     if i.end_task && i.windows > 0 {
         // Windows' own label, from Windows.UI.ShellCommon's resources.
         let label = if i.windows > 1 {
@@ -105,7 +113,29 @@ pub fn build(i: &Input, french: bool) -> Vec<Entry> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pin_action_log_omits_shortcut_arguments() {
+        let key = "c:\\app.exe\0--profile private";
+        assert_eq!(
+            super::pin_action_log(key, super::Pick::Unpin),
+            r"jump list c:\app.exe: Unpin"
+        );
+    }
     use super::*;
+
+    #[test]
+    fn displayed_pin_and_unpin_actions_decode_differently_after_a_refresh() {
+        fn pin_choice(pinned_to_bar: bool) -> Pick {
+            let input = Input { pinned_to_bar, ..Input::default() };
+            build(&input, false).into_iter().find_map(|entry| match entry {
+                Entry::Item(id, label) if label.ends_with("from taskbar") || label.ends_with("to taskbar") => pick(id),
+                _ => None,
+            }).unwrap()
+        }
+
+        assert_eq!(pin_choice(false), Pick::Pin);
+        assert_eq!(pin_choice(true), Pick::Unpin);
+    }
 
     #[test]
     fn running_app_without_lists() {
@@ -141,7 +171,7 @@ mod tests {
         assert_eq!(e[15], Entry::Header("Tâches"));
         assert_eq!(e[16], Entry::Item(ID_TASK, "New window".into()));
         assert_eq!(e[18], Entry::Item(ID_LAUNCH, "A && B".into()));
-        assert_eq!(e[19], Entry::Item(ID_PIN, "Détacher de la barre des tâches".into()));
+        assert_eq!(e[19], Entry::Item(ID_UNPIN, "Détacher de la barre des tâches".into()));
         assert_eq!(e[20], Entry::Item(ID_CLOSE, "Fermer toutes les fenêtres".into()));
     }
 

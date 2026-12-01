@@ -4,6 +4,7 @@ use crate::pins::{Read, ReadUpdate, Reads};
 use shelldata::{
     Image, icons,
     items::{self, PinItem},
+    pin_identity::PinIdentity,
     taskband,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -21,6 +22,7 @@ pub struct PinData {
     pub name: String,
     /// The program the pin's shortcut starts, lowercase (see `model::PinKey`).
     pub target: Option<String>,
+    pub identity: Option<PinIdentity>,
     pub launch: Launch,
     pub file_explorer: bool,
     pub icon: Option<Image>,
@@ -29,6 +31,7 @@ pub struct PinData {
 pub enum Update {
     Slots(Vec<Vec<u8>>),
     Resolved(usize, Option<(String, PinData)>),
+    IdentityUnavailable(usize),
     FileExplorer(usize),
     Icon(usize, Image),
 }
@@ -123,6 +126,9 @@ impl PinJob {
             result.file_explorer |= pin.file_explorer;
             pin.file_explorer = result.file_explorer;
         }
+        if matches!(read, Read::Identity) && data.is_none() && !sink.post(Update::IdentityUnavailable(slot)) {
+            return false;
+        }
         match update {
             ReadUpdate::Publish | ReadUpdate::Remove => sink.post(Update::Resolved(slot, data)),
             ReadUpdate::Merge if !was_explorer && result.file_explorer => {
@@ -194,6 +200,7 @@ fn load_pins(
                 return job.post(sink, slot, Read::Identity, None);
             };
             let data = PinData {
+                identity: Some(item.pin_identity()),
                 name: item.name,
                 target: item.target,
                 launch: Launch::Pidl(item.pidl.clone()),
@@ -221,6 +228,7 @@ fn load_pins(
             let data = PinData {
                 name: shortcut.name,
                 target: None,
+                identity: None,
                 launch: Launch::Path(shortcut.path),
                 file_explorer: shortcut.explorer,
                 icon: None,
@@ -253,7 +261,7 @@ fn run_readers(
     }
 }
 
-fn spawn_sta(name: &'static str, run: impl FnOnce() + Send + 'static) {
+pub(super) fn spawn_sta(name: &'static str, run: impl FnOnce() + Send + 'static) {
     let thread = std::thread::Builder::new()
         .name(name.into())
         .spawn(move || {
@@ -268,10 +276,6 @@ fn spawn_sta(name: &'static str, run: impl FnOnce() + Send + 'static) {
     if let Err(error) = thread {
         log::line(&format!("{name} could not start: {error}"));
     }
-}
-
-pub fn image(item: &PinItem, px: i32) -> Option<Image> {
-    image_for_key(&item.item, &item.key, px)
 }
 
 fn image_for_key(item: &IShellItem, key: &str, px: i32) -> Option<Image> {

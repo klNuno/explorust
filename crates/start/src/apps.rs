@@ -3,7 +3,7 @@
 //! shell item (desktop apps); and the pins file.
 
 use crate::{log, model};
-use shelldata::Image;
+use shelldata::{Image, items, pin_identity::{Shortcut, TASKBAR_PINS}};
 use std::path::PathBuf;
 use windows::Win32::Foundation::{FILETIME, HWND, SIZE};
 use windows::Win32::Graphics::Gdi::{
@@ -30,6 +30,18 @@ pub struct App {
     pub icon: Option<Image>,
     /// Unix seconds the app was installed, when Windows tells.
     pub installed: Option<i64>,
+    pub taskbar: Option<TaskbarApp>,
+}
+
+#[derive(PartialEq, Eq)]
+pub struct TaskbarApp {
+    shortcut: Option<Shortcut>,
+}
+
+impl TaskbarApp {
+    pub(crate) fn is_pinned(&self, id: &str) -> Option<bool> {
+        TASKBAR_PINS.lock().unwrap().is_pinned(id, self.shortcut.as_ref())
+    }
 }
 
 pub fn take_pwstr(p: PWSTR) -> String {
@@ -97,7 +109,10 @@ pub fn load(icon_px: i32) -> Option<Vec<App>> {
                 _ => None,
             };
             let icon = item.cast::<IShellItemImageFactory>().ok().and_then(|f| image(&f, icon_px));
-            out.push(App { name, aumid, icon, installed });
+            let taskbar = item2.as_ref().filter(|item| items::app_can_pin(item)).map(|item| TaskbarApp {
+                shortcut: (!aumid.contains('!')).then(|| items::pin_shortcut(item)).flatten(),
+            });
+            out.push(App { name, aumid, icon, installed, taskbar });
         }
     }
     out.sort_by_key(|a| model::sort_key(&a.name));

@@ -5,6 +5,7 @@
 
 use super::actions::{self, Launch, LaunchClick};
 use super::embedded::{self, Embedded};
+use super::pin_changes::{self, Request as PinRequest};
 use super::pin_worker::{self, PinData, Update};
 use super::scene::{RightView, Scene, Slot};
 use super::side::{self, Asks, Ctx, Side};
@@ -20,12 +21,11 @@ use super::log;
 use super::notification_state;
 use crate::geom::{self as G, Row};
 use crate::model::{Action, Group, Model};
-use crate::native_pins::NativePins;
 use crate::pins::{self, Pin};
 use crate::theme::Theme;
 use crate::tray::Event as TrayEvent;
 use render::style::{self, Material, Native, Part, WindowStyle};
-use shelldata::items;
+use shelldata::{items, pin_identity::TASKBAR_PINS};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::time::Instant;
@@ -45,6 +45,16 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_core::{HSTRING, PCWSTR, w};
+
+struct JumpMenu {
+    owner: HWND,
+    x: i32,
+    y: i32,
+    key: String,
+    nodes: Vec<menu::Node>,
+    recent: Vec<String>,
+    pin_request: PinRequest,
+}
 
 #[path = "bar_drag.rs"]
 mod drag;
@@ -120,7 +130,8 @@ struct Bar {
     model: Model,
     pins: Vec<Pin<PinData>>,
     pin_inbox: pin_worker::Inbox,
-    native_pins: NativePins,
+    native_pins: Vec<Vec<u8>>,
+    pin_changes: std::sync::mpsc::Sender<PinRequest>,
     pin_order: super::pin_order::PinOrder,
     center_drag: drag::CenterDrag,
     tray_drag: Option<tray_drag::TrayDrag>,
@@ -199,6 +210,7 @@ pub fn run() {
 fn teardown() {
     let bar = BAR.with(|b| b.borrow_mut().take());
     if let Some(mut bar) = bar {
+        *TASKBAR_PINS.lock().unwrap() = Default::default();
         for h in bar.hooks.drain(..) {
             // SAFETY: hooks set by this thread.
             unsafe {
@@ -372,7 +384,8 @@ fn create(class: &HSTRING) -> windows_core::Result<()> {
             model,
             pins: Vec::new(),
             pin_inbox: pin_inbox.clone(),
-            native_pins: NativePins::default(),
+            native_pins: Vec::new(),
+            pin_changes: pin_changes::start(hwnd),
             pin_order: Default::default(),
             center_drag: Default::default(),
             tray_drag: None,
@@ -537,13 +550,13 @@ fn run_effect(e: Effect) {
             }
         }
         Effect::JumpList(i) => {
-            let Some((owner, x, y, key, nodes, recent)) = with_bar(|b| b.jump_list(i)).flatten() else { return };
+            let Some(jump) = with_bar(|b| b.jump_list(i)).flatten() else { return };
             let _ = with_bar(|b| b.set_menu_up(true));
-            let id = menu::track(owner, x, y, &nodes, true);
+            let id = menu::track(jump.owner, jump.x, jump.y, &jump.nodes, true);
             let _ = with_bar(|b| b.set_menu_up(false));
             log::line(&format!("jump list {i}: picked {id}"));
             if let Some(p) = jump::pick(id) {
-                let _ = with_bar(|b| b.jump_pick(&key, p, &recent));
+                let _ = with_bar(|b| b.jump_pick(jump, p));
             }
         }
         Effect::Context(kind, x, y) => {
@@ -699,12 +712,12 @@ impl Bar {
         let n = self.groups.len() + 1;
         self.hover_v.resize(n, 0.0);
         self.press_v.resize(n, 0.0);
-        pins::Focus::reconcile(&mut self.focus, &self.groups, &self.pins, self.native_pins.pidls());
+        pins::Focus::reconcile(&mut self.focus, &self.groups, &self.pins, &self.native_pins);
         self.load_icons();
     }
 
     fn focus_slot(&self) -> Option<usize> {
-        self.focus.as_ref()?.slot(&self.groups, &self.pins, self.native_pins.pidls())
+        self.focus.as_ref()?.slot(&self.groups, &self.pins, &self.native_pins)
     }
 
     fn reload_native_pins(&mut self) {
@@ -721,17 +734,33 @@ impl Bar {
         for update in updates {
             match update {
                 Update::Slots(pidls) => {
+                    TASKBAR_PINS.lock().unwrap().replace(&pidls);
                     self.center_drag.forget_pins();
-                    pins::replace_native(&mut self.pins, &mut self.focus, self.native_pins.pidls(), pidls.len());
+                    pins::replace_native(&mut self.pins, &mut self.focus, &self.native_pins, pidls.len());
                     self.pin_order = super::pin_order::PinOrder::new(pidls.clone());
-                    self.native_pins.replace(pidls);
+                    self.native_pins = pidls;
                     changed = true;
                 }
                 Update::Resolved(slot, item) => {
+                    if let Some(pidl) = self.native_pins.get(slot)
+                        && let Some(identity) = item.as_ref().and_then(|(_, pin)| pin.identity.as_ref())
+                    {
+                        TASKBAR_PINS.lock().unwrap().resolved(pidl, identity.clone());
+                    }
                     if let Some((key, pin)) = &item {
                         log::line(&format!("pin slot {slot}: {} = {key}", pin.name));
                     }
+                    let item = item.map(|(key, pin)| {
+                        let arguments = pin.identity.as_ref().and_then(|identity| identity.shortcut.as_ref())
+                            .map_or("", |shortcut| shortcut.arguments.as_str());
+                        (pins::group_key(key, pin.target.as_deref(), arguments), pin)
+                    });
                     changed |= pins::resolve(&mut self.pins, slot, item);
+                }
+                Update::IdentityUnavailable(slot) => {
+                    if let Some(pidl) = self.native_pins.get(slot) {
+                        TASKBAR_PINS.lock().unwrap().unavailable(pidl);
+                    }
                 }
                 Update::FileExplorer(slot) => {
                     if let Some(item) = self.pins.iter_mut().find(|pin| pin.source == Some(slot))
@@ -750,16 +779,6 @@ impl Bar {
             }
         }
         if changed {
-            let native = &self.native_pins;
-            self.pins.retain(|p| {
-                // A session unpin of File Explorer covers every shortcut that merges into its group.
-                let key = if p.item.as_ref().is_some_and(|item| item.file_explorer) {
-                    crate::task_windows::EXPLORER_KEY
-                } else {
-                    p.key.as_str()
-                };
-                !p.source.is_some_and(|source| native.hides(source, key))
-            });
             self.model.pins = pins::model_keys(
                 &mut self.pins,
                 self.focus.as_mut(),
@@ -770,7 +789,7 @@ impl Bar {
             self.pressed = None;
             self.rebuild();
             for (i, g) in self.groups.iter().enumerate() {
-                log::line(&format!("button {} {} pin={:?} windows={}", i + 1, g.key, g.pin, g.wins.len()));
+                log::line(&format!("button {} {} pin={:?} windows={}", i + 1, g.app_key(), g.pin, g.wins.len()));
             }
         }
         if let Some(scene) = self.scene.as_mut() {
@@ -792,7 +811,7 @@ impl Bar {
             let t = Instant::now();
             let img = self.group_image(g, px);
             if g.pin.is_none() {
-                log::line(&format!("icon {} {}: {} ms", g.key, if img.is_some() { "loaded" } else { "missing" }, t.elapsed().as_millis()));
+                log::line(&format!("icon {} {}: {} ms", g.app_key(), if img.is_some() { "loaded" } else { "missing" }, t.elapsed().as_millis()));
             }
             if let Some(scene) = self.scene.as_mut() {
                 scene.set_icon(&g.key, img);
@@ -1112,7 +1131,7 @@ impl Bar {
         }
         let Some(action) = action(&self.model, &g) else { return };
         if action != Action::Launch {
-            log::line(&format!("click {i} {}: {action:?}", g.key));
+            log::line(&format!("click {i} {}: {action:?}", g.app_key()));
         }
         match action {
             Action::Activate(h) => self.effects.push(Effect::Activate(HWND(h as _))),
@@ -1137,7 +1156,7 @@ impl Bar {
                         let Some(exe) = g.wins.first().and_then(|h| self.exes.get(h)) else { return };
                         Launch::Path(exe.clone())
                     };
-                    let click = LaunchClick { slot: i, key: g.key.clone() };
+                    let click = LaunchClick { slot: i, key: g.app_key().to_owned() };
                     self.effects.push(Effect::Launch(launch, Some(click)));
                 }
                 G::acknowledge_launch(&mut self.press_v[i]);
@@ -1368,7 +1387,7 @@ impl Bar {
                 let mut r = RECT::default();
                 // SAFETY: reads the flyout's rect.
                 let _ = unsafe { GetWindowRect(f.hwnd, &mut r) };
-                log::line(&format!("thumbnails open: button {i} {}, {} windows at {},{} {}x{} in {} ms", g.key, g.wins.len(), r.left, r.top, r.right - r.left, r.bottom - r.top, t.elapsed().as_millis()));
+                log::line(&format!("thumbnails open: button {i} {}, {} windows at {},{} {}x{} in {} ms", g.app_key(), g.wins.len(), r.left, r.top, r.right - r.left, r.bottom - r.top, t.elapsed().as_millis()));
                 self.thumbs = Some(f);
             }
             Err(e) => log::line(&format!("thumbnails: {e}")),
@@ -1455,17 +1474,15 @@ impl Bar {
         }
     }
 
-    /// Jump list of slot `i`: (owner, anchor, app key, menu, recent paths).
-    #[allow(clippy::type_complexity)]
-    fn jump_list(&mut self, i: usize) -> Option<(HWND, i32, i32, String, Vec<menu::Node>, Vec<String>)> {
+    fn jump_list(&mut self, i: usize) -> Option<JumpMenu> {
         self.close_thumbs();
         let g = self.groups.get(i - 1)?.clone();
         let pinned = match g.pin {
             Some(p) => Some(self.pins[p].item.as_ref()?),
             None => None,
         };
-        let id = self.ids.get(&g.key).cloned().unwrap_or_else(|| g.key.clone());
-        let exe = g.wins.first().and_then(|h| self.exes.get(h)).cloned().unwrap_or_else(|| g.key.clone());
+        let id = self.ids.get(g.app_key()).cloned().unwrap_or_else(|| g.app_key().to_owned());
+        let exe = g.wins.first().and_then(|h| self.exes.get(h)).cloned().unwrap_or_else(|| g.app_key().to_owned());
         let t = Instant::now();
         let recent = if g.key.contains('\\') { Vec::new() } else { jumplist::recent(&id, 10) };
         let app = match pinned {
@@ -1488,7 +1505,7 @@ impl Bar {
                 jump::Entry::Item(id, l) => {
                     let glyph = match id {
                         jump::ID_LAUNCH => '\u{E8A7}',
-                        jump::ID_PIN if input.pinned_to_bar => '\u{E77A}',
+                        jump::ID_UNPIN => '\u{E77A}',
                         jump::ID_PIN => '\u{E718}',
                         jump::ID_CLOSE => '\u{E711}',
                         jump::ID_END_TASK => '\u{E71A}',
@@ -1501,18 +1518,40 @@ impl Bar {
                 jump::Entry::Separator => menu::Node::Separator,
             })
             .collect::<Vec<_>>();
-        log::line(&format!("jump list {i} {} (app id {id}): {} recent, {} entries in {} ms", g.key, recent.len(), nodes.len(), t.elapsed().as_millis()));
+        log::line(&format!("jump list {i} {} (app id {id}): {} recent, {} entries in {} ms", g.app_key(), recent.len(), nodes.len(), t.elapsed().as_millis()));
         let k = self.scale();
         let wr = self.window_rect();
         let x = wr.left + (self.row().cx(i) * k).round() as i32;
-        Some((self.hwnd, x, wr.top, g.key, nodes, recent.into_iter().map(|r| r.1).collect()))
+        let pin_request = if let Some(pin) = g.pin {
+            let pidl = self.pins[pin].source.and_then(|slot| self.native_pins.get(slot))?;
+            PinRequest::RemoveButton { key: g.app_key().to_owned(), pidl: pidl.clone() }
+        } else {
+            PinRequest::App { id, exe: g.wins.first().and_then(|h| self.exes.get(h)).cloned(), pin: true }
+        };
+        Some(JumpMenu {
+            owner: self.hwnd,
+            x,
+            y: wr.top,
+            key: g.key,
+            nodes,
+            recent: recent.into_iter().map(|r| r.1).collect(),
+            pin_request,
+        })
     }
 
-    fn jump_pick(&mut self, key: &str, p: jump::Pick, recent: &[String]) {
+    fn jump_pick(&mut self, menu: JumpMenu, p: jump::Pick) {
+        let JumpMenu { key, recent, pin_request, .. } = menu;
+        if matches!(p, jump::Pick::Pin | jump::Pick::Unpin) {
+            log::line(&jump::pin_action_log(&key, p));
+            if self.pin_changes.send(pin_request).is_err() {
+                log::line("Taskband pin worker unavailable");
+            }
+            return;
+        }
         let Some(index) = self.groups.iter().position(|g| g.key == key) else { return };
         let g = self.groups[index].clone();
         let i = index + 1;
-        log::line(&format!("jump list {} {}: {p:?}", i, g.key));
+        log::line(&format!("jump list {} {}: {p:?}", i, g.app_key()));
         match p {
             jump::Pick::Launch => self.activate_slot(i, true),
             jump::Pick::Close => {
@@ -1525,37 +1564,12 @@ impl Bar {
                 let others: Vec<isize> = self.groups.iter().filter(|o| o.key != g.key).flat_map(|o| o.wins.iter().copied()).collect();
                 actions::end_task(&g.wins, &others);
             }
-            jump::Pick::Pin => {
-                if let Some(pi) = g.pin {
-                    if let Some(source) = self.pins.remove(pi).source {
-                        self.native_pins.hide(source, g.key.clone());
-                    }
-                    self.model.pins.remove(pi);
-                    log::line(&format!("unpinned {} (this session; Taskband not written)", g.key));
-                } else {
-                    let id = self.ids.get(&g.key).cloned().unwrap_or_else(|| g.key.clone());
-                    let exe = g.wins.first().and_then(|h| self.exes.get(h)).cloned().unwrap_or_default();
-                    if let Some(item) = jumplist::pin_item(&g.key, &id, &exe) {
-                        self.native_pins.unhide(&g.key);
-                        let icon = pin_worker::image(&item, (G::ICON * self.scale()).round() as i32);
-                        self.pins.push(Pin {
-                            source: None,
-                            key: g.key.clone(),
-                            item: Some(PinData { name: item.name, target: None, launch: Launch::Pidl(item.pidl), file_explorer: false, icon }),
-                        });
-                        self.model.pins.push(g.key.as_str().into());
-                        log::line(&format!("pinned {} (this session; Taskband not written)", g.key));
-                    }
-                }
-                self.rebuild();
-                self.paint();
-            }
             jump::Pick::Recent(n) => {
                 if let Some(path) = recent.get(n) {
                     self.effects.push(Effect::Launch(Launch::Path(path.clone()), None));
                 }
             }
-            jump::Pick::Pinned(_) | jump::Pick::Task(_) => {}
+            jump::Pick::Pin | jump::Pick::Unpin | jump::Pick::Pinned(_) | jump::Pick::Task(_) => {}
         }
     }
 
@@ -1712,15 +1726,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 }
 
 fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
-    if msg == bus::MSG_TASKBAR_BEFORE_PIN {
-        with_bar(|b| {
-            // Capture any native removal before the next action can put its PIDL back.
-            if let Some(pidls) = pin_worker::read_snapshot() {
-                b.native_pins.observe(&pidls);
-            }
-        })?;
-        return Some(LRESULT(0));
-    }
     if msg == bus::MSG_TASKBAR_PINS_CHANGED {
         with_bar(|b| b.reload_native_pins())?;
         return Some(LRESULT(0));
@@ -1729,6 +1734,19 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         let (cmd, arg) = bus::decode(wp, lp)?;
         with_bar(|b| b.on_command(cmd, arg))?;
         return Some(LRESULT(0));
+    }
+    if msg == WM_COPYDATA && hwnd != bar_hwnd() {
+        return with_bar(|b| {
+            if hwnd != b.cmd {
+                return LRESULT(0);
+            }
+            // SAFETY: this is the synchronous WM_COPYDATA payload supplied by Windows.
+            let Some((id, pin)) = (unsafe { bus::taskbar_pin::receive(lp) }) else {
+                return LRESULT(0);
+            };
+            let accepted = b.pin_changes.send(PinRequest::App { id, exe: None, pin }).is_ok();
+            LRESULT(isize::from(accepted))
+        });
     }
     if hwnd != bar_hwnd() {
         return popup_message(hwnd, msg, wp, lp);

@@ -39,9 +39,34 @@ pub(crate) fn classify(verb: &str, label: &str) -> Option<Action> {
     }
 }
 
+pub(crate) fn taskbar_fallback(
+    native: impl IntoIterator<Item = Action>,
+    pinned: Option<bool>,
+) -> Option<Action> {
+    if native.into_iter().any(|action| action != Action::Uninstall) {
+        return None;
+    }
+    Some(if pinned? { Action::UnpinTaskbar } else { Action::PinTaskbar })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fills_in_missing_taskbar_actions_without_replacing_native_ones() {
+        assert_eq!(
+            taskbar_fallback([Action::Uninstall], Some(false)),
+            Some(Action::PinTaskbar)
+        );
+        assert_eq!(
+            taskbar_fallback([], Some(true)),
+            Some(Action::UnpinTaskbar)
+        );
+        assert_eq!(taskbar_fallback([], None), None);
+        assert_eq!(taskbar_fallback([Action::PinTaskbar], Some(false)), None);
+        assert_eq!(taskbar_fallback([Action::UnpinTaskbar], Some(true)), None);
+    }
 
     #[test]
     fn surfaces_only_recognized_native_app_actions() {

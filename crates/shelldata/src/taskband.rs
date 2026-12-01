@@ -51,6 +51,10 @@ pub(crate) fn valid_pidl(p: &[u8]) -> bool {
 mod order;
 pub use order::{align_resolve, permute_favorites, permute_resolve, pin_permutation};
 
+#[path = "taskband_edit.rs"]
+mod edit;
+pub use edit::{Edit, edit_pins, resolve_entry};
+
 /// File name of the shortcut represented by a filesystem pin.
 pub fn shortcut_name(name: &str) -> Option<&str> {
     const EXT: &str = ".lnk";

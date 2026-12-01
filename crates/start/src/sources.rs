@@ -36,7 +36,7 @@ fn expand_env(s: &str) -> String {
 }
 
 /// An indirect string (`@dll,-id`, `@{pri?ms-resource:...}`) in the UI language, or the text itself.
-fn resolve(s: &str) -> Option<String> {
+pub(crate) fn resolve(s: &str) -> Option<String> {
     if !s.starts_with('@') {
         return Some(s.to_string());
     }

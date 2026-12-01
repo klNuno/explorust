@@ -2,10 +2,10 @@
 //! AppUserModelID of a window (its property store, then its process), process paths, and the
 //! AppsFolder item of an AUMID. COM must be initialised on the calling thread.
 
-use crate::wide;
+use crate::{pin_identity::{PinIdentity, Shortcut}, wide};
 use windows::Win32::Foundation::{CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, HWND};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
-use windows::Win32::Storage::EnhancedStorage::{PKEY_AppUserModel_ID, PKEY_Link_TargetParsingPath};
+use windows::Win32::Storage::EnhancedStorage::{PKEY_AppUserModel_ID, PKEY_AppUserModel_PreventPinning, PKEY_Link_Arguments, PKEY_Link_TargetParsingPath};
 use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
 use windows::Win32::Storage::FileSystem::GetDriveTypeW;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree, IPersistFile, STGM_READ};
@@ -17,9 +17,9 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
 use windows::Win32::UI::Shell::{
-    FOLDERID_AppsFolder, FOLDERID_UserPinned, GPFIDL_DEFAULT, ILIsParent, IShellItem, IShellItem2, IShellLinkW,
+    FOLDERID_AppsFolder, FOLDERID_UserPinned, GPFIDL_DEFAULT, ILGetSize, ILIsParent, IShellFolder, IShellItem, IShellItem2, IShellLinkW,
     KF_FLAG_DEFAULT, KF_FLAG_DONT_VERIFY, SHCreateItemFromIDList, SHCreateItemInKnownFolder,
-    SHGetKnownFolderPath, SHGetNameFromIDList, SHGetPathFromIDListEx, SHParseDisplayName, SIGDN_DESKTOPABSOLUTEPARSING,
+    SHBindToObject, SHGetKnownFolderPath, SHGetNameFromIDList, SHGetPathFromIDListEx, SHParseDisplayName, SIGDN_DESKTOPABSOLUTEPARSING,
     SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY, SLGP_RAWPATH, ShellLink,
 };
 use windows_core::{Interface, PCWSTR, PWSTR};
@@ -36,6 +36,15 @@ pub struct PinItem {
     pub item: IShellItem,
 }
 
+impl PinItem {
+    /// Reads the shortcut's persisted launch arguments on the caller's COM worker.
+    pub fn pin_identity(&self) -> PinIdentity {
+        let shortcut = self.target.clone().zip(self.item.cast::<IShellItem2>().ok())
+            .map(|(target, item)| shortcut(&item, target));
+        PinIdentity { key: self.key.clone(), shortcut }
+    }
+}
+
 pub struct LocalShortcut {
     pub path: String,
     pub name: String,
@@ -43,16 +52,18 @@ pub struct LocalShortcut {
 }
 
 /// The standard local TaskBar shortcut directory.
-pub struct LocalPinFolder(Vec<u8>);
+pub struct LocalPinFolder {
+    physical: Vec<u8>,
+    namespace: Option<Vec<u8>>,
+}
 
 impl LocalPinFolder {
     pub fn taskbar() -> Option<Self> {
-        let path = take(unsafe { SHGetKnownFolderPath(&FOLDERID_UserPinned, KF_FLAG_DONT_VERIFY, None) })?;
-        let path = Path::new(&path).join("TaskBar");
-        if !fixed_drive(&path) {
-            return None;
-        }
-        Some(Self(parse_pidl(path.to_str()?)?))
+        let path = local_pin_directory()?;
+        Some(Self {
+            physical: parse_pidl(path.to_str()?)?,
+            namespace: parse_pidl(r"shell:::{1F3427C8-5C10-4210-AA03-2EE45287D668}\TaskBar"),
+        })
     }
 
     pub fn contains(&self, pidl: &[u8]) -> bool {
@@ -60,8 +71,31 @@ impl LocalPinFolder {
             return false;
         }
         // SAFETY: both PIDLs have been validated and live through the call.
-        unsafe { ILIsParent(self.0.as_ptr().cast(), pidl.as_ptr().cast(), true).as_bool() }
+        std::iter::once(&self.physical).chain(&self.namespace).any(|parent| {
+            unsafe { ILIsParent(parent.as_ptr().cast(), pidl.as_ptr().cast(), true).as_bool() }
+        })
     }
+
+    /// Ask the UserPinned TaskBar folder to parse an immediate child by file name.
+    pub fn parse_shortcut(&self, name: &std::ffi::OsStr) -> Option<(Vec<u8>, Vec<u8>)> {
+        let parent = self.namespace.as_ref()?;
+        let name = windows_core::HSTRING::from(name);
+        let mut child = std::ptr::null_mut();
+        // SAFETY: parent is an absolute PIDL from the shell; the folder returns an owned leaf.
+        let child = unsafe {
+            let folder: IShellFolder = SHBindToObject(None, parent.as_ptr().cast(), None).ok()?;
+            folder.ParseDisplayName(HWND::default(), None, &name, None, &mut child, std::ptr::null_mut()).ok()?;
+            take_pidl(child)?
+        };
+        Some((parent.clone(), child))
+    }
+}
+
+pub fn local_pin_directory() -> Option<std::path::PathBuf> {
+    // SAFETY: the shell returns the current user's known folder in an owned string.
+    let path = take(unsafe { SHGetKnownFolderPath(&FOLDERID_UserPinned, KF_FLAG_DONT_VERIFY, None) })?;
+    let path = Path::new(&path).join("TaskBar");
+    fixed_drive(&path).then_some(path)
 }
 
 /// Load only the local shortcut file. Its target can be offline and is never resolved here.
@@ -215,18 +249,26 @@ fn resolve_pin_inner(mut pidl: Vec<u8>, classify_explorer: bool) -> Option<(PinI
     Some((PinItem { key, target, name, pidl, item }, explorer))
 }
 
-fn parse_pidl(path: &str) -> Option<Vec<u8>> {
-    use windows::Win32::UI::Shell::ILGetSize;
+pub fn parse_pidl(path: &str) -> Option<Vec<u8>> {
     let path = wide(path);
     let mut pidl = std::ptr::null_mut();
     // SAFETY: the shell returns a CoTaskMemAlloc PIDL. Copy it before releasing it.
     unsafe {
         SHParseDisplayName(PCWSTR(path.as_ptr()), None, &mut pidl, 0, None).ok()?;
-        let bytes = (!pidl.is_null()).then(|| {
-            std::slice::from_raw_parts(pidl.cast::<u8>(), ILGetSize(Some(pidl)) as usize).to_vec()
-        });
+        take_pidl(pidl)
+    }
+}
+
+/// Copy a shell-allocated PIDL and release the original.
+unsafe fn take_pidl(pidl: *mut ITEMIDLIST) -> Option<Vec<u8>> {
+    if pidl.is_null() {
+        return None;
+    }
+    // SAFETY: the caller passes an owned PIDL returned by the shell.
+    unsafe {
+        let bytes = std::slice::from_raw_parts(pidl.cast::<u8>(), ILGetSize(Some(pidl)) as usize).to_vec();
         CoTaskMemFree(Some(pidl.cast()));
-        bytes
+        Some(bytes)
     }
 }
 
@@ -247,6 +289,16 @@ pub fn link_target(item: &IShellItem2) -> Option<String> {
     take(unsafe { item.GetString(&PKEY_Link_TargetParsingPath) })
         .filter(|path| Path::new(path).is_absolute())
         .map(|path| path.to_lowercase())
+}
+
+pub fn pin_shortcut(item: &IShellItem2) -> Option<Shortcut> {
+    Some(shortcut(item, link_target(item)?))
+}
+
+fn shortcut(item: &IShellItem2, target: String) -> Shortcut {
+    // SAFETY: reads the arguments stored on the current shell item, without launching it.
+    let arguments = take(unsafe { item.GetString(&PKEY_Link_Arguments) }).unwrap_or_default();
+    Shortcut { target, arguments }
 }
 
 /// The raw Taskband `Favorites` value (empty when absent).
@@ -323,6 +375,12 @@ pub fn apps_folder_item(aumid: &str) -> Option<IShellItem> {
     let w = wide(aumid);
     // SAFETY: a known-folder child lookup by name.
     unsafe { SHCreateItemInKnownFolder(&FOLDERID_AppsFolder, KF_FLAG_DEFAULT, PCWSTR(w.as_ptr())).ok() }
+}
+
+/// Whether Windows allows pinning the AppsFolder item.
+pub fn app_can_pin(app: &IShellItem2) -> bool {
+    // SAFETY: reads a shell item property on the calling COM apartment.
+    !unsafe { app.GetBool(&PKEY_AppUserModel_PreventPinning) }.is_ok_and(|value| value.as_bool())
 }
 
 /// Whether DWM hides the window (another virtual desktop, a suspended UWP frame).

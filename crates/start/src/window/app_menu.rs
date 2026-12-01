@@ -2,7 +2,7 @@
 
 use super::{data, hide, popup, redraw, taskband_watch::Watch, with};
 use crate::app_actions::{self, Action};
-use crate::{apps, layout::Hit, log, scene::View};
+use crate::{apps, layout::Hit, log, scene::View, sources};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
@@ -18,17 +18,21 @@ use windows_core::{HSTRING, PCSTR, PSTR, Result};
 
 const FIRST_NATIVE: u32 = 100;
 const LAST_NATIVE: u32 = 0x7fff;
+const TASKBAR_FALLBACK: u32 = 4;
 
 pub(super) fn show(hit: Hit, x: f32, y: f32) {
-    let Some((hwnd, app, pinned, strings, all_apps)) = with(|s| {
+    let Some((hwnd, app, pinned, strings, all_apps, taskbar_pin_state)) = with(|s| {
         let index = match hit {
             Hit::Tile(i) => s.tile_app(i),
             Hit::Row(i) => s.row_app(i),
             _ => None,
         }?;
-        let id = s.apps.get(index)?.aumid.clone();
+        let app = s.apps.get(index)?;
+        let id = app.aumid.clone();
         let pinned = s.pins.iter().position(|p| p.eq_ignore_ascii_case(&id));
-        Some((s.hwnd, id, pinned, s.s, s.view == View::AllApps))
+        let all_apps = s.view == View::AllApps;
+        let taskbar_pin_state = app.taskbar.as_ref().filter(|_| all_apps).and_then(|pin| pin.is_pinned(&id));
+        Some((s.hwnd, id, pinned, s.s, all_apps, taskbar_pin_state))
     })
     .flatten() else {
         return;
@@ -45,25 +49,49 @@ pub(super) fn show(hit: Hit, x: f32, y: f32) {
             })
         })
         .and_then(Result::ok);
-    if let Some(menu) = &native
-        && !menu.actions.is_empty()
-    {
+    let actions = native.as_ref().map_or(&[][..], |menu| menu.actions.as_slice());
+    let fallback = all_apps
+        .then(|| {
+            app_actions::taskbar_fallback(actions.iter().map(|&(_, action)| action), taskbar_pin_state)
+        })
+        .flatten();
+    let fallback_label = fallback.map(|action| {
+        let resource = match action {
+            Action::PinTaskbar => r"@%SystemRoot%\System32\shell32.dll,-5386",
+            Action::UnpinTaskbar => r"@%SystemRoot%\System32\shell32.dll,-5387",
+            Action::Uninstall => unreachable!(),
+        };
+        sources::resolve(resource).unwrap_or_else(|| action.label(strings.french).to_owned())
+    });
+    if !actions.is_empty() || fallback_label.is_some() {
         items.push((0, ""));
+        if let Some(label) = &fallback_label {
+            items.push((TASKBAR_FALLBACK, label));
+        }
         items.extend(
-            menu.actions
-                .iter()
-                .map(|(id, action)| (*id, action.label(strings.french))),
+            actions.iter().map(|(id, action)| (*id, action.label(strings.french))),
         );
     }
     let id = popup(x, y, &items, false);
+    if id == TASKBAR_FALLBACK && let Some(action) = fallback {
+        if bus::taskbar_pin::send(hwnd, &app, action == Action::PinTaskbar) {
+            log::line(&format!("start taskbar request {action:?}: {app}"));
+            hide(false, "app action");
+        } else {
+            log::line(&format!("start taskbar request {action:?} failed: {app}"));
+        }
+        return;
+    }
     if let Some(menu) = native
         && let Some(&(_, action)) = menu.actions.iter().find(|(command, _)| *command == id)
     {
-        let watch = Watch::arm(action == Action::PinTaskbar);
+        let watch = (action != Action::Uninstall).then(Watch::arm);
         match invoke(&menu.context, hwnd, id) {
             Ok(()) => {
                 log::line(&format!("start app action {action:?}: {app}"));
-                watch.notify();
+                if let Some(watch) = watch {
+                    watch.notify();
+                }
                 hide(false, "app action");
                 data::request();
             }
