@@ -752,6 +752,11 @@ impl Bar {
                     if let Some((key, pin)) = &item {
                         log::line(&format!("pin slot {slot}: {} = {key}", pin.name));
                     }
+                    let item = item.map(|(key, pin)| {
+                        let arguments = pin.identity.as_ref().and_then(|identity| identity.shortcut.as_ref())
+                            .map_or("", |shortcut| shortcut.arguments.as_str());
+                        (pins::group_key(key, pin.target.as_deref(), arguments), pin)
+                    });
                     changed |= pins::resolve(&mut self.pins, slot, item);
                 }
                 Update::FileExplorer(slot) => {

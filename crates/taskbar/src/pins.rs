@@ -139,6 +139,17 @@ pub fn resolve<T>(pins: &mut Vec<Pin<T>>, slot: usize, item: Option<(String, T)>
     true
 }
 
+#[cfg(any(windows, test))]
+pub(crate) fn group_key(mut key: String, target: Option<&str>, arguments: &str) -> String {
+    // Executable-keyed shortcuts can launch different profiles of the same program.
+    // A real AppUserModelID or a bare executable keeps its usual window grouping key.
+    if !arguments.is_empty() && target == Some(key.as_str()) {
+        key.push('\0');
+        key.push_str(arguments);
+    }
+    key
+}
+
 pub fn model_keys<T>(
     pins: &mut Vec<Pin<T>>,
     mut focus: Option<&mut Focus>,
@@ -205,6 +216,26 @@ impl Reads {
 mod tests {
     use super::*;
     use crate::model::Model;
+
+    #[test]
+    fn desktop_shortcuts_with_different_arguments_have_separate_buttons() {
+        let exe = r"c:\apps\tool.exe";
+        let mut pins = placeholders(2);
+        let mut model = Model::default();
+        for (slot, arguments) in ["--profile B", ""].into_iter().enumerate() {
+            let key = group_key(exe.to_owned(), Some(exe), arguments);
+            resolve(&mut pins, slot, Some((key, exe)));
+        }
+        model.pins = model_keys(&mut pins, None, |_| false, |target| Some((*target).to_owned()));
+        model.upsert(42, exe);
+
+        let groups = model.groups();
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].pin, Some(0));
+        assert!(groups[0].wins.is_empty());
+        assert_eq!(groups[1].pin, Some(1));
+        assert_eq!(groups[1].wins, [42]);
+    }
 
     #[test]
     fn focus_follows_the_same_pidl_after_its_key_changes() {
