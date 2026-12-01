@@ -28,6 +28,7 @@ const CAPTION_GLYPH: Color = rgba(152, 152, 152, 1.0);
 const CMD_SEP: Color = rgba(255, 255, 255, 0.08);
 const ACCENT_ICON: Color = rgba(96, 205, 255, 1.0);
 const SELECTION: Color = rgba(0, 120, 212, 0.75);
+const EDIT_PAD: f32 = 11.0;
 
 pub struct TabView<'a> {
     pub title: &'a str,
@@ -44,6 +45,7 @@ pub struct View<'a> {
     pub can_up: bool,
     pub crumbs: Vec<&'a str>,
     pub address: Option<&'a LineEdit>,
+    pub address_scroll: Option<f32>,
     pub search: &'a LineEdit,
     pub search_focus: bool,
     pub hover: Hit,
@@ -84,7 +86,7 @@ impl View<'_> {
 }
 
 /// Draws the chrome; returns the x spans of the breadcrumb items (empty for hidden ones).
-pub fn draw(c: &Canvas, v: &View) -> Vec<(f32, f32)> {
+pub fn draw(c: &Canvas, v: &View) -> Vec<L::HitSpan> {
     tab_strip(c, v);
     let spans = nav_bar(c, v);
     command_bar(c, v);
@@ -140,7 +142,7 @@ fn tab_button(c: &Canvas, v: &View, hit: Hit, glyph: char, x: f32, width: f32) {
     c.glyph(&c.sh.fonts.glyph10, glyph, x, L::TAB_CY, 10.0, v.text_color());
 }
 
-fn nav_bar(c: &Canvas, v: &View) -> Vec<(f32, f32)> {
+fn nav_bar(c: &Canvas, v: &View) -> Vec<L::HitSpan> {
     let w = v.w;
     c.fill(rect(0.0, L::TABSTRIP_H, w, L::NAVBAR_BOTTOM - L::TABSTRIP_H), v.layer(LAYER));
     let buttons = [
@@ -163,40 +165,31 @@ fn nav_bar(c: &Canvas, v: &View) -> Vec<(f32, f32)> {
     let ar = sl - 8.0;
     let b = L::baseline(L::NAV_CY, 14.0);
     let f14 = &c.sh.fonts.ui14;
-    let mut spans = vec![(0.0, 0.0); v.crumbs.len()];
+    let mut spans = Vec::new();
     if let Some(edit) = v.address {
-        editor(c, edit, ax, ar, b, "", 0.0);
+        editor(c, edit, ax, ar, b, "", 0.0, v.address_scroll);
     } else {
         let fill = if v.hover == Hit::Address { rgba(255, 255, 255, 0.0837) } else { CONTROL_FILL };
         c.round(rect(ax, L::BOX_TOP, ar - ax, L::BOX_H), L::BOX_RADIUS, fill);
         c.glyph(&c.sh.fonts.glyph16, '\u{E8B7}', L::ADDR_ICON_CX, L::NAV_CY, 16.0, TEXT);
         let widths: Vec<f32> = v.crumbs.iter().map(|s| c.measure(f14, s)).collect();
-        let room = ar - L::CRUMB_FIRST_CHEVRON_CX - 10.0;
-        let first = L::first_fitting(&widths, L::CRUMB_GAP, room);
-        let mut chevron = L::CRUMB_FIRST_CHEVRON_CX;
-        if first > 0 {
-            c.glyph(&c.sh.fonts.glyph10, '\u{E76B}', chevron - 2.0, L::NAV_CY, 10.0, TEXT);
-            chevron += 14.0;
-        }
-        for i in first..v.crumbs.len() {
-            c.glyph(&c.sh.fonts.glyph10, '\u{E76C}', chevron, L::NAV_CY, 10.0, TEXT);
-            let x = chevron + L::CRUMB_GAP + 1.0;
-            let x1 = (x + widths[i]).min(ar - 4.0);
-            spans[i] = (x - 6.0, x1 + 6.0);
-            if let Some(f) = v.state(Hit::Crumb(i)) {
-                c.round(rect(x - 6.0, L::BOX_TOP + 3.0, x1 - x + 12.0, L::BOX_H - 6.0), 4.0, f);
+        spans = L::breadcrumb_targets(&widths, ar);
+        for &L::HitSpan { left, right, hit } in &spans {
+            if let Some(f) = v.state(hit) {
+                c.round(rect(left, L::BOX_TOP + 3.0, right - left, L::BOX_H - 6.0), 4.0, f);
             }
-            c.text(f14, v.crumbs[i], x, x1, b, TEXT);
-            chevron = x + widths[i] + L::CRUMB_GAP;
-        }
-        if chevron < ar - 8.0 {
-            c.glyph(&c.sh.fonts.glyph10, '\u{E76C}', chevron, L::NAV_CY, 10.0, TEXT);
+            if let Hit::Crumb(i) = hit {
+                c.text(f14, v.crumbs[i], left + 6.0, right - 6.0, b, TEXT);
+            } else {
+                let glyph = if matches!(hit, Hit::CrumbAncestors(_)) { '\u{E76B}' } else { '\u{E76C}' };
+                c.glyph(&c.sh.fonts.glyph10, glyph, (left + right) * 0.5, L::NAV_CY, 10.0, TEXT);
+            }
         }
     }
     let sr = w - L::RIGHT_PAD;
     let title = v.crumbs.last().copied().unwrap_or("");
     if v.search_focus {
-        editor(c, v.search, sl, sr, b, &text::search_hint(v.s, title), 30.0);
+        editor(c, v.search, sl, sr, b, &text::search_hint(v.s, title), 30.0, None);
     } else {
         let fill = if v.hover == Hit::Search { rgba(255, 255, 255, 0.0837) } else { CONTROL_FILL };
         c.round(rect(sl, L::BOX_TOP, sr - sl, L::BOX_H), L::BOX_RADIUS, fill);
@@ -210,25 +203,56 @@ fn nav_bar(c: &Canvas, v: &View) -> Vec<(f32, f32)> {
 
 /// A focused text box in [x0, x1]: darker fill, accent underline, the text (or its hint), the
 /// selection or the caret.
-fn editor(c: &Canvas, e: &LineEdit, x0: f32, x1: f32, baseline: f32, hint: &str, trailing: f32) {
+fn editor(c: &Canvas, e: &LineEdit, x0: f32, x1: f32, baseline: f32, hint: &str, trailing: f32, scroll: Option<f32>) {
     let f = &c.sh.fonts.ui14;
     c.round(rect(x0, L::BOX_TOP, x1 - x0, L::BOX_H), L::BOX_RADIUS, CONTROL_FOCUS);
     c.fill(rect(x0 + 1.0, L::BOX_TOP + L::BOX_H - 2.0, x1 - x0 - 2.0, 2.0), FOCUS_LINE);
-    let x1 = x1 - trailing;
-    let tx = x0 + 11.0;
+    let (left, right) = editor_bounds(x0, x1, trailing);
     let s = e.text();
     if s.is_empty() && !hint.is_empty() {
-        c.text(f, hint, tx, x1 - 8.0, baseline, TEXT_DIM);
+        c.text(f, hint, left, right, baseline, TEXT_DIM);
     }
-    if e.all && !s.is_empty() {
-        let wsel = c.measure(f, &s).min(x1 - tx - 8.0);
-        c.fill(rect(tx, L::BOX_TOP + 7.0, wsel, L::BOX_H - 14.0), SELECTION);
-    }
-    c.text(f, &s, tx, x1 - 8.0, baseline, TEXT);
-    if !e.all {
-        let cx = (tx + c.caret_x(f, &s, e.caret_utf16())).min(x1 - 8.0);
-        c.fill(rect(cx.round(), L::BOX_TOP + 8.0, 1.0, L::BOX_H - 16.0), TEXT);
-    }
+    let caret = c.caret_x(f, &s, e.caret_utf16());
+    let origin = left - scroll.unwrap_or_else(|| scroll_for_caret(caret, right - left));
+    c.with_clip(rect(left, L::BOX_TOP, right - left, L::BOX_H), || {
+        let selection = e.selection_utf16();
+        if !selection.is_empty() {
+            let a = c.caret_x(f, &s, selection.start);
+            let b = c.caret_x(f, &s, selection.end);
+            c.fill(rect(origin + a.min(b), L::BOX_TOP + 7.0, (a - b).abs(), L::BOX_H - 14.0), SELECTION);
+        }
+        c.text(f, &s, origin, origin + 1_000_000.0, baseline, TEXT);
+        if selection.is_empty() {
+            c.fill(rect((origin + caret).round(), L::BOX_TOP + 8.0, 1.0, L::BOX_H - 16.0), TEXT);
+        }
+    });
+}
+
+fn scroll_for_caret(caret: f32, width: f32) -> f32 {
+    (caret - (width - 1.0).max(0.0)).max(0.0)
+}
+
+fn editor_bounds(x0: f32, x1: f32, trailing: f32) -> (f32, f32) {
+    let left = x0 + EDIT_PAD;
+    (left, (x1 - trailing - 8.0).max(left + 1.0))
+}
+
+pub fn address_hit(c: &Canvas, e: &LineEdit, width: f32, scroll: Option<f32>, x: f32, drag: bool) -> (usize, f32, bool) {
+    let (left, right) = editor_bounds(L::ADDR_X, L::search_left(width) - 8.0, 0.0);
+    let text = e.text();
+    let font = &c.sh.fonts.ui14;
+    let scroll = scroll.unwrap_or_else(|| scroll_for_caret(c.caret_x(font, &text, e.caret_utf16()), right - left));
+    let edge = x.clamp(left, right);
+    let (scroll, keep_scrolling) = if drag && x != edge {
+        let last = scroll_for_caret(c.measure(font, &text), right - left);
+        let limit = if x < left { 0.0 } else { last };
+        let step = (x - edge).abs().clamp(8.0, 48.0).copysign(x - edge);
+        let next = (scroll + step).clamp(0.0, last);
+        (next, next != limit)
+    } else {
+        (scroll, false)
+    };
+    (c.hit_text(font, &text, edge - left + scroll), scroll, keep_scrolling)
 }
 
 fn command_bar(c: &Canvas, v: &View) {
@@ -249,11 +273,8 @@ fn command_bar(c: &Canvas, v: &View) {
         let color = if !on { TEXT_DISABLED } else if cmd == Cmd::New { ACCENT_ICON } else { TEXT };
         c.glyph(&c.sh.fonts.glyph16, g, gx, cy, 16.0, color);
         if cmd == Cmd::New || !L::compact_commands(w) {
-            let text_right = if cmd == Cmd::New { r - 4.0 } else { chev - 7.0 };
-            c.text(&c.sh.fonts.ui12, label, tx, text_right, b, if on { TEXT } else { TEXT_DISABLED });
-            if cmd != Cmd::New {
-                c.glyph(&c.sh.fonts.glyph10, '\u{E70D}', chev, cy, 8.0, if on { TEXT_DIM } else { TEXT_DISABLED });
-            }
+            c.text(&c.sh.fonts.ui12, label, tx, chev - 7.0, b, if on { TEXT } else { TEXT_DISABLED });
+            c.glyph(&c.sh.fonts.glyph10, '\u{E70D}', chev, cy, 8.0, if on { TEXT_DIM } else { TEXT_DISABLED });
         }
     }
     for x in L::CMD_SEPS {

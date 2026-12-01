@@ -77,7 +77,7 @@ pub fn command_icons(share: bool) -> impl Iterator<Item = (Cmd, char, f32)> {
 }
 /// Labelled buttons: command, glyph, glyph cx, label x, chevron cx, left, right.
 pub const CMD_LABELLED: [(Cmd, char, f32, f32, f32, f32, f32); 3] = [
-    (Cmd::New, '\u{E8F4}', 27.0, 44.0, 0.0, 10.0, 107.0),
+    (Cmd::New, '\u{E8F4}', 27.0, 44.0, 94.0, 10.0, 107.0),
     (Cmd::Sort, '\u{E8CB}', 379.0, 396.0, 428.0, 362.0, 441.0),
     (Cmd::View, '\u{E8FD}', 460.0, 477.0, 526.0, 443.0, 538.0),
 ];
@@ -104,8 +104,37 @@ pub enum Hit {
     /// The address box outside any crumb: edit mode.
     Address,
     Crumb(usize),
+    CrumbChildren(usize),
+    CrumbAncestors(usize),
     Search,
     Cmd(Cmd),
+}
+
+#[derive(Clone, Copy)]
+pub struct HitSpan {
+    pub left: f32,
+    pub right: f32,
+    pub hit: Hit,
+}
+
+pub fn breadcrumb_targets(widths: &[f32], right: f32) -> Vec<HitSpan> {
+    let first = first_fitting(widths, CRUMB_GAP, right - CRUMB_FIRST_CHEVRON_CX - 10.0);
+    let mut targets = Vec::new();
+    let mut x = CRUMB_FIRST_CHEVRON_CX - CRUMB_GAP * 0.5;
+    if first > 0 {
+        targets.push(HitSpan { left: x, right: x + CRUMB_GAP, hit: Hit::CrumbAncestors(first) });
+        x += CRUMB_GAP;
+    }
+    for (i, width) in widths.iter().enumerate().skip(first) {
+        let label_end = (x + width + CRUMB_GAP).min(right - CRUMB_GAP - 4.0);
+        if label_end <= x {
+            break;
+        }
+        targets.push(HitSpan { left: x, right: label_end, hit: Hit::Crumb(i) });
+        x = label_end + CRUMB_GAP;
+        targets.push(HitSpan { left: label_end, right: x, hit: Hit::CrumbChildren(i) });
+    }
+    targets
 }
 
 /// Width of each tab when `n` tabs share a window `w` wide, as Explorer shrinks them.
@@ -165,7 +194,7 @@ fn within(v: f32, center: f32, width: f32) -> bool {
 
 /// What the point (x, y) hits in a window `w` wide with `tabs` tabs; `crumbs` are the x spans of
 /// the breadcrumb's items as last drawn.
-pub fn hit(x: f32, y: f32, w: f32, tabs: usize, active: usize, crumbs: &[(f32, f32)], share: bool) -> Hit {
+pub fn hit(x: f32, y: f32, w: f32, tabs: usize, active: usize, crumbs: &[HitSpan], share: bool) -> Hit {
     if x < 0.0 || y < 0.0 || x >= w || y >= CHROME_H {
         return Hit::None;
     }
@@ -207,8 +236,8 @@ pub fn hit(x: f32, y: f32, w: f32, tabs: usize, active: usize, crumbs: &[(f32, f
         }
         let search = search_left(w);
         if x >= ADDR_X && x < search - 8.0 {
-            if let Some(i) = crumbs.iter().position(|&(a, b)| x >= a && x < b) {
-                return Hit::Crumb(i);
+            if let Some(button) = crumbs.iter().find(|button| x >= button.left && x < button.right) {
+                return button.hit;
             }
             return Hit::Address;
         }
@@ -265,7 +294,7 @@ mod tests {
 
     const W: f32 = 1240.0;
 
-    fn hit(x: f32, y: f32, w: f32, tabs: usize, active: usize, crumbs: &[(f32, f32)]) -> Hit {
+    fn hit(x: f32, y: f32, w: f32, tabs: usize, active: usize, crumbs: &[HitSpan]) -> Hit {
         super::hit(x, y, w, tabs, active, crumbs, true)
     }
 
@@ -307,9 +336,21 @@ mod tests {
     fn nav_bar() {
         assert_eq!(hit(28.0, 64.0, W, 1, 0, &[]), Hit::Back);
         assert_eq!(hit(148.0, 68.0, W, 1, 0, &[]), Hit::Refresh);
-        assert_eq!(hit(300.0, 64.0, W, 1, 0, &[(264.0, 320.0)]), Hit::Crumb(0));
-        assert_eq!(hit(600.0, 64.0, W, 1, 0, &[(264.0, 320.0)]), Hit::Address);
+        let crumbs = [HitSpan { left: 264.0, right: 320.0, hit: Hit::Crumb(0) }];
+        assert_eq!(hit(300.0, 64.0, W, 1, 0, &crumbs), Hit::Crumb(0));
+        assert_eq!(hit(600.0, 64.0, W, 1, 0, &crumbs), Hit::Address);
         assert_eq!(hit(W - 100.0, 64.0, W, 1, 0, &[]), Hit::Search);
+    }
+
+    #[test]
+    fn breadcrumb_glyphs_have_child_and_overflow_targets() {
+        let right = search_left(W) - 8.0;
+        let wide = breadcrumb_targets(&[60.0, 100.0], right);
+        assert!(wide.iter().any(|button| button.hit == Hit::CrumbChildren(0)));
+        assert!(wide.iter().any(|button| button.hit == Hit::CrumbChildren(1)));
+        let narrow_right = search_left(520.0) - 8.0;
+        let narrow = breadcrumb_targets(&[400.0, 400.0, 100.0], narrow_right);
+        assert_eq!(hit(CRUMB_FIRST_CHEVRON_CX, NAV_CY, 520.0, 1, 0, &narrow), Hit::CrumbAncestors(2));
     }
 
     #[test]

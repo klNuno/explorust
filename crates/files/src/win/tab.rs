@@ -2,10 +2,13 @@
 //! the navigation pane, an `INameSpaceTreeControl`, both Windows' own), the events it reports,
 //! and the history of the places it showed.
 
+use crate::address::{AddressNavigation, TypedAddress};
 use crate::history::{History, Move};
+use crate::panes::show_navigation;
 use crate::view_mode;
 use crate::win::{frame, log};
 use crate::win::shell::{self, Pidl};
+use crate::win::view_state::ItemState;
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::rc::Rc;
@@ -18,15 +21,16 @@ use windows::Win32::System::Ole::IOleWindow;
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, GetWindowRect, HWND_TOP, IsChild, PostMessageW, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos, ShowWindow, WM_NCDESTROY, WM_WINDOWPOSCHANGED};
-use windows_core::{GUID, IUnknownImpl, Interface, Ref, Result, implement};
+use windows_core::{GUID, HRESULT, IUnknownImpl, Interface, Ref, Result, implement};
 
 pub const MSG_NAVIGATION: u32 = 0x8000 + 0x120;
 pub const MSG_VIEW: u32 = 0x8000 + 0x121;
 pub const MSG_SELECTION: u32 = 0x8000 + 0x128;
 pub const MSG_FOLDER_LAYOUT: u32 = 0x8000 + 0x12C;
+const E_PENDING: HRESULT = HRESULT(0x8000000au32 as i32);
 
 pub enum Navigation {
-    Complete(Pidl),
+    Complete(Pidl, Option<TypedAddress>),
     Failed(Option<Pidl>),
 }
 
@@ -44,6 +48,8 @@ struct Events {
     search_active: Rc<Cell<bool>>,
     started: Cell<Option<Instant>>,
     this_pc: Option<Pidl>,
+    address: Rc<RefCell<Option<AddressNavigation<Pidl>>>>,
+    restoring: Cell<bool>,
 }
 
 impl Events {
@@ -84,6 +90,12 @@ impl IExplorerBrowserEvents_Impl for Events_Impl {
             }
             return Err(E_ABORT.into());
         }
+        let mut address = self.address.borrow_mut();
+        if address.as_ref().is_some_and(|nav| pidl.is_null() || !unsafe {
+            ILIsEqual(nav.folder.as_ptr(), pidl).as_bool()
+        }) {
+            address.take();
+        }
         self.started.set(Some(Instant::now()));
         Ok(())
     }
@@ -106,15 +118,17 @@ impl IExplorerBrowserEvents_Impl for Events_Impl {
                 self.hwnd.0 as usize, self.id, started.elapsed().as_secs_f64() * 1000.0
             ));
         }
-        if self.results.is_none() && let Some(pidl) = Pidl::copy(pidl) {
-            frame::browser_navigated(self.hwnd, self.id, Navigation::Complete(pidl));
+        if self.results.is_none() && !self.restoring.replace(false) && let Some(pidl) = Pidl::copy(pidl) {
+            let typed = AddressNavigation::completed(&mut self.address.borrow_mut(), &pidl, Pidl::equivalent);
+            frame::browser_navigated(self.hwnd, self.id, Navigation::Complete(pidl, typed));
         }
         Ok(())
     }
 
     fn OnNavigationFailed(&self, pidl: *const ITEMIDLIST) -> Result<()> {
         self.started.set(None);
-        if self.results.is_none() {
+        self.address.borrow_mut().take();
+        if self.results.is_none() && !self.restoring.replace(false) {
             frame::browser_navigated(self.hwnd, self.id, Navigation::Failed(Pidl::copy(pidl)));
         }
         Ok(())
@@ -127,6 +141,7 @@ struct Site {
     hwnd: HWND,
     id: usize,
     searching: bool,
+    navigation_pane: bool,
 }
 
 impl IServiceProvider_Impl for Site_Impl {
@@ -176,7 +191,7 @@ impl IExplorerPaneVisibility_Impl for Site_Impl {
         let ep = unsafe { *ep };
         let on = (EPS_DEFAULT_ON.0 | EPS_FORCE.0) as u32;
         let off = (EPS_DEFAULT_OFF.0 | EPS_FORCE.0) as u32;
-        Ok(if ep == EP_NavPane && !self.searching {
+        Ok(if ep == EP_StatusBar || ep == EP_NavPane && show_navigation(self.navigation_pane, self.searching) {
             on
         } else {
             // Commands bar, ribbon, preview pane, the Windows 7 query pane: ours or none.
@@ -190,18 +205,20 @@ pub struct Browser {
     pub id: usize,
     results: Option<Rc<ResultsNavigation>>,
     search_active: Rc<Cell<bool>>,
+    address: Rc<RefCell<Option<AddressNavigation<Pidl>>>>,
     cookie: u32,
 }
 
 impl Browser {
-    fn new(hwnd: HWND, rc: RECT, searching: bool) -> Result<Self> {
+    fn new(hwnd: HWND, rc: RECT, searching: bool, navigation_pane: bool, restoring: bool) -> Result<Self> {
         static NEXT_BROWSER: AtomicUsize = AtomicUsize::new(1);
         let id = NEXT_BROWSER.fetch_add(1, Ordering::Relaxed);
         let results = searching.then(|| Rc::new(ResultsNavigation::default()));
         let search_active = Rc::new(Cell::new(false));
+        let address = Rc::new(RefCell::new(None));
         unsafe {
             let eb: IExplorerBrowser = CoCreateInstance(&ExplorerBrowser, None, CLSCTX_INPROC_SERVER)?;
-            let site: IServiceProvider = Site { hwnd, id, searching }.into();
+            let site: IServiceProvider = Site { hwnd, id, searching, navigation_pane }.into();
             eb.SetOptions(EBO_SHOWFRAMES | EBO_NOBORDER | EBO_NOTRAVELLOG)?;
             // Column headers only in Details, as File Explorer shows them (none over tiles or icons).
             let flags = FWF_NOWEBVIEW.0 | FWF_NOHEADERINALLVIEWS.0;
@@ -209,8 +226,10 @@ impl Browser {
             let events: IExplorerBrowserEvents = Events {
                 hwnd, id, results: results.clone(), search_active: search_active.clone(), started: Cell::new(None),
                 this_pc: shell::this_pc(),
+                address: address.clone(),
+                restoring: Cell::new(restoring),
             }.into();
-            let mut browser = Self { eb, id, results, search_active, cookie: 0 };
+            let mut browser = Self { eb, id, results, search_active, address, cookie: 0 };
             IUnknown_SetSite(&browser.eb, &site)?;
             browser.eb.Initialize(hwnd, &rc, Some(&fs))?;
             browser.cookie = browser.eb.Advise(&events)?;
@@ -309,11 +328,11 @@ pub struct Tab {
 }
 
 impl Tab {
-    pub fn new(hwnd: HWND, id: usize, rc: RECT) -> Result<Self> {
+    pub fn new(hwnd: HWND, id: usize, rc: RECT, navigation_pane: bool) -> Result<Self> {
         Ok(Self {
             id,
             hwnd,
-            host: Browser::new(hwnd, rc, false)?,
+            host: Browser::new(hwnd, rc, false, navigation_pane, false)?,
             results: None,
             history: History::new(),
             title: String::new(),
@@ -374,7 +393,7 @@ impl Tab {
 
     pub fn search_browser(&mut self, index: bool) -> Result<&Browser> {
         if self.results.as_ref().is_none_or(|(mode, _)| *mode != index) {
-            let browser = Browser::new(self.hwnd, self.results_rect(), true)?;
+            let browser = Browser::new(self.hwnd, self.results_rect(), true, false, false)?;
             self.results = Some((index, browser));
         }
         Ok(&self.results.as_ref().unwrap().1)
@@ -408,8 +427,14 @@ impl Tab {
     }
 
     pub fn browse(&self, p: &Pidl) -> Result<()> {
+        self.browse_with_address(p, None)
+    }
+
+    pub fn browse_with_address(&self, p: &Pidl, typed: Option<TypedAddress>) -> Result<()> {
+        self.host.address.replace(typed.map(|typed| AddressNavigation { folder: p.clone(), typed }));
         let result = unsafe { self.host.eb.BrowseToIDList(p.as_ptr(), SBSP_SAMEBROWSER) };
         if let Err(error) = &result {
+            self.host.address.borrow_mut().take();
             log::line(&format!(
                 "tab {}: navigation failed for {:?} (BrowseToIDList HRESULT {:#010x}): {error}",
                 self.id, p.display(), error.code().0 as u32
@@ -457,6 +482,28 @@ impl Tab {
         self.rect.set(rc);
         self.host.set_rect(rc);
         self.layout_results();
+    }
+
+    pub fn navigation_browser(&self, visible: bool) -> Result<Browser> {
+        // ExplorerBrowser reads the navigation pane policy when it builds its frames.
+        let current = self.host.shell_view().ok_or(E_PENDING)?;
+        let place = shell::view_folder(&current).or_else(|| self.history.current().cloned()).ok_or(E_PENDING)?;
+        let items = ItemState::capture(&current)?;
+        let host = Browser::new(self.hwnd, self.rect.get(), false, visible, true)?;
+        host.show(false);
+        unsafe { host.eb.BrowseToIDList(place.as_ptr(), SBSP_SAMEBROWSER | SBSP_ACTIVATE_NOFOCUS)?; }
+        let replacement = host.shell_view().ok_or(E_PENDING)?;
+        if shell::view_folder(&replacement).is_some_and(|folder| !folder.equivalent(&place)) {
+            return Err(E_PENDING.into());
+        }
+        items.restore(&replacement)?;
+        host.search_active.set(self.host.search_active.get());
+        Ok(host)
+    }
+
+    pub fn replace_navigation_browser(&mut self, host: Browser, active: bool) {
+        self.host = host;
+        self.show(active);
     }
 
     pub fn layout_results(&self) {

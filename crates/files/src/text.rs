@@ -3,10 +3,14 @@
 #[derive(Clone, Copy)]
 pub struct Strings {
     pub new: &'static str,
+    pub folder: &'static str,
     pub new_folder: &'static str,
     pub sort: &'static str,
     pub view: &'static str,
     pub details: &'static str,
+    pub show: &'static str,
+    pub navigation_pane: &'static str,
+    pub details_pane: &'static str,
     pub detail_labels: [&'static str; 3],
     pub items_selected: &'static str,
     pub search_in: &'static str,
@@ -22,11 +26,15 @@ pub struct Strings {
 }
 
 pub const EN: Strings = Strings {
-    new: "New folder",
+    new: "New",
+    folder: "Folder",
     new_folder: "New folder",
     sort: "Sort",
     view: "View",
     details: "Details",
+    show: "Show",
+    navigation_pane: "Navigation pane",
+    details_pane: "Details pane",
     detail_labels: ["Type", "Size", "Date modified"],
     items_selected: "items selected",
     search_in: "Search",
@@ -42,11 +50,15 @@ pub const EN: Strings = Strings {
 };
 
 pub const FR: Strings = Strings {
-    new: "Dossier",
+    new: "Nouveau",
+    folder: "Dossier",
     new_folder: "Nouveau dossier",
     sort: "Trier",
     view: "Afficher",
     details: "D\u{e9}tails",
+    show: "Afficher",
+    navigation_pane: "Volet de navigation",
+    details_pane: "Volet des détails",
     detail_labels: ["Type", "Taille", "Modifi\u{e9} le"],
     items_selected: "\u{e9}l\u{e9}ments s\u{e9}lectionn\u{e9}s",
     search_in: "Rechercher dans :",
