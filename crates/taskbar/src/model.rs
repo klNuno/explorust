@@ -49,8 +49,13 @@ pub struct Group {
 impl Group {
     /// The shell app identity without the internal shortcut arguments.
     pub(crate) fn app_key(&self) -> &str {
-        self.key.split_once('\0').filter(|(key, _)| !key.is_empty()).map_or(&self.key, |(key, _)| key)
+        app_key(&self.key)
     }
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn app_key(key: &str) -> &str {
+    key.split_once('\0').filter(|(app, _)| !app.is_empty()).map_or(key, |(app, _)| app)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

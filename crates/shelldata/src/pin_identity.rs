@@ -1,7 +1,10 @@
 //! App and shortcut identities used to match Taskband records.
 
-use std::{borrow::Borrow, collections::{HashMap, HashSet}};
+use std::{borrow::Borrow, collections::HashMap};
 use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
+
+const PIN_RESOLUTION_GRACE: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Shortcut {
@@ -47,14 +50,23 @@ pub static TASKBAR_PINS: LazyLock<Mutex<ResolvedPins>> = LazyLock::new(Mutex::de
 pub struct ResolvedPins {
     available: bool,
     entries: HashMap<Vec<u8>, PinIdentity>,
-    pending: HashSet<Vec<u8>>,
+    pending: HashMap<Vec<u8>, Instant>,
 }
 
 impl ResolvedPins {
     pub fn replace(&mut self, pidls: &[Vec<u8>]) {
+        self.replace_at(pidls, Instant::now());
+    }
+
+    fn replace_at(&mut self, pidls: &[Vec<u8>], now: Instant) {
         self.available = true;
-        self.pending = pidls.iter().cloned().collect();
-        self.entries.retain(|pidl, _| self.pending.contains(pidl));
+        self.pending.retain(|pidl, _| pidls.contains(pidl));
+        self.entries.retain(|pidl, _| pidls.contains(pidl));
+        for pidl in pidls {
+            if !self.entries.contains_key(pidl) {
+                self.pending.entry(pidl.clone()).or_insert(now);
+            }
+        }
     }
 
     pub fn resolved(&mut self, pidl: &[u8], identity: PinIdentity) {
@@ -68,8 +80,15 @@ impl ResolvedPins {
     }
 
     pub fn is_pinned(&self, id: &str, shortcut: Option<&Shortcut>) -> Option<bool> {
+        self.is_pinned_at(id, shortcut, Instant::now())
+    }
+
+    fn is_pinned_at(&self, id: &str, shortcut: Option<&Shortcut>, now: Instant) -> Option<bool> {
         let matched = matching_pin(self.entries.values().map(|pin| ((), pin)), id, shortcut).is_some();
-        (matched || (self.available && self.pending.is_empty())).then_some(matched)
+        // A hung shortcut must not hide the action indefinitely. The pin worker reads
+        // fresh identities and revalidates the request before changing Taskband.
+        let checking = self.pending.values().any(|since| now.duration_since(*since) < PIN_RESOLUTION_GRACE);
+        (matched || (self.available && !checking)).then_some(matched)
     }
 }
 
@@ -133,5 +152,20 @@ mod tests {
         assert_eq!(cache.is_pinned("vendor.other", None), None);
         cache.unavailable(&[2]);
         assert_eq!(cache.is_pinned("vendor.other", None), Some(false));
+    }
+
+    #[test]
+    fn a_blocked_identity_cannot_hide_pin_forever_through_refreshes() {
+        let mut cache = ResolvedPins::default();
+        let now = Instant::now();
+        let pidls = [vec![1], vec![2]];
+        cache.replace_at(&pidls, now);
+        cache.resolved(&[1], pin("vendor.ready", ""));
+        let before_timeout = now + PIN_RESOLUTION_GRACE - Duration::from_millis(1);
+        cache.replace_at(&pidls, before_timeout);
+        assert_eq!(cache.is_pinned_at("vendor.other", None, before_timeout), None);
+        let timeout = now + PIN_RESOLUTION_GRACE;
+        assert_eq!(cache.is_pinned_at("vendor.other", None, timeout), Some(false));
+        assert_eq!(cache.is_pinned_at("vendor.ready", None, timeout), Some(true));
     }
 }

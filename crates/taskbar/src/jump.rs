@@ -60,6 +60,11 @@ pub fn pick(id: u32) -> Option<Pick> {
     })
 }
 
+#[cfg(any(windows, test))]
+pub(crate) fn pin_action_log(key: &str, pick: Pick) -> String {
+    format!("jump list {}: {pick:?}", crate::model::app_key(key))
+}
+
 /// Escapes `&` so a file name is not read as an access key.
 fn plain(s: &str) -> String {
     s.replace('&', "&&")
@@ -108,6 +113,14 @@ pub fn build(i: &Input, french: bool) -> Vec<Entry> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pin_action_log_omits_shortcut_arguments() {
+        let key = "c:\\app.exe\0--profile private";
+        assert_eq!(
+            super::pin_action_log(key, super::Pick::Unpin),
+            r"jump list c:\app.exe: Unpin"
+        );
+    }
     use super::*;
 
     #[test]

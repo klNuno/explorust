@@ -1542,7 +1542,7 @@ impl Bar {
     fn jump_pick(&mut self, menu: JumpMenu, p: jump::Pick) {
         let JumpMenu { key, recent, pin_request, .. } = menu;
         if matches!(p, jump::Pick::Pin | jump::Pick::Unpin) {
-            log::line(&format!("jump list {key}: {p:?}"));
+            log::line(&jump::pin_action_log(&key, p));
             if self.pin_changes.send(pin_request).is_err() {
                 log::line("Taskband pin worker unavailable");
             }
