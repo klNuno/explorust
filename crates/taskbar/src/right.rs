@@ -13,6 +13,26 @@ pub enum Hit {
     ShowDesktop,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tip {
+    Start,
+    Pin(usize),
+    Tray(usize),
+    Clock,
+    Status,
+}
+
+pub fn tip(hit: Option<Hit>, slot: Option<usize>, closed_pin: bool) -> Option<Tip> {
+    match (hit, slot, closed_pin) {
+        (Some(Hit::Icon(i)), _, _) => Some(Tip::Tray(i)),
+        (Some(Hit::Clock), _, _) => Some(Tip::Clock),
+        (Some(Hit::QuickSettings), _, _) => Some(Tip::Status),
+        (None, Some(0), _) => Some(Tip::Start),
+        (None, Some(i), true) => Some(Tip::Pin(i)),
+        _ => None,
+    }
+}
+
 pub const TRAY_SLOT: f32 = 32.0;
 pub const TRAY_ICON: f32 = 16.0;
 pub const GLYPH: f32 = 16.0;
@@ -90,6 +110,14 @@ impl Layout {
         None
     }
 
+    pub fn speaker_at(&self, x: f32, y: f32) -> bool {
+        self.glyphs.get(1).is_some_and(|left| {
+            let center = left + GLYPH / 2.0;
+            (center - GLYPH_STEP / 2.0..center + GLYPH_STEP / 2.0).contains(&x)
+                && (BUTTON_TOP..BUTTON_TOP + BUTTON_H).contains(&y)
+        })
+    }
+
     /// The (left, right) of a hit's button.
     pub fn span(&self, h: Hit) -> Option<(f32, f32)> {
         match h {
@@ -134,6 +162,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn static_tooltips_leave_running_buttons_to_the_thumbnails() {
+        assert_eq!(tip(None, Some(0), false), Some(Tip::Start));
+        assert_eq!(tip(None, Some(2), true), Some(Tip::Pin(2)));
+        assert_eq!(tip(None, Some(2), false), None);
+        assert_eq!(tip(Some(Hit::Clock), Some(2), true), Some(Tip::Clock));
+        assert_eq!(tip(Some(Hit::QuickSettings), None, false), Some(Tip::Status));
+        assert_eq!(tip(Some(Hit::Icon(4)), None, false), Some(Tip::Tray(4)));
+        assert_eq!(tip(Some(Hit::Chevron), None, false), None);
+    }
+
+    #[test]
     fn matches_explorer_at_100_percent() {
         // Clock ink 1200..1260 in the capture, one promoted icon, network and volume.
         let l = Layout::new(1280.0, 1261.0, 61.0, 1, true, 2);
@@ -159,6 +198,20 @@ mod tests {
         assert_eq!(l.glyphs, vec![1108.0, 1138.0, 1168.0]);
         assert_eq!(l.chevron, None);
         assert_eq!(l.left(), 1100.0);
+    }
+
+    #[test]
+    fn speaker_wheel_only_hits_the_speaker_cell() {
+        for glyphs in [2, 3] {
+            let l = Layout::new(1280.0, 1261.0, 61.0, 0, false, glyphs);
+            assert!(l.speaker_at(l.glyphs[1] + GLYPH / 2.0, 24.0));
+            assert!(!l.speaker_at(l.glyphs[1] + GLYPH / 2.0, -1.0));
+            assert!(!l.speaker_at(l.glyphs[0] + GLYPH / 2.0, 24.0));
+            assert!(!l.speaker_at(l.clock_text_left, 24.0));
+            if glyphs == 3 {
+                assert!(!l.speaker_at(l.glyphs[2] + GLYPH / 2.0, 24.0));
+            }
+        }
     }
 
     #[test]

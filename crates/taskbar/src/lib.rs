@@ -28,6 +28,8 @@ mod task_windows;
 pub mod theme;
 pub mod thumbs;
 pub mod tray;
+#[cfg(any(windows, test))]
+mod volume;
 pub mod winx;
 
 #[cfg(target_os = "windows")]
