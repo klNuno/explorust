@@ -1418,20 +1418,24 @@ impl Bar {
             }
             WM_CANCELMODE | WM_CAPTURECHANGED => f.presses.cancel(),
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_MBUTTONDOWN | WM_MBUTTONDBLCLK => {
-                f.presses.down(f.hit(x, y), matches!(msg, WM_MBUTTONDOWN | WM_MBUTTONDBLCLK), f.hover);
+                let middle = matches!(msg, WM_MBUTTONDOWN | WM_MBUTTONDBLCLK);
+                if !middle && let Some(step) = f.scroll_at(x, y) {
+                    f.presses.down_scroll(step);
+                } else {
+                    f.presses.down(f.hit(x, y), middle, f.hover);
+                }
             }
             WM_LBUTTONUP | WM_MBUTTONUP => {
                 use crate::thumbs::Release;
                 let middle = msg == WM_MBUTTONUP;
-                let action = f.presses.release(f.hit(x, y), middle);
                 if !middle && let Some(step) = f.scroll_at(x, y) {
-                    if f.scroll(step, &self.theme) {
+                    if f.presses.release_scroll(step) && f.scroll(step, &self.theme) {
                         // SAFETY: the previous row's dwell timer belongs to our bar.
                         let _ = unsafe { KillTimer(Some(hwnd), TIMER_THUMB_PEEK) };
                     }
                     return;
                 }
-                match action {
+                match f.presses.release(f.hit(x, y), middle) {
                     Some(Release::Close(i)) => {
                         let w = f.wins[i];
                         log::line(&format!("thumbnail close {:?}", w.0));

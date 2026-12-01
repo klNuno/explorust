@@ -177,8 +177,14 @@ pub enum Release {
 
 #[derive(Default)]
 pub struct Presses {
-    left_close: Option<usize>,
+    left: Option<LeftPress>,
     middle: Option<usize>,
+}
+
+#[derive(PartialEq, Eq)]
+enum LeftPress {
+    Row { index: usize, close: bool },
+    Scroll(isize),
 }
 
 impl Presses {
@@ -190,17 +196,34 @@ impl Presses {
         if middle {
             self.middle = hit.map(|(i, _)| i);
         } else {
-            self.left_close = hit.filter(|&(i, close)| close && hover.is_some_and(|(row, _)| row == i)).map(|(i, _)| i);
+            self.left = hit.map(|(index, close)| LeftPress::Row {
+                index,
+                close: close && hover.is_some_and(|(row, _)| row == index),
+            });
         }
     }
 
+    pub fn down_scroll(&mut self, step: isize) {
+        self.left = Some(LeftPress::Scroll(step));
+    }
+
+    pub fn release_scroll(&mut self, step: isize) -> bool {
+        self.left.take() == Some(LeftPress::Scroll(step))
+    }
+
     pub fn release(&mut self, hit: Option<(usize, bool)>, middle: bool) -> Option<Release> {
-        let pressed = if middle { self.middle.take() } else { self.left_close.take() };
-        let (index, close) = hit?;
-        if middle || pressed.is_some() {
-            return (pressed == Some(index) && (middle || close)).then_some(Release::Close(index));
+        if middle {
+            let pressed = self.middle.take();
+            let (index, _) = hit?;
+            return (pressed == Some(index)).then_some(Release::Close(index));
         }
-        Some(Release::Activate(index))
+        let pressed = self.left.take();
+        let (index, close) = hit?;
+        match pressed {
+            Some(LeftPress::Row { index: row, close: true }) if row == index && close => Some(Release::Close(index)),
+            Some(LeftPress::Row { index: row, close: false }) if row == index => Some(Release::Activate(index)),
+            _ => None,
+        }
     }
 }
 
@@ -292,7 +315,7 @@ mod tests {
         presses.cancel();
         let next = hit_close(&l);
         assert_eq!(next, Some((1, true)));
-        assert_eq!(presses.release(next, false), Some(Release::Activate(1)));
+        assert_eq!(presses.release(next, false), None);
         presses.down(next, false, None);
         assert_eq!(presses.release(next, false), Some(Release::Activate(1)));
     }
@@ -310,6 +333,8 @@ mod tests {
         assert_eq!(presses.release(title, false), None);
         presses.down(title, false, title);
         assert_eq!(presses.release(title, false), Some(Release::Activate(2)));
+        presses.down(title, false, title);
+        assert_eq!(presses.release(Some((3, false)), false), None);
     }
 
     #[test]
@@ -346,6 +371,13 @@ mod tests {
         assert!(!l.scroll(1));
         assert_eq!(l.scroll_at(up.x + 1.0, up.y + 1.0), Some(-1));
         assert!(l.scroll(-1));
+
+        let mut presses = Presses::default();
+        assert!(!presses.release_scroll(1));
+        presses.down_scroll(1);
+        assert!(presses.release_scroll(1));
+        presses.down_scroll(1);
+        assert!(!presses.release_scroll(-1));
     }
 
     #[test]
