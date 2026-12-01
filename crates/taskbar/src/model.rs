@@ -45,6 +45,14 @@ pub struct Group {
     pub flashing: bool,
 }
 
+#[cfg(windows)]
+impl Group {
+    /// The shell app identity without the internal shortcut arguments.
+    pub(crate) fn app_key(&self) -> &str {
+        self.key.split_once('\0').filter(|(key, _)| !key.is_empty()).map_or(&self.key, |(key, _)| key)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     Launch,

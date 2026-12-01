@@ -31,6 +31,7 @@ pub struct PinData {
 pub enum Update {
     Slots(Vec<Vec<u8>>),
     Resolved(usize, Option<(String, PinData)>),
+    IdentityUnavailable(usize),
     FileExplorer(usize),
     Icon(usize, Image),
 }
@@ -124,6 +125,9 @@ impl PinJob {
         if let Some((_, pin)) = &mut data {
             result.file_explorer |= pin.file_explorer;
             pin.file_explorer = result.file_explorer;
+        }
+        if matches!(read, Read::Identity) && data.is_none() && !sink.post(Update::IdentityUnavailable(slot)) {
+            return false;
         }
         match update {
             ReadUpdate::Publish | ReadUpdate::Remove => sink.post(Update::Resolved(slot, data)),

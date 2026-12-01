@@ -742,12 +742,10 @@ impl Bar {
                     changed = true;
                 }
                 Update::Resolved(slot, item) => {
-                    if let Some(pidl) = self.native_pins.get(slot) {
-                        match item.as_ref().map(|(_, pin)| pin.identity.as_ref()) {
-                            Some(Some(identity)) => TASKBAR_PINS.lock().unwrap().resolved(pidl, identity.clone()),
-                            Some(None) => {}
-                            None => TASKBAR_PINS.lock().unwrap().forget(pidl),
-                        }
+                    if let Some(pidl) = self.native_pins.get(slot)
+                        && let Some(identity) = item.as_ref().and_then(|(_, pin)| pin.identity.as_ref())
+                    {
+                        TASKBAR_PINS.lock().unwrap().resolved(pidl, identity.clone());
                     }
                     if let Some((key, pin)) = &item {
                         log::line(&format!("pin slot {slot}: {} = {key}", pin.name));
@@ -758,6 +756,11 @@ impl Bar {
                         (pins::group_key(key, pin.target.as_deref(), arguments), pin)
                     });
                     changed |= pins::resolve(&mut self.pins, slot, item);
+                }
+                Update::IdentityUnavailable(slot) => {
+                    if let Some(pidl) = self.native_pins.get(slot) {
+                        TASKBAR_PINS.lock().unwrap().unavailable(pidl);
+                    }
                 }
                 Update::FileExplorer(slot) => {
                     if let Some(item) = self.pins.iter_mut().find(|pin| pin.source == Some(slot))
@@ -786,7 +789,7 @@ impl Bar {
             self.pressed = None;
             self.rebuild();
             for (i, g) in self.groups.iter().enumerate() {
-                log::line(&format!("button {} {} pin={:?} windows={}", i + 1, g.key, g.pin, g.wins.len()));
+                log::line(&format!("button {} {} pin={:?} windows={}", i + 1, g.app_key(), g.pin, g.wins.len()));
             }
         }
         if let Some(scene) = self.scene.as_mut() {
@@ -808,7 +811,7 @@ impl Bar {
             let t = Instant::now();
             let img = self.group_image(g, px);
             if g.pin.is_none() {
-                log::line(&format!("icon {} {}: {} ms", g.key, if img.is_some() { "loaded" } else { "missing" }, t.elapsed().as_millis()));
+                log::line(&format!("icon {} {}: {} ms", g.app_key(), if img.is_some() { "loaded" } else { "missing" }, t.elapsed().as_millis()));
             }
             if let Some(scene) = self.scene.as_mut() {
                 scene.set_icon(&g.key, img);
@@ -1128,7 +1131,7 @@ impl Bar {
         }
         let Some(action) = action(&self.model, &g) else { return };
         if action != Action::Launch {
-            log::line(&format!("click {i} {}: {action:?}", g.key));
+            log::line(&format!("click {i} {}: {action:?}", g.app_key()));
         }
         match action {
             Action::Activate(h) => self.effects.push(Effect::Activate(HWND(h as _))),
@@ -1153,7 +1156,7 @@ impl Bar {
                         let Some(exe) = g.wins.first().and_then(|h| self.exes.get(h)) else { return };
                         Launch::Path(exe.clone())
                     };
-                    let click = LaunchClick { slot: i, key: g.key.clone() };
+                    let click = LaunchClick { slot: i, key: g.app_key().to_owned() };
                     self.effects.push(Effect::Launch(launch, Some(click)));
                 }
                 G::acknowledge_launch(&mut self.press_v[i]);
@@ -1384,7 +1387,7 @@ impl Bar {
                 let mut r = RECT::default();
                 // SAFETY: reads the flyout's rect.
                 let _ = unsafe { GetWindowRect(f.hwnd, &mut r) };
-                log::line(&format!("thumbnails open: button {i} {}, {} windows at {},{} {}x{} in {} ms", g.key, g.wins.len(), r.left, r.top, r.right - r.left, r.bottom - r.top, t.elapsed().as_millis()));
+                log::line(&format!("thumbnails open: button {i} {}, {} windows at {},{} {}x{} in {} ms", g.app_key(), g.wins.len(), r.left, r.top, r.right - r.left, r.bottom - r.top, t.elapsed().as_millis()));
                 self.thumbs = Some(f);
             }
             Err(e) => log::line(&format!("thumbnails: {e}")),
@@ -1478,8 +1481,8 @@ impl Bar {
             Some(p) => Some(self.pins[p].item.as_ref()?),
             None => None,
         };
-        let id = self.ids.get(&g.key).cloned().unwrap_or_else(|| g.key.clone());
-        let exe = g.wins.first().and_then(|h| self.exes.get(h)).cloned().unwrap_or_else(|| g.key.clone());
+        let id = self.ids.get(g.app_key()).cloned().unwrap_or_else(|| g.app_key().to_owned());
+        let exe = g.wins.first().and_then(|h| self.exes.get(h)).cloned().unwrap_or_else(|| g.app_key().to_owned());
         let t = Instant::now();
         let recent = if g.key.contains('\\') { Vec::new() } else { jumplist::recent(&id, 10) };
         let app = match pinned {
@@ -1515,13 +1518,13 @@ impl Bar {
                 jump::Entry::Separator => menu::Node::Separator,
             })
             .collect::<Vec<_>>();
-        log::line(&format!("jump list {i} {} (app id {id}): {} recent, {} entries in {} ms", g.key, recent.len(), nodes.len(), t.elapsed().as_millis()));
+        log::line(&format!("jump list {i} {} (app id {id}): {} recent, {} entries in {} ms", g.app_key(), recent.len(), nodes.len(), t.elapsed().as_millis()));
         let k = self.scale();
         let wr = self.window_rect();
         let x = wr.left + (self.row().cx(i) * k).round() as i32;
         let pin_request = if let Some(pin) = g.pin {
             let pidl = self.pins[pin].source.and_then(|slot| self.native_pins.get(slot))?;
-            PinRequest::RemoveButton { key: g.key.clone(), pidl: pidl.clone() }
+            PinRequest::RemoveButton { key: g.app_key().to_owned(), pidl: pidl.clone() }
         } else {
             PinRequest::App { id, exe: g.wins.first().and_then(|h| self.exes.get(h)).cloned(), pin: true }
         };
@@ -1548,7 +1551,7 @@ impl Bar {
         let Some(index) = self.groups.iter().position(|g| g.key == key) else { return };
         let g = self.groups[index].clone();
         let i = index + 1;
-        log::line(&format!("jump list {} {}: {p:?}", i, g.key));
+        log::line(&format!("jump list {} {}: {p:?}", i, g.app_key()));
         match p {
             jump::Pick::Launch => self.activate_slot(i, true),
             jump::Pick::Close => {

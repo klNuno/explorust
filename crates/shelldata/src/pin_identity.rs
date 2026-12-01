@@ -1,6 +1,6 @@
 //! App and shortcut identities used to match Taskband records.
 
-use std::{borrow::Borrow, collections::HashMap};
+use std::{borrow::Borrow, collections::{HashMap, HashSet}};
 use std::sync::{LazyLock, Mutex};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -47,24 +47,29 @@ pub static TASKBAR_PINS: LazyLock<Mutex<ResolvedPins>> = LazyLock::new(Mutex::de
 pub struct ResolvedPins {
     available: bool,
     entries: HashMap<Vec<u8>, PinIdentity>,
+    pending: HashSet<Vec<u8>>,
 }
 
 impl ResolvedPins {
     pub fn replace(&mut self, pidls: &[Vec<u8>]) {
         self.available = true;
-        self.entries.retain(|pidl, _| pidls.contains(pidl));
+        self.pending = pidls.iter().cloned().collect();
+        self.entries.retain(|pidl, _| self.pending.contains(pidl));
     }
 
     pub fn resolved(&mut self, pidl: &[u8], identity: PinIdentity) {
+        self.pending.remove(pidl);
         self.entries.insert(pidl.to_vec(), identity);
     }
 
-    pub fn forget(&mut self, pidl: &[u8]) {
+    pub fn unavailable(&mut self, pidl: &[u8]) {
+        self.pending.remove(pidl);
         self.entries.remove(pidl);
     }
 
     pub fn is_pinned(&self, id: &str, shortcut: Option<&Shortcut>) -> Option<bool> {
-        self.available.then(|| matching_pin(self.entries.values().map(|pin| ((), pin)), id, shortcut).is_some())
+        let matched = matching_pin(self.entries.values().map(|pin| ((), pin)), id, shortcut).is_some();
+        (matched || (self.available && self.pending.is_empty())).then_some(matched)
     }
 }
 
@@ -115,6 +120,18 @@ mod tests {
         cache.resolved(&removed, pin("vendor.removed", ""));
         cache.replace(&[pending, ready]);
         assert_eq!(cache.is_pinned("vendor.ready", None), Some(true));
-        assert_eq!(cache.is_pinned("vendor.removed", None), Some(false));
+        assert_eq!(cache.is_pinned("vendor.removed", None), None);
+    }
+
+    #[test]
+    fn a_negative_pin_state_waits_for_all_identities() {
+        let mut cache = ResolvedPins::default();
+        cache.replace(&[vec![1], vec![2]]);
+        assert_eq!(cache.is_pinned("vendor.app", None), None);
+        cache.resolved(&[1], pin("vendor.app", ""));
+        assert_eq!(cache.is_pinned("vendor.app", None), Some(true));
+        assert_eq!(cache.is_pinned("vendor.other", None), None);
+        cache.unavailable(&[2]);
+        assert_eq!(cache.is_pinned("vendor.other", None), Some(false));
     }
 }
