@@ -4,7 +4,7 @@
 //! actions. One thread: RegisterHotKey on its queue, change notifications on the four folders,
 //! a debounced rescan.
 
-use crate::shortcut_keys::{Debounce, describe, is_shortcut, plan};
+use crate::shortcut_keys::{Debounce, Ids, describe, is_shortcut, plan};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
@@ -26,9 +26,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_HOTKEY,
 };
 use windows::core::{GUID, HSTRING, Interface, PCWSTR};
-
-/// First id handed to RegisterHotKey; the guard and the other parts use none in this range.
-const FIRST_ID: i32 = 0x5300;
 
 /// Starts the thread. `log` writes one line to the shell's log.
 pub fn spawn(log: fn(&str)) {
@@ -70,7 +67,8 @@ fn run(log: fn(&str)) {
                 .ok()
         })
         .collect();
-    let mut keys = register(&roots, &[], log);
+    let mut keys = Ids::default();
+    register(&roots, &mut keys, log);
     let mut debounce = Debounce::default();
     loop {
         let timeout = debounce.wait(Instant::now()).map_or(WAIT_FOREVER, |d| d.as_millis() as u32);
@@ -88,19 +86,21 @@ fn run(log: fn(&str)) {
             return;
         }
         if debounce.due(Instant::now()) {
-            keys = register(&roots, &keys, log);
+            register(&roots, &mut keys, log);
         }
     }
 }
 
-fn pump(keys: &[PathBuf], log: fn(&str)) {
+fn pump(keys: &Ids, log: fn(&str)) {
     let mut msg = MSG::default();
     // SAFETY: drains this thread's queue.
     while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
         if msg.hwnd.is_invalid() && msg.message == WM_HOTKEY {
-            let id = msg.wParam.0 as i32 - FIRST_ID;
-            if let Some(lnk) = usize::try_from(id).ok().and_then(|i| keys.get(i)) {
-                launch(lnk, log);
+            // The id and the chord the message carries must both match a live binding: a message
+            // queued before a rescan may name a retired one.
+            match keys.dispatch(msg.wParam.0, msg.lParam.0) {
+                Some(lnk) => launch(Path::new(lnk), log),
+                None => log(&format!("shortcut keys: hotkey {:#x} ({:#x}) matches no binding, ignored", msg.wParam.0, msg.lParam.0)),
             }
             continue;
         }
@@ -109,12 +109,9 @@ fn pump(keys: &[PathBuf], log: fn(&str)) {
     }
 }
 
-/// Drops the previous keys and registers the current ones. Returns the shortcut of each id.
-fn register(roots: &[(PathBuf, bool)], previous: &[PathBuf], log: fn(&str)) -> Vec<PathBuf> {
-    for i in 0..previous.len() {
-        // SAFETY: thread hotkeys registered by this thread.
-        let _ = unsafe { UnregisterHotKey(None, FIRST_ID + i as i32) };
-    }
+/// Rescans and updates the registered keys: unchanged bindings keep their id, retired ones are
+/// unregistered before the new ones are registered under ids never used before.
+fn register(roots: &[(PathBuf, bool)], keys: &mut Ids, log: fn(&str)) {
     let mut found = Vec::new();
     for (dir, deep) in roots {
         scan(dir, *deep, &mut found);
@@ -123,21 +120,23 @@ fn register(roots: &[(PathBuf, bool)], previous: &[PathBuf], log: fn(&str)) -> V
     for (skipped, holder) in &plan.clashes {
         log(&format!("shortcut keys: {skipped} skipped, its key belongs to {holder}"));
     }
-    let mut keys = Vec::new();
-    for (chord, lnk) in plan.keys {
-        let id = FIRST_ID + keys.len() as i32;
-        let mods = HOT_KEY_MODIFIERS(chord.mods) | MOD_NOREPEAT;
+    let update = keys.update(&plan.keys);
+    for id in update.retire {
+        // SAFETY: a thread hotkey registered by this thread.
+        let _ = unsafe { UnregisterHotKey(None, id) };
+    }
+    for b in update.register {
+        let mods = HOT_KEY_MODIFIERS(b.chord.mods) | MOD_NOREPEAT;
         // SAFETY: a thread hotkey (no window) owned by this thread.
-        match unsafe { RegisterHotKey(None, id, mods, chord.vk) } {
-            Ok(()) => {
-                log(&format!("shortcut keys: {} for {lnk}", describe(chord)));
-                keys.push(PathBuf::from(lnk));
+        match unsafe { RegisterHotKey(None, b.id, mods, b.chord.vk) } {
+            Ok(()) => log(&format!("shortcut keys: {} for {}", describe(b.chord), b.lnk)),
+            Err(e) => {
+                keys.failed(b.id);
+                log(&format!("shortcut keys: {} for {} is taken: {e}", describe(b.chord), b.lnk));
             }
-            Err(e) => log(&format!("shortcut keys: {} for {lnk} is taken: {e}", describe(chord))),
         }
     }
     log(&format!("shortcut keys: {} registered", keys.len()));
-    keys
 }
 
 /// Appends every shortcut with its hotkey word, files sorted by name within a folder.
