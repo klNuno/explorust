@@ -36,12 +36,19 @@ pub struct Card {
     pub title: R,
     pub close: R,
     pub thumb: Option<R>,
+    /// The thumbnail toolbar row under the thumbnail and its shown button count.
+    pub bar: Option<(R, usize)>,
 }
 
 impl Card {
     fn new(title: R, thumb: Option<R>) -> Self {
         let close = R { x: title.x + title.w - CLOSE_W - GAP, y: title.y + GAP, w: CLOSE_W, h: title.h - 2.0 * GAP };
-        Self { card: title, title, close, thumb }
+        Self { card: title, title, close, thumb, bar: None }
+    }
+
+    /// The rects of the toolbar buttons.
+    pub fn buttons(&self) -> Vec<R> {
+        self.bar.map(|(row, n)| crate::thumbbar::slots(row, n)).unwrap_or_default()
     }
 }
 
@@ -82,24 +89,37 @@ pub fn fit(w: f32, h: f32) -> (f32, f32) {
 
 /// Cards for sources of the given sizes (px or DIPs, only the ratio counts).
 pub fn layout(sources: &[(f32, f32)], available: (f32, f32)) -> Layout {
+    layout_with(sources, &[], available)
+}
+
+/// Cards with `buttons[i]` thumbnail toolbar buttons under source `i`'s thumbnail, like Windows:
+/// the row sits under the thumbnail and widens the card when it needs to.
+pub fn layout_with(sources: &[(f32, f32)], buttons: &[usize], available: (f32, f32)) -> Layout {
+    use crate::thumbbar as tb;
     let mut cards = Vec::with_capacity(sources.len());
     let mut x = GAP;
-    for &(sw, sh) in sources {
+    for (i, &(sw, sh)) in sources.iter().enumerate() {
         let (tw, th) = fit(sw, sh);
-        let cw = (tw + 2.0 * PAD).max(CARD_MIN_W);
+        let n = buttons.get(i).copied().unwrap_or(0).min(tb::MAX_BUTTONS);
+        let cw = (tw + 2.0 * PAD).max(CARD_MIN_W).max(tb::row_w(n) + 2.0 * PAD);
         let title = R { x, y: GAP, w: cw, h: TITLE_H };
         let thumb = R { x: x + (cw - tw) / 2.0, y: GAP + TITLE_H, w: tw, h: th };
         cards.push(Card::new(title, Some(thumb)));
+        cards.last_mut().unwrap().bar = (n > 0).then_some((R { x, y: 0.0, w: cw, h: tb::ROW_H }, n));
         x += cw + GAP;
     }
     let thumb_h = cards.iter().filter_map(|c| c.thumb).map(|r| r.h).fold(0.0, f32::max);
-    let h = TITLE_H + thumb_h + PAD + 2.0 * GAP;
+    let row_h = if cards.iter().any(|c| c.bar.is_some()) { tb::ROW_H } else { 0.0 };
+    let h = TITLE_H + thumb_h + row_h + PAD + 2.0 * GAP;
     if x > available.0 || h > available.1 {
         return title_list(sources.len(), available);
     }
-    // Cards of one flyout share the tallest height.
+    // Cards of one flyout share the tallest height; toolbar rows line up under the tallest thumbnail.
     for c in &mut cards {
         c.card.h = h - 2.0 * GAP;
+        if let Some((row, _)) = &mut c.bar {
+            row.y = GAP + TITLE_H + thumb_h;
+        }
     }
     Layout { w: x, h, cards, first: 0, total: sources.len(), scroll_buttons: None }
 }
@@ -122,6 +142,14 @@ fn title_list(total: usize, (max_w, max_h): (f32, f32)) -> Layout {
         [R { x: GAP, y: footer_y, w: half, h: button_h }, R { x: GAP + half, y: footer_y, w: half, h: button_h }]
     });
     Layout { w, h: footer_y + button_h + GAP, cards, first: 0, total, scroll_buttons }
+}
+
+/// The toolbar button under a point: (card, index among its shown buttons).
+pub fn button_at(l: &Layout, x: f32, y: f32) -> Option<(usize, usize)> {
+    l.cards.iter().enumerate().find_map(|(i, c)| {
+        let b = c.buttons().iter().position(|r| r.contains(x, y))?;
+        Some((l.first + i, b))
+    })
 }
 
 /// What a point hits: (card, on its close button).
@@ -378,6 +406,33 @@ mod tests {
         assert!(presses.release_scroll(1));
         presses.down_scroll(1);
         assert!(!presses.release_scroll(-1));
+    }
+
+    #[test]
+    fn toolbar_row_sits_under_the_thumbnail_and_widens_the_card() {
+        let plain = layout(&[(1280.0, 800.0)], (1280.0, 720.0));
+        let l = layout_with(&[(1280.0, 800.0), (400.0, 800.0)], &[3, 7], (1280.0, 720.0));
+        assert_eq!(l.h, plain.h + crate::thumbbar::ROW_H);
+        let (row, n) = l.cards[0].bar.unwrap();
+        assert_eq!(n, 3);
+        let thumb = l.cards[0].thumb.unwrap();
+        assert_eq!(row.y, thumb.y + thumb.h);
+        assert!(row.y + row.h <= l.cards[0].card.y + l.cards[0].card.h);
+        assert_eq!(l.cards[1].card.w, crate::thumbbar::row_w(7) + 2.0 * PAD);
+        let buttons = l.cards[1].buttons();
+        assert_eq!(buttons.len(), 7);
+        let b = buttons[4];
+        assert_eq!(button_at(&l, b.x + 1.0, b.y + 1.0), Some((1, 4)));
+        assert_eq!(button_at(&l, thumb.x + 1.0, thumb.y + 1.0), None);
+        // The card still answers under its buttons, so a press there is not taken as a card click
+        // only because the caller checks buttons first.
+        assert_eq!(hit(&l, b.x + 1.0, b.y + 1.0), Some((1, false)));
+    }
+
+    #[test]
+    fn no_buttons_no_row() {
+        let l = layout_with(&[(1280.0, 800.0)], &[0], (1280.0, 720.0));
+        assert_eq!(l, layout(&[(1280.0, 800.0)], (1280.0, 720.0)));
     }
 
     #[test]

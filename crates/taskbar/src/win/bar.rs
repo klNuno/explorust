@@ -12,7 +12,7 @@ use super::side::{self, Asks, Ctx, Side};
 use super::{context, fullscreen, jumplist, menu, popup, settings, trayhost, winx};
 use super::taskband::{self as band, Taskband};
 use crate::settings::{self as S, Settings};
-use super::thumbs::ThumbFlyout;
+use super::thumbs::{ButtonEvent, ThumbFlyout};
 use crate::jump;
 use crate::right::Hit;
 use super::{task_lookup, tasks};
@@ -61,7 +61,7 @@ mod drag;
 #[path = "bar_tray_drag.rs"]
 mod tray_drag;
 
-const WM_MOUSELEAVE: u32 = 0x02A3;
+pub(super) const WM_MOUSELEAVE: u32 = 0x02A3;
 /// Coalesced repaint after the model changed.
 const WM_APP_DIRTY: u32 = WM_APP + 1;
 /// A WinEvent, forwarded from the hook callback: wParam = hwnd, lParam = event.
@@ -960,6 +960,15 @@ impl Bar {
                 self.dirty();
             }
             band::Change::Active(h) => self.set_active(HWND(h as _)),
+            band::Change::ThumbBar(h) => {
+                let bar = self.taskband.thumbbars.get(&h);
+                if let Some(f) = self.thumbs.as_mut()
+                    && !f.set_bar(h, bar, &self.theme)
+                {
+                    let slot = f.slot;
+                    self.open_thumbs(slot);
+                }
+            }
         }
         Some(LRESULT(0))
     }
@@ -1389,7 +1398,8 @@ impl Bar {
         let wr = self.shown_rect();
         let anchor = wr.left + (row.cx(i) * k).round() as i32;
         let t = Instant::now();
-        match ThumbFlyout::open(i, wins, icon, anchor, wr.top, k, &self.theme) {
+        let bars = g.wins.iter().map(|h| self.taskband.thumbbars.get(h).cloned()).collect();
+        match ThumbFlyout::open(i, wins, bars, icon, anchor, wr.top, k, &self.theme) {
             Ok(f) => {
                 let mut r = RECT::default();
                 // SAFETY: reads the flyout's rect.
@@ -1411,6 +1421,20 @@ impl Bar {
             unsafe {
                 let _ = TrackMouseEvent(&mut tme);
                 let _ = KillTimer(Some(hwnd), TIMER_THUMB_CLOSE);
+            }
+        }
+        match f.button_mouse(msg, x, y, &self.theme) {
+            ButtonEvent::NotMine => {}
+            ButtonEvent::Handled => return,
+            ButtonEvent::Clicked { window, id, dismiss } => {
+                let wp = crate::thumbbar::click_wparam(id);
+                // SAFETY: tells the app its thumbnail button was clicked, as Explorer does; a stale handle only fails.
+                let ok = unsafe { PostMessageW(Some(window), WM_COMMAND, WPARAM(wp), LPARAM(0)) }.is_ok();
+                log::line(&format!("thumbnail button click {:?}: id {id}, WM_COMMAND {wp:#x} posted {ok}, dismiss {dismiss}", window.0));
+                if dismiss {
+                    self.close_thumbs();
+                }
+                return;
             }
         }
         match msg {

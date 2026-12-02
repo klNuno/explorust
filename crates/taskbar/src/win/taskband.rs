@@ -4,6 +4,7 @@
 
 use super::{log, trayhost};
 use crate::taskband::{self as tb, Progress};
+use crate::thumbbar as tbb;
 use std::collections::HashMap;
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, WPARAM};
 use windows::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
@@ -22,6 +23,23 @@ pub enum Change {
     Overlay(isize, Option<shelldata::Image>),
     /// SetActiveAlt or ActivateTab: show this window as the active one.
     Active(isize),
+    /// A window's thumbnail toolbar changed.
+    ThumbBar(isize),
+}
+
+/// A window's thumbnail toolbar: its buttons, their icons by button id, and its image list.
+#[derive(Clone, Default)]
+pub struct ThumbBar {
+    pub buttons: Vec<tbb::Button>,
+    pub icons: HashMap<u32, shelldata::Image>,
+    pub images: Vec<Option<shelldata::Image>>,
+}
+
+impl ThumbBar {
+    /// A button's image: its own icon first, else its image list entry.
+    pub fn image(&self, b: &tbb::Button) -> Option<&shelldata::Image> {
+        self.icons.get(&b.id).or_else(|| self.images.get(b.bitmap? as usize)?.as_ref())
+    }
 }
 
 #[derive(Default)]
@@ -33,6 +51,7 @@ pub struct Taskband {
     pub fullscreen: HashMap<isize, bool>,
     /// The badge images, kept to redraw them after a DPI or display change makes a new scene.
     pub images: HashMap<isize, shelldata::Image>,
+    pub thumbbars: HashMap<isize, ThumbBar>,
     button_created: u32,
 }
 
@@ -68,6 +87,7 @@ impl Taskband {
         self.tooltips.remove(&h);
         self.fullscreen.remove(&h);
         self.images.remove(&h);
+        self.thumbbars.remove(&h);
         a || b
     }
 
@@ -123,10 +143,35 @@ impl Taskband {
                 log::line(&format!("thumbnail clip {h:#x}: {}", r.unwrap_or_else(|| "none".into())));
                 Change::None
             }
-            tb::MSG_THUMB_ADD | tb::MSG_THUMB_UPDATE | tb::MSG_THUMB_IMAGES => {
-                let hex = shared_bytes(lp.0, 48).map(|b| b.iter().map(|x| format!("{x:02x}")).collect::<String>());
-                log::line(&format!("thumbnail toolbar {msg:#x} {h:#x}: {}", hex.unwrap_or_default()));
-                Change::None
+            tb::MSG_THUMB_ADD | tb::MSG_THUMB_UPDATE => {
+                let Some(entries) = shared_bytes(lp.0, 4 + tbb::MAX_BUTTONS * tbb::ENTRY).and_then(|b| tbb::parse(&b)) else {
+                    log::line(&format!("thumbnail toolbar {msg:#x} {h:#x}: unreadable block"));
+                    return Some(Change::None);
+                };
+                let bar = self.thumbbars.entry(h).or_default();
+                if msg == tb::MSG_THUMB_ADD {
+                    bar.buttons = tbb::add(&entries);
+                    bar.icons.clear();
+                } else if !tbb::update(&mut bar.buttons, &entries) {
+                    log::line(&format!("thumbnail toolbar update {h:#x}: no matching button"));
+                    return Some(Change::None);
+                }
+                for e in entries.iter().filter(|e| e.mask & tbb::THB_ICON != 0) {
+                    // A handle that crossed processes keeps its low 32 bits, sign-extended.
+                    match trayhost::icon_image(e.icon as i32 as isize, overlay_px) {
+                        Some(img) => bar.icons.insert(e.id, img),
+                        None => bar.icons.remove(&e.id),
+                    };
+                }
+                let list: Vec<String> = bar.buttons.iter().map(|b| format!("{}:{:#x}:{}", b.id, b.flags, b.tip)).collect();
+                log::line(&format!("thumbnail toolbar {} {h:#x}: {} buttons [{}]", if msg == tb::MSG_THUMB_ADD { "add" } else { "update" }, bar.buttons.len(), list.join(", ")));
+                Change::ThumbBar(h)
+            }
+            tb::MSG_THUMB_IMAGES => {
+                let images = read_image_list(lp.0, overlay_px);
+                log::line(&format!("thumbnail toolbar images {h:#x}: {}", images.as_ref().map_or("unreadable".into(), |i| format!("{} images", i.len()))));
+                self.thumbbars.entry(h).or_default().images = images.unwrap_or_default();
+                Change::ThumbBar(h)
             }
             tb::MSG_FULLSCREEN => {
                 let w = lp.0 as isize;
@@ -169,6 +214,37 @@ fn shared_bytes(handle: isize, max: usize) -> Option<Vec<u8>> {
         let out = std::slice::from_raw_parts(p as *const u8, n).to_vec();
         let _ = SHUnlockShared(p);
         Some(out)
+    }
+}
+
+/// The images of a ThumbBarSetImageList block at `px` square.
+fn read_image_list(handle: isize, px: i32) -> Option<Vec<Option<shelldata::Image>>> {
+    use windows::Win32::UI::Controls::{ILD_TRANSPARENT, ImageList_Destroy, ImageList_GetIcon, ImageList_GetImageCount, ImageList_Read};
+    use windows::Win32::UI::Shell::SHCreateMemStream;
+    use windows::Win32::UI::WindowsAndMessaging::DestroyIcon;
+    let head = shared_bytes(handle, 4)?;
+    let n = u32::from_le_bytes(head.get(..4)?.try_into().ok()?) as usize;
+    let block = shared_bytes(handle, 4 + n.min(16 << 20))?;
+    let stream = tbb::image_stream(&block)?;
+    // SAFETY: an image list read from a memory stream we own, its icons copied then destroyed.
+    unsafe {
+        let ims = SHCreateMemStream(Some(stream))?;
+        let list = ImageList_Read(&ims);
+        if list.is_invalid() {
+            return None;
+        }
+        let images = (0..ImageList_GetImageCount(list))
+            .map(|i| {
+                let icon = ImageList_GetIcon(list, i, ILD_TRANSPARENT);
+                let img = trayhost::icon_image(icon.0 as isize, px);
+                if !icon.is_invalid() {
+                    let _ = DestroyIcon(icon);
+                }
+                img
+            })
+            .collect();
+        let _ = ImageList_Destroy(Some(list));
+        Some(images)
     }
 }
 

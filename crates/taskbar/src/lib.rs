@@ -25,6 +25,7 @@ pub mod taskband;
 #[cfg(any(windows, test))]
 mod task_windows;
 pub mod theme;
+pub mod thumbbar;
 pub mod thumbs;
 pub mod tray;
 #[cfg(any(windows, test))]
