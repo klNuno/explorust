@@ -243,10 +243,14 @@ impl Side {
         self.appbars.bars.work_area(to_rect(monitor), reserved)
     }
 
-    /// Drops dead icons and bars.
-    pub fn prune(&mut self) -> Asks {
+    /// Drops dead icons and bars. An open overflow flyout follows the compacted icon list, so
+    /// its cells never name a removed icon's index.
+    pub fn prune(&mut self, cx: &Ctx) -> Asks {
         let mut a = Asks::default();
         a.redraw = self.tray.prune();
+        if a.redraw {
+            self.refresh_flyout(cx);
+        }
         a.work_area = self.appbars.prune();
         a
     }

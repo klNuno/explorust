@@ -142,7 +142,8 @@ struct Bar {
     exes: HashMap<isize, String>,
     /// The icon handle each window answered last, to reload its button's icon on WM_SETICON.
     win_icons: HashMap<isize, isize>,
-    /// The window each unpinned button's cached icon came from, when it is that window's own.
+    /// The lead window each unpinned button's cached icon was looked up for, unless the icon came
+    /// from the app's AppsFolder entry.
     icon_wins: HashMap<String, isize>,
     ids: HashMap<String, String>,
     groups: Vec<Group>,
@@ -828,8 +829,11 @@ impl Bar {
         for g in &missing {
             let t = Instant::now();
             let found = self.group_image_from(g, px);
+            // Any result past the AppsFolder entry (the window's icon, the exe's, or none) depends
+            // on which window leads the button.
+            let by_window = !matches!(found, Some((_, icon_order::Source::Pin | icon_order::Source::AppsFolder)));
             match g.wins.first() {
-                Some(&first) if found.as_ref().is_some_and(|&(_, source)| source == icon_order::Source::Window) => {
+                Some(&first) if g.pin.is_none() && by_window => {
                     self.icon_wins.insert(g.key.clone(), first);
                 }
                 _ => {
@@ -1251,7 +1255,8 @@ impl Bar {
             }
             HSHELL_WINDOWCREATED | HSHELL_WINDOWREPLACED => self.refresh(h),
             HSHELL_WINDOWDESTROYED => {
-                let a = self.side.prune();
+                let (hwnd, monitor, scale) = self.ctx();
+                let a = self.side.prune(&Ctx { hwnd, monitor, scale, theme: &self.theme });
                 self.asks(a);
                 self.remove_task(lp.0);
                 // SAFETY: recheck even when the last foreground window closes without a successor.
@@ -2119,7 +2124,8 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                     b.side.on_tip_timer(&cx, task_tip);
                 }
                 TIMER_CLOCK => {
-                    let a = b.side.prune();
+                    let (hwnd, monitor, scale) = b.ctx();
+                    let a = b.side.prune(&Ctx { hwnd, monitor, scale, theme: &b.theme });
                     b.asks(a);
                     b.clock = shelldata::clock::now();
                     b.paint();
