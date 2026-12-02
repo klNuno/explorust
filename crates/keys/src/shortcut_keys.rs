@@ -83,55 +83,95 @@ pub struct Binding {
     pub lnk: String,
 }
 
-/// What a rescan changes: ids to unregister first, then bindings to register.
+/// The new bindings of a rescan, and the shortcuts left without an id.
 #[derive(Debug, Default, PartialEq, Eq)]
-pub struct Update {
-    pub retire: Vec<i32>,
+pub struct Assigned {
     pub register: Vec<Binding>,
+    pub skipped: Vec<String>,
 }
 
 /// The hotkey ids of the registered shortcut keys across rescans. An unchanged binding keeps its
-/// id; a retired id is never handed out again in this process, so a WM_HOTKEY still queued from
-/// an earlier registration cannot name a different shortcut.
+/// id. New bindings take a fresh id first, so a WM_HOTKEY still queued from an earlier
+/// registration cannot name a different shortcut. An id RegisterHotKey refused was never live
+/// and is handed out again at once; a retired id comes back only once the host has unregistered
+/// it and removed its queued messages (`drained`), when the fresh ids run out.
 #[derive(Debug)]
 pub struct Ids {
     next: i32,
+    last: i32,
     bound: Vec<Binding>,
+    /// Refused by RegisterHotKey: never registered, no message can carry them.
+    free: Vec<i32>,
+    /// Unregistered, messages for them may still sit in the queue.
+    draining: Vec<i32>,
+    /// Unregistered and drained.
+    reusable: Vec<i32>,
 }
 
 impl Default for Ids {
     fn default() -> Self {
-        Self { next: FIRST_ID, bound: Vec::new() }
+        Self::with_range(FIRST_ID, LAST_ID)
     }
 }
 
 impl Ids {
-    /// Takes a new plan's keys (`Plan::keys`). The caller unregisters `retire`, registers
-    /// `register` and reports each registration that failed with `failed`.
-    pub fn update(&mut self, keys: &[(Chord, String)]) -> Update {
-        let mut u = Update::default();
-        let old = std::mem::take(&mut self.bound);
-        let (kept, retired): (Vec<_>, Vec<_>) = old.into_iter().partition(|b| keys.iter().any(|(c, l)| *c == b.chord && *l == b.lnk));
-        u.retire = retired.iter().map(|b| b.id).collect();
+    pub fn with_range(first: i32, last: i32) -> Self {
+        Self { next: first, last, bound: Vec::new(), free: Vec::new(), draining: Vec::new(), reusable: Vec::new() }
+    }
+
+    /// First step of a rescan: forgets the bindings missing from the new plan's keys
+    /// (`Plan::keys`) and returns their ids, which the caller unregisters.
+    pub fn retire(&mut self, keys: &[(Chord, String)]) -> Vec<i32> {
+        let (kept, retired): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut self.bound).into_iter().partition(|b| keys.iter().any(|(c, l)| *c == b.chord && *l == b.lnk));
+        self.bound = kept;
+        let ids: Vec<i32> = retired.iter().map(|b| b.id).collect();
+        self.draining.extend(&ids);
+        ids
+    }
+
+    /// The caller unregistered the retired ids and removed the WM_HOTKEY messages still queued.
+    pub fn drained(&mut self) {
+        self.reusable.append(&mut self.draining);
+    }
+
+    /// Last step: an id for each key not bound yet. The caller registers `register` and reports
+    /// each refusal with `failed`.
+    pub fn assign(&mut self, keys: &[(Chord, String)]) -> Assigned {
+        let mut a = Assigned::default();
         for (chord, lnk) in keys {
-            if let Some(b) = kept.iter().find(|b| b.chord == *chord && b.lnk == *lnk) {
-                self.bound.push(b.clone());
+            if self.bound.iter().any(|b| b.chord == *chord && b.lnk == *lnk) {
                 continue;
             }
-            if self.next > LAST_ID {
+            let Some(id) = self.take_id() else {
+                a.skipped.push(lnk.clone());
                 continue;
-            }
-            let b = Binding { id: self.next, chord: *chord, lnk: lnk.clone() };
-            self.next += 1;
-            u.register.push(b.clone());
+            };
+            let b = Binding { id, chord: *chord, lnk: lnk.clone() };
+            a.register.push(b.clone());
             self.bound.push(b);
         }
-        u
+        a
+    }
+
+    fn take_id(&mut self) -> Option<i32> {
+        if let Some(id) = self.free.pop() {
+            return Some(id);
+        }
+        if self.next <= self.last {
+            self.next += 1;
+            return Some(self.next - 1);
+        }
+        self.reusable.pop()
     }
 
     /// RegisterHotKey refused `id` (another app holds the chord).
     pub fn failed(&mut self, id: i32) {
+        let before = self.bound.len();
         self.bound.retain(|b| b.id != id);
+        if self.bound.len() != before {
+            self.free.push(id);
+        }
     }
 
     /// The shortcut a WM_HOTKEY opens: the binding with id `wparam` whose chord is the one the
@@ -223,6 +263,13 @@ mod tests {
         list.iter().map(|(h, l)| (chord(*h).unwrap(), l.to_string())).collect()
     }
 
+    /// A rescan as the host runs it.
+    fn update(ids: &mut Ids, keys: &[(Chord, String)]) -> (Vec<i32>, Vec<Binding>) {
+        let retired = ids.retire(keys);
+        ids.drained();
+        (retired, ids.assign(keys).register)
+    }
+
     fn lp(c: Chord) -> isize {
         (c.mods | (c.vk << 16)) as isize
     }
@@ -230,31 +277,31 @@ mod tests {
     #[test]
     fn unchanged_bindings_keep_their_id_and_retired_ids_are_never_reused() {
         let mut ids = Ids::default();
-        let first = ids.update(&keys(&[(CTRL_ALT | 0x42, "B.lnk"), (CTRL_ALT | 0x43, "C.lnk")]));
-        assert_eq!(first.retire, Vec::<i32>::new());
-        let (b, c) = (first.register[0].clone(), first.register[1].clone());
+        let first = update(&mut ids, &keys(&[(CTRL_ALT | 0x42, "B.lnk"), (CTRL_ALT | 0x43, "C.lnk")]));
+        assert_eq!(first.0, Vec::<i32>::new());
+        let (b, c) = (first.1[0].clone(), first.1[1].clone());
         // A.lnk appears before B.lnk in scan order; C.lnk is gone.
-        let second = ids.update(&keys(&[(CTRL_ALT | 0x41, "A.lnk"), (CTRL_ALT | 0x42, "B.lnk")]));
-        assert_eq!(second.retire, vec![c.id], "only C.lnk's key is unregistered");
-        assert_eq!(second.register.len(), 1, "B.lnk stays registered");
-        let a = second.register[0].clone();
+        let second = update(&mut ids, &keys(&[(CTRL_ALT | 0x41, "A.lnk"), (CTRL_ALT | 0x42, "B.lnk")]));
+        assert_eq!(second.0, vec![c.id], "only C.lnk's key is unregistered");
+        assert_eq!(second.1.len(), 1, "B.lnk stays registered");
+        let a = second.1[0].clone();
         assert!(a.id != b.id && a.id != c.id, "a retired or live id is never reused");
         assert_eq!(ids.dispatch(b.id as usize, lp(b.chord)), Some("B.lnk"));
         assert_eq!(ids.dispatch(a.id as usize, lp(a.chord)), Some("A.lnk"));
         assert_eq!(ids.dispatch(c.id as usize, lp(c.chord)), None, "queued key of a retired binding");
         // The same chord moving to another shortcut is a new binding.
-        let third = ids.update(&keys(&[(CTRL_ALT | 0x41, "A.lnk"), (CTRL_ALT | 0x42, "D.lnk")]));
-        assert_eq!(third.retire, vec![b.id]);
-        assert_eq!(third.register.len(), 1);
-        assert!(third.register[0].id > a.id);
+        let third = update(&mut ids, &keys(&[(CTRL_ALT | 0x41, "A.lnk"), (CTRL_ALT | 0x42, "D.lnk")]));
+        assert_eq!(third.0, vec![b.id]);
+        assert_eq!(third.1.len(), 1);
+        assert!(third.1[0].id > a.id, "fresh ids first, even with retired ones drained");
         assert_eq!(ids.dispatch(b.id as usize, lp(b.chord)), None);
     }
 
     #[test]
     fn a_hotkey_launches_only_when_its_chord_matches_the_binding() {
         let mut ids = Ids::default();
-        let u = ids.update(&keys(&[(CTRL_ALT | 0x42, "B.lnk")]));
-        let b = &u.register[0];
+        let (_, u) = update(&mut ids, &keys(&[(CTRL_ALT | 0x42, "B.lnk")]));
+        let b = &u[0];
         assert_eq!(ids.dispatch(b.id as usize, lp(b.chord)), Some("B.lnk"));
         let other = Chord { mods: MOD_CONTROL | MOD_ALT, vk: 0x41 };
         assert_eq!(ids.dispatch(b.id as usize, lp(other)), None, "another key");
@@ -262,15 +309,40 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_registration_is_forgotten() {
+    fn a_refused_registration_is_forgotten_and_does_not_burn_its_id() {
         let mut ids = Ids::default();
-        let u = ids.update(&keys(&[(CTRL_ALT | 0x42, "B.lnk")]));
-        ids.failed(u.register[0].id);
+        let (_, u) = update(&mut ids, &keys(&[(CTRL_ALT | 0x42, "B.lnk")]));
+        ids.failed(u[0].id);
         assert!(ids.is_empty());
-        let again = ids.update(&keys(&[(CTRL_ALT | 0x42, "B.lnk")]));
-        assert_eq!(again.retire, Vec::<i32>::new());
-        assert_eq!(again.register.len(), 1, "tried again on the next rescan");
-        assert!(again.register[0].id > u.register[0].id);
+        for _ in 0..3 {
+            let (retired, again) = update(&mut ids, &keys(&[(CTRL_ALT | 0x42, "B.lnk")]));
+            assert_eq!(retired, Vec::<i32>::new());
+            assert_eq!(again.len(), 1, "tried again on the next rescan");
+            assert_eq!(again[0].id, u[0].id, "the refused id was never live, so it is reused");
+            ids.failed(again[0].id);
+        }
+    }
+
+    #[test]
+    fn a_full_range_recovers_once_retired_ids_are_drained() {
+        let mut ids = Ids::with_range(1, 2);
+        let a = (CTRL_ALT | 0x41, "A.lnk");
+        let b = (CTRL_ALT | 0x42, "B.lnk");
+        let c = (CTRL_ALT | 0x43, "C.lnk");
+        let (_, first) = update(&mut ids, &keys(&[a, b]));
+        assert_eq!(first.iter().map(|b| b.id).collect::<Vec<_>>(), [1, 2]);
+        // A.lnk is gone: before the host drains its queue, the id stays out of use.
+        let retired = ids.retire(&keys(&[b, c]));
+        assert_eq!(retired, [1]);
+        let early = ids.assign(&keys(&[b, c]));
+        assert_eq!(early.register, []);
+        assert_eq!(early.skipped, ["C.lnk"], "reported, not silently dropped");
+        ids.drained();
+        let late = ids.assign(&keys(&[b, c]));
+        assert_eq!(late.register.iter().map(|b| (b.id, b.lnk.as_str())).collect::<Vec<_>>(), [(1, "C.lnk")]);
+        // A message for A.lnk queued under id 1 still cannot open C.lnk.
+        assert_eq!(ids.dispatch(1, lp(chord(a.0).unwrap())), None);
+        assert_eq!(ids.dispatch(1, lp(chord(c.0).unwrap())), Some("C.lnk"));
     }
 
     #[test]

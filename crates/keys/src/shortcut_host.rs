@@ -96,12 +96,7 @@ fn pump(keys: &Ids, log: fn(&str)) {
     // SAFETY: drains this thread's queue.
     while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
         if msg.hwnd.is_invalid() && msg.message == WM_HOTKEY {
-            // The id and the chord the message carries must both match a live binding: a message
-            // queued before a rescan may name a retired one.
-            match keys.dispatch(msg.wParam.0, msg.lParam.0) {
-                Some(lnk) => launch(Path::new(lnk), log),
-                None => log(&format!("shortcut keys: hotkey {:#x} ({:#x}) matches no binding, ignored", msg.wParam.0, msg.lParam.0)),
-            }
+            hotkey_message(keys, &msg, log);
             continue;
         }
         // SAFETY: plain dispatch of a message of this thread.
@@ -109,8 +104,18 @@ fn pump(keys: &Ids, log: fn(&str)) {
     }
 }
 
-/// Rescans and updates the registered keys: unchanged bindings keep their id, retired ones are
-/// unregistered before the new ones are registered under ids never used before.
+/// The id and the chord the message carries must both match a live binding: a message queued
+/// before a rescan may name a retired one.
+fn hotkey_message(keys: &Ids, msg: &MSG, log: fn(&str)) {
+    match keys.dispatch(msg.wParam.0, msg.lParam.0) {
+        Some(lnk) => launch(Path::new(lnk), log),
+        None => log(&format!("shortcut keys: hotkey {:#x} ({:#x}) matches no binding, ignored", msg.wParam.0, msg.lParam.0)),
+    }
+}
+
+/// Rescans and updates the registered keys: unchanged bindings keep their id; retired ones are
+/// unregistered and their queued messages handled (live bindings) or dropped before new ones are
+/// registered.
 fn register(roots: &[(PathBuf, bool)], keys: &mut Ids, log: fn(&str)) {
     let mut found = Vec::new();
     for (dir, deep) in roots {
@@ -120,12 +125,24 @@ fn register(roots: &[(PathBuf, bool)], keys: &mut Ids, log: fn(&str)) {
     for (skipped, holder) in &plan.clashes {
         log(&format!("shortcut keys: {skipped} skipped, its key belongs to {holder}"));
     }
-    let update = keys.update(&plan.keys);
-    for id in update.retire {
+    for id in keys.retire(&plan.keys) {
         // SAFETY: a thread hotkey registered by this thread.
         let _ = unsafe { UnregisterHotKey(None, id) };
     }
-    for b in update.register {
+    // No new message can name an unregistered id; the ones already queued go now.
+    let mut msg = MSG::default();
+    // SAFETY: removes this thread's queued hotkey messages only.
+    while unsafe { PeekMessageW(&mut msg, None, WM_HOTKEY, WM_HOTKEY, PM_REMOVE) }.as_bool() {
+        if msg.hwnd.is_invalid() {
+            hotkey_message(keys, &msg, log);
+        }
+    }
+    keys.drained();
+    let assigned = keys.assign(&plan.keys);
+    for lnk in &assigned.skipped {
+        log(&format!("shortcut keys: {lnk} skipped, no hotkey id left"));
+    }
+    for b in assigned.register {
         let mods = HOT_KEY_MODIFIERS(b.chord.mods) | MOD_NOREPEAT;
         // SAFETY: a thread hotkey (no window) owned by this thread.
         match unsafe { RegisterHotKey(None, b.id, mods, b.chord.vk) } {

@@ -6,7 +6,7 @@
 
 use super::log;
 use crate::appcommand::Media;
-use crate::media_queue::{CALL_LIMIT, Queue};
+use crate::media_queue::{CALL_LIMIT, Pending, Queue};
 use std::sync::mpsc::sync_channel;
 use std::sync::{Condvar, Mutex};
 use std::time::Instant;
@@ -22,32 +22,43 @@ struct Worker {
 static WORKER: Mutex<Worker> = Mutex::new(Worker { queue: Queue::new(), started: false });
 static WAKE: Condvar = Condvar::new();
 
-/// Hands the key to the media thread, started on the first key.
+/// Hands the key to the media thread, started on the first key. Called on the bar's thread: it
+/// only pushes under the lock, the media thread logs what the queue dropped.
 pub fn send(key: Media) {
-    let mut w = WORKER.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(dropped) = w.queue.push(Instant::now(), key) {
-        log::line(&format!("media key {dropped:?}: dropped, the media thread is busy"));
-    }
-    if !w.started {
-        match std::thread::Builder::new().name("media-keys".into()).spawn(run) {
-            Ok(_) => w.started = true,
-            Err(e) => log::line(&format!("media keys thread: {e}")),
+    let failed = {
+        let mut w = WORKER.lock().unwrap_or_else(|e| e.into_inner());
+        w.queue.push(Instant::now(), key);
+        let mut failed = None;
+        if !w.started {
+            match std::thread::Builder::new().name("media-keys".into()).spawn(run) {
+                Ok(_) => w.started = true,
+                Err(e) => failed = Some(e),
+            }
         }
-    }
+        failed
+    };
     WAKE.notify_one();
+    if let Some(e) = failed {
+        log::line(&format!("media keys thread: {e}"));
+    }
 }
 
-fn next() -> Media {
-    let mut w = WORKER.lock().unwrap_or_else(|e| e.into_inner());
+/// The next fresh key, waiting for one; drops are logged once the lock is released.
+fn next() -> Pending<Media> {
     loop {
-        let (key, expired) = w.queue.pop(Instant::now());
-        if expired > 0 {
-            log::line(&format!("media keys: {expired} expired key(s) dropped"));
+        let popped = {
+            let mut w = WORKER.lock().unwrap_or_else(|e| e.into_inner());
+            while w.queue.is_empty() {
+                w = WAKE.wait(w).unwrap_or_else(|e| e.into_inner());
+            }
+            w.queue.pop(Instant::now())
+        };
+        if popped.expired > 0 || popped.overflowed > 0 {
+            log::line(&format!("media keys: dropped {} expired and {} over the queue limit", popped.expired, popped.overflowed));
         }
-        if let Some(key) = key {
+        if let Some(key) = popped.key {
             return key;
         }
-        w = WAKE.wait(w).unwrap_or_else(|e| e.into_inner());
     }
 }
 
@@ -56,16 +67,26 @@ fn run() {
     let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
     let mut manager = None;
     loop {
-        let key = next();
+        let pending = next();
+        let key = pending.item;
         if manager.is_none() {
             manager = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
                 .and_then(|op| bounded(op))
                 .inspect_err(|e| log::line(&format!("media key {key:?}: no session manager: {e}")))
                 .ok();
         }
-        if let Some(manager) = &manager {
-            press(manager, key);
+        let Some(manager) = &manager else { continue };
+        let Ok(session) = manager.GetCurrentSession() else {
+            log::line(&format!("media key {key:?}: no current session"));
+            continue;
+        };
+        // The manager request or the session lookup can take up to the call limit: a key that
+        // aged past its limit meanwhile would act on whatever plays now.
+        if !pending.fresh(Instant::now()) {
+            log::line(&format!("media key {key:?}: expired before the call, dropped"));
+            continue;
         }
+        press(&session, key);
     }
 }
 
@@ -84,13 +105,9 @@ fn bounded<T: windows_core::RuntimeType + Send + 'static>(op: IAsyncOperation<T>
     }
 }
 
-fn press(manager: &GlobalSystemMediaTransportControlsSessionManager, key: Media) {
-    let Ok(session) = manager.GetCurrentSession() else {
-        log::line(&format!("media key {key:?}: no current session"));
-        return;
-    };
+fn press(session: &GlobalSystemMediaTransportControlsSession, key: Media) {
     let app = session.SourceAppUserModelId().map(|s| s.to_string()).unwrap_or_default();
-    match call(&session, key) {
+    match call(session, key) {
         Ok(done) => log::line(&format!("media key {key:?} to {app}: {done}")),
         Err(e) => log::line(&format!("media key {key:?} to {app}: {e}")),
     }
