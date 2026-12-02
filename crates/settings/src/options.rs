@@ -237,9 +237,16 @@ pub fn default_stuck_rects(screen: (i32, i32), dpi: u32, on: bool) -> Vec<u8> {
 }
 
 /// The StuckRects3 blob to store for the auto-hide toggle: the current one with bit 0 of byte 8
-/// set or cleared, or Windows' default layout when the value is missing or too short to hold it.
+/// set or cleared, or Windows' default layout when the value is missing, too short or cut short.
 pub fn autohide_blob(current: Option<&[u8]>, on: bool, screen: (i32, i32), dpi: u32) -> Vec<u8> {
-    current.and_then(|b| with_autohide(b, on)).unwrap_or_else(|| default_stuck_rects(screen, dpi, on))
+    current.filter(|b| whole_layout(b)).and_then(|b| with_autohide(b, on)).unwrap_or_else(|| default_stuck_rects(screen, dpi, on))
+}
+
+/// A StuckRects3 value whose leading size field matches its length and reaches the flags byte.
+/// A cut value keeps its size field, so writing it back with only the flag changed would store
+/// a layout Explorer cannot read.
+fn whole_layout(b: &[u8]) -> bool {
+    b.get(..4).map(|n| u32::from_le_bytes([n[0], n[1], n[2], n[3]]) as usize).is_some_and(|n| n == b.len() && n >= 9)
 }
 
 /// The value a toggle row stores after a click.
@@ -327,6 +334,17 @@ mod tests {
         assert_eq!(autohide_blob(Some(&[0x30, 0, 0]), true, (1280, 800), 96), on, "short value replaced");
         let off = autohide_blob(Some(&on), false, (1280, 800), 96);
         assert_eq!(off, g1, "a valid value keeps every other byte");
+        // A value cut short: its size field says 48 but fewer bytes follow.
+        for len in 9..48 {
+            assert_eq!(autohide_blob(Some(&g1[..len]), true, (1280, 800), 96), on, "{len} bytes replaced by the full layout");
+        }
+        // Another valid size (an older 40-byte layout) is kept as it is, flag aside.
+        let mut older = g1[..40].to_vec();
+        older[0] = 40;
+        let flipped = autohide_blob(Some(&older), true, (1280, 800), 96);
+        assert_eq!(flipped.len(), 40);
+        assert!(autohide(&flipped));
+        assert_eq!(&flipped[9..], &older[9..]);
         // 2560x1440 at 150 %: a 72 px bar from y 1368.
         let big = default_stuck_rects((2560, 1440), 144, true);
         assert_eq!(big[16..20], 72i32.to_le_bytes());
