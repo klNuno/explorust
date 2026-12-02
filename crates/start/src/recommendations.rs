@@ -33,9 +33,37 @@ impl Dismissals {
     }
 }
 
+/// Settings > Start "Show recommended files..." off (`Start_TrackDocs` 0): Recommended keeps no
+/// file row. Start applies it to the rows it already holds before it draws and when the setting
+/// changes, so rows cached while it was on never show. True when rows were removed.
+pub(crate) fn gate_files<T>(rows: &mut Vec<T>, tracked: bool, is_file: impl Fn(&T) -> bool) -> bool {
+    if tracked {
+        return false;
+    }
+    let before = rows.len();
+    rows.retain(|r| !is_file(r));
+    rows.len() != before
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_file_rows_go_once_recommended_files_are_off() {
+        #[derive(Debug, PartialEq)]
+        enum Row {
+            App,
+            File,
+        }
+        let is_file = |r: &Row| *r == Row::File;
+        let mut rows = vec![Row::File, Row::App, Row::File];
+        assert!(!gate_files(&mut rows, true, is_file));
+        assert_eq!(rows, [Row::File, Row::App, Row::File], "on: kept");
+        assert!(gate_files(&mut rows, false, is_file));
+        assert_eq!(rows, [Row::App], "off: only the recently added app stays");
+        assert!(!gate_files(&mut rows, false, is_file));
+    }
 
     fn recent(link: &str, modified: u64) -> RecentKey {
         RecentKey { link: link.into(), modified }

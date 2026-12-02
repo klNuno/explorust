@@ -225,6 +225,23 @@ pub fn with_autohide(stuck_rects: &[u8], on: bool) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// StuckRects3 `Settings` as Windows 11 writes it for a bottom taskbar (48 bytes on 26H2, read in
+/// a guest on build 26300): size 0x30, version -2, flags (byte 8: 2, or 3 with auto-hide), edge 3
+/// (bottom), the bar's minimum size, its rect on the primary monitor, the DPI and 1. Explorer
+/// recomputes the rect at its next start.
+pub fn default_stuck_rects(screen: (i32, i32), dpi: u32, on: bool) -> Vec<u8> {
+    let h = (48 * dpi.max(96) / 96) as i32;
+    let (w, sh) = screen;
+    let fields: [i32; 12] = [0x30, -2, if on { 3 } else { 2 }, 3, h, h, 0, sh - h, w, sh, dpi.max(96) as i32, 1];
+    fields.iter().flat_map(|v| v.to_le_bytes()).collect()
+}
+
+/// The StuckRects3 blob to store for the auto-hide toggle: the current one with bit 0 of byte 8
+/// set or cleared, or Windows' default layout when the value is missing or too short to hold it.
+pub fn autohide_blob(current: Option<&[u8]>, on: bool, screen: (i32, i32), dpi: u32) -> Vec<u8> {
+    current.and_then(|b| with_autohide(b, on)).unwrap_or_else(|| default_stuck_rects(screen, dpi, on))
+}
+
 /// The value a toggle row stores after a click.
 pub fn flipped(raw: Option<u32>, default: u32) -> u32 {
     toggle_value(!is_on(raw, default))
@@ -292,6 +309,29 @@ mod tests {
         assert_eq!(&off[..8], &on[..8]);
         assert_eq!(&off[9..], &on[9..]);
         assert_eq!(with_autohide(&[0; 4], true), None);
+    }
+
+    #[test]
+    fn auto_hide_writes_windows_layout_when_stuck_rects_is_missing_or_short() {
+        // StuckRects3 Settings read in the guest (1280x800 at 96 DPI, auto-hide off).
+        let g1: [u8; 48] = [
+            0x30, 0, 0, 0, 0xFE, 0xFF, 0xFF, 0xFF, 2, 0, 0, 0, 3, 0, 0, 0, 0x30, 0, 0, 0, 0x30, 0, 0, 0, 0, 0, 0, 0, 0xF0, 2, 0,
+            0, 0, 5, 0, 0, 0x20, 3, 0, 0, 0x60, 0, 0, 0, 1, 0, 0, 0,
+        ];
+        assert_eq!(default_stuck_rects((1280, 800), 96, false), g1);
+        let on = autohide_blob(None, true, (1280, 800), 96);
+        assert_eq!(on.len(), 48);
+        assert!(autohide(&on));
+        assert_eq!(&on[..8], &g1[..8]);
+        assert_eq!(&on[9..], &g1[9..]);
+        assert_eq!(autohide_blob(Some(&[0x30, 0, 0]), true, (1280, 800), 96), on, "short value replaced");
+        let off = autohide_blob(Some(&on), false, (1280, 800), 96);
+        assert_eq!(off, g1, "a valid value keeps every other byte");
+        // 2560x1440 at 150 %: a 72 px bar from y 1368.
+        let big = default_stuck_rects((2560, 1440), 144, true);
+        assert_eq!(big[16..20], 72i32.to_le_bytes());
+        assert_eq!(big[24..40], [0, 0, 0, 0, 0x58, 5, 0, 0, 0, 0x0A, 0, 0, 0xA0, 5, 0, 0][..]);
+        assert_eq!(big[40..44], 144i32.to_le_bytes());
     }
 
     #[test]

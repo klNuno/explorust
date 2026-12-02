@@ -7,7 +7,10 @@ use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::System::Registry::{
     HKEY_CURRENT_USER, REG_BINARY, REG_DWORD, RRF_RT_REG_BINARY, RRF_RT_REG_DWORD, RegGetValueW, RegSetKeyValueW,
 };
-use windows::Win32::UI::WindowsAndMessaging::{HWND_BROADCAST, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_SETTINGCHANGE};
+use windows::Win32::UI::HiDpi::GetDpiForSystem;
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetSystemMetrics, HWND_BROADCAST, SM_CXSCREEN, SM_CYSCREEN, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_SETTINGCHANGE,
+};
 use windows_core::{HSTRING, w};
 
 fn dword(path: &str, name: &str) -> Option<u32> {
@@ -83,8 +86,11 @@ pub fn write(store: Store, value: u32) -> std::io::Result<()> {
     let (path, name) = store.location();
     match store {
         Store::AutoHide => {
-            let blob = stuck_rects().ok_or_else(|| std::io::Error::other("StuckRects3 is missing"))?;
-            let next = options::with_autohide(&blob, value != 0).ok_or_else(|| std::io::Error::other("StuckRects3 is too short"))?;
+            // A missing or short value (a new profile, a damaged one) gets Windows' own layout.
+            let blob = stuck_rects();
+            // SAFETY: plain metric queries.
+            let (screen, dpi) = unsafe { ((GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)), GetDpiForSystem()) };
+            let next = options::autohide_blob(blob.as_deref(), value != 0, screen, dpi);
             set(path, name, REG_BINARY, &next)
         }
         _ => set(path, name, REG_DWORD, &value.to_le_bytes()),

@@ -24,8 +24,8 @@ pub struct Recent {
 }
 
 /// Settings > Start "Show recommended files..." (`Start_TrackDocs`, on when missing): read at every
-/// load, so a change applies the next time Start opens.
-fn tracked() -> bool {
+/// load, before Start draws its cached rows, and on WM_SETTINGCHANGE.
+pub fn tracked() -> bool {
     let mut v = 1u32;
     let mut len = 4u32;
     // SAFETY: reads one DWORD into a local.

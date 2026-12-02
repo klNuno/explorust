@@ -231,8 +231,11 @@ fn open(search: bool, msg_time: i32) {
     let hwnd = menu_hwnd();
     let Some(bounds) = position::prepare_open(hwnd) else { return };
     let (x, y, w, h) = bounds.pixels;
+    // Rows loaded while recommended files were on must not reach the first frame.
+    let tracked = crate::recent::tracked();
     if with(|s| {
         s.reset();
+        s.gate_files(tracked);
         if let Err(e) = s.resize_surface(w as u32, h as u32) {
             log::line(&format!("start resize: {e}"));
             return false;
@@ -722,6 +725,13 @@ unsafe extern "system" fn menu_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
             return LRESULT(0);
         }
         WM_DPICHANGED | WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
+            if msg == WM_SETTINGCHANGE {
+                // Settings > Start "Show recommended files..." may have changed.
+                let tracked = crate::recent::tracked();
+                if with(|s| s.gate_files(tracked) && s.shown) == Some(true) {
+                    redraw();
+                }
+            }
             if with(|s| s.shown) == Some(true) {
                 position::queue_rescale(h);
             }
