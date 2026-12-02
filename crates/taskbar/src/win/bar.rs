@@ -99,7 +99,7 @@ thread_local! {
     static BAR_HWND: Cell<isize> = const { Cell::new(0) };
     static PANICKED: Cell<bool> = const { Cell::new(false) };
     /// Taskband messages read while the bar was busy, applied once it is free.
-    static TASKBAND: RefCell<Vec<band::Incoming>> = const { RefCell::new(Vec::new()) };
+    static TASKBAND: RefCell<crate::taskband::Pending<band::Incoming>> = const { RefCell::new(crate::taskband::Pending::new()) };
 }
 
 enum Effect {
@@ -232,6 +232,7 @@ fn teardown() {
         bar.scene = None;
         drop(bar.work.take());
     }
+    TASKBAND.with(|q| q.borrow_mut().clear());
     BAR_HWND.with(|h| h.set(0));
 }
 
@@ -649,6 +650,7 @@ impl Bar {
     fn remove_task(&mut self, id: isize) {
         self.task_lookup.forget(id);
         self.exes.remove(&id);
+        TASKBAND.with(|q| q.borrow_mut().forget(id));
         let band_changed = self.taskband.forget(id);
         if self.model.remove(id) || band_changed {
             self.dirty();
@@ -953,10 +955,7 @@ impl Bar {
 
     /// Applies the taskband messages read so far, in their order.
     fn drain_taskband(&mut self) {
-        while let Some(m) = TASKBAND.with(|q| {
-            let mut q = q.borrow_mut();
-            (!q.is_empty()).then(|| q.remove(0))
-        }) {
+        while let Some(m) = TASKBAND.with(|q| q.borrow_mut().pop()) {
             self.on_taskband(m);
         }
     }
@@ -1803,7 +1802,7 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         // SAFETY: a DPI read on our own window.
         let px = (band::OVERLAY * unsafe { GetDpiForWindow(hwnd) }.max(96) as f32 / 96.0).round() as i32;
         if let Some(m) = band::read(msg, wp, lp, px) {
-            TASKBAND.with(|q| q.borrow_mut().push(m));
+            TASKBAND.with(|q| q.borrow_mut().push(m.window(), m));
             if with_bar(|b| b.drain_taskband()).is_none() {
                 log::line(&format!("taskband {msg:#x}: bar busy, applied once free"));
                 // SAFETY: posts to our own window.

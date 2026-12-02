@@ -197,6 +197,24 @@ pub enum Incoming {
     Tab(u32, usize, isize),
 }
 
+impl Incoming {
+    /// The window the message is about (tabs: 0, they are only logged).
+    pub fn window(&self) -> isize {
+        match self {
+            Incoming::ProgressValue(h, _)
+            | Incoming::ProgressState(h, _)
+            | Incoming::Overlay(h, _, _)
+            | Incoming::Text { h, .. }
+            | Incoming::Clip(h, _)
+            | Incoming::ThumbButtons { h, .. }
+            | Incoming::ThumbImages(h, _)
+            | Incoming::Fullscreen(h, _)
+            | Incoming::ActiveAlt(h) => *h,
+            Incoming::Tab(..) => 0,
+        }
+    }
+}
+
 /// Reads a taskband message while its sender waits; None when `msg` is not one. `overlay_px` is
 /// the badge and button icon size.
 pub fn read(msg: u32, wp: WPARAM, lp: LPARAM, overlay_px: i32) -> Option<Incoming> {
