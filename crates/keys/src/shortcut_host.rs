@@ -125,19 +125,25 @@ fn register(roots: &[(PathBuf, bool)], keys: &mut Ids, log: fn(&str)) {
     for (skipped, holder) in &plan.clashes {
         log(&format!("shortcut keys: {skipped} skipped, its key belongs to {holder}"));
     }
-    for id in keys.retire(&plan.keys) {
+    let mut unregistered = Vec::new();
+    for &id in keys.retire(&plan.keys) {
         // SAFETY: a thread hotkey registered by this thread.
-        let _ = unsafe { UnregisterHotKey(None, id) };
-    }
-    // No new message can name an unregistered id; the ones already queued go now.
-    let mut msg = MSG::default();
-    // SAFETY: removes this thread's queued hotkey messages only.
-    while unsafe { PeekMessageW(&mut msg, None, WM_HOTKEY, WM_HOTKEY, PM_REMOVE) }.as_bool() {
-        if msg.hwnd.is_invalid() {
-            hotkey_message(keys, &msg, log);
+        match unsafe { UnregisterHotKey(None, id) } {
+            Ok(()) => unregistered.push(id),
+            Err(e) => log(&format!("shortcut keys: unregister {id:#x} failed, will retry on rescan: {e}")),
         }
     }
-    keys.drained();
+    if !unregistered.is_empty() {
+        // No new message can name a successfully unregistered id. Remove the ones already queued.
+        let mut msg = MSG::default();
+        // SAFETY: removes this thread's queued hotkey messages only.
+        while unsafe { PeekMessageW(&mut msg, None, WM_HOTKEY, WM_HOTKEY, PM_REMOVE) }.as_bool() {
+            if msg.hwnd.is_invalid() {
+                hotkey_message(keys, &msg, log);
+            }
+        }
+        keys.drained(&unregistered);
+    }
     let assigned = keys.assign(&plan.keys);
     for lnk in &assigned.skipped {
         log(&format!("shortcut keys: {lnk} skipped, no hotkey id left"));

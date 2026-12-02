@@ -80,8 +80,7 @@ fn run() {
             log::line(&format!("media key {key:?}: no current session"));
             continue;
         };
-        // The manager request or the session lookup can take up to the call limit: a key that
-        // aged past its limit meanwhile would act on whatever plays now.
+        // The key may have expired while resolving the manager or the current session.
         if !pending.fresh(Instant::now()) {
             log::line(&format!("media key {key:?}: expired before the call, dropped"));
             continue;
@@ -106,8 +105,9 @@ fn bounded<T: windows_core::RuntimeType + Send + 'static>(op: IAsyncOperation<T>
 }
 
 fn press(session: &GlobalSystemMediaTransportControlsSession, key: Media) {
+    let result = call(session, key);
     let app = session.SourceAppUserModelId().map(|s| s.to_string()).unwrap_or_default();
-    match call(session, key) {
+    match result {
         Ok(done) => log::line(&format!("media key {key:?} to {app}: {done}")),
         Err(e) => log::line(&format!("media key {key:?} to {app}: {e}")),
     }

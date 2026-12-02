@@ -102,8 +102,8 @@ pub struct Ids {
     bound: Vec<Binding>,
     /// Refused by RegisterHotKey: never registered, no message can carry them.
     free: Vec<i32>,
-    /// Unregistered, messages for them may still sit in the queue.
-    draining: Vec<i32>,
+    /// Retired, awaiting a successful unregister and queue drain.
+    retired: Vec<i32>,
     /// Unregistered and drained.
     reusable: Vec<i32>,
 }
@@ -116,23 +116,28 @@ impl Default for Ids {
 
 impl Ids {
     pub fn with_range(first: i32, last: i32) -> Self {
-        Self { next: first, last, bound: Vec::new(), free: Vec::new(), draining: Vec::new(), reusable: Vec::new() }
+        Self { next: first, last, bound: Vec::new(), free: Vec::new(), retired: Vec::new(), reusable: Vec::new() }
     }
 
     /// First step of a rescan: forgets the bindings missing from the new plan's keys
-    /// (`Plan::keys`) and returns their ids, which the caller unregisters.
-    pub fn retire(&mut self, keys: &[(Chord, String)]) -> Vec<i32> {
+    /// (`Plan::keys`) and returns their ids, including those still pending from earlier scans.
+    pub fn retire(&mut self, keys: &[(Chord, String)]) -> &[i32] {
         let (kept, retired): (Vec<_>, Vec<_>) =
             std::mem::take(&mut self.bound).into_iter().partition(|b| keys.iter().any(|(c, l)| *c == b.chord && *l == b.lnk));
         self.bound = kept;
-        let ids: Vec<i32> = retired.iter().map(|b| b.id).collect();
-        self.draining.extend(&ids);
-        ids
+        self.retired.extend(retired.into_iter().map(|b| b.id));
+        &self.retired
     }
 
-    /// The caller unregistered the retired ids and removed the WM_HOTKEY messages still queued.
-    pub fn drained(&mut self) {
-        self.reusable.append(&mut self.draining);
+    /// Reclaims only the ids successfully unregistered before the caller drained WM_HOTKEY.
+    pub fn drained(&mut self, unregistered: &[i32]) {
+        self.retired.retain(|id| {
+            if unregistered.contains(id) {
+                self.reusable.push(*id);
+                return false;
+            }
+            true
+        });
     }
 
     /// Last step: an id for each key not bound yet. The caller registers `register` and reports
@@ -265,8 +270,8 @@ mod tests {
 
     /// A rescan as the host runs it.
     fn update(ids: &mut Ids, keys: &[(Chord, String)]) -> (Vec<i32>, Vec<Binding>) {
-        let retired = ids.retire(keys);
-        ids.drained();
+        let retired = ids.retire(keys).to_vec();
+        ids.drained(&retired);
         (retired, ids.assign(keys).register)
     }
 
@@ -332,17 +337,37 @@ mod tests {
         let (_, first) = update(&mut ids, &keys(&[a, b]));
         assert_eq!(first.iter().map(|b| b.id).collect::<Vec<_>>(), [1, 2]);
         // A.lnk is gone: before the host drains its queue, the id stays out of use.
-        let retired = ids.retire(&keys(&[b, c]));
+        let retired = ids.retire(&keys(&[b, c])).to_vec();
         assert_eq!(retired, [1]);
         let early = ids.assign(&keys(&[b, c]));
         assert_eq!(early.register, []);
         assert_eq!(early.skipped, ["C.lnk"], "reported, not silently dropped");
-        ids.drained();
+        ids.drained(&retired);
         let late = ids.assign(&keys(&[b, c]));
         assert_eq!(late.register.iter().map(|b| (b.id, b.lnk.as_str())).collect::<Vec<_>>(), [(1, "C.lnk")]);
         // A message for A.lnk queued under id 1 still cannot open C.lnk.
         assert_eq!(ids.dispatch(1, lp(chord(a.0).unwrap())), None);
         assert_eq!(ids.dispatch(1, lp(chord(c.0).unwrap())), Some("C.lnk"));
+    }
+
+    #[test]
+    fn a_failed_unregistration_stays_pending_until_a_later_drain() {
+        let mut ids = Ids::with_range(1, 1);
+        let before = keys(&[(CTRL_ALT | 0x41, "Before.lnk")]);
+        let after = keys(&[(CTRL_ALT | 0x41, "After.lnk")]);
+        let (_, initial) = update(&mut ids, &before);
+        assert_eq!(initial[0].id, 1);
+
+        assert_eq!(ids.retire(&after), [1]);
+        ids.drained(&[]);
+        assert!(ids.assign(&after).register.is_empty(), "a still-registered ID cannot be reused");
+        assert_eq!(ids.dispatch(1, lp(before[0].0)), None);
+
+        let retry = ids.retire(&after).to_vec();
+        assert_eq!(retry, [1]);
+        ids.drained(&retry);
+        assert_eq!(ids.assign(&after).register[0].id, 1);
+        assert_eq!(ids.dispatch(1, lp(after[0].0)), Some("After.lnk"));
     }
 
     #[test]
