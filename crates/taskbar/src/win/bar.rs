@@ -830,7 +830,8 @@ impl Bar {
         if a.work_area {
             self.effects.push(Effect::WorkArea);
         }
-        if let Some(c) = a.post {
+        // TaskbarSd off: the far corner no longer shows the desktop.
+        if let Some(c) = a.post.filter(|c| self.settings.show_desktop || !matches!(c, bus::Command::ShowDesktop)) {
             self.effects.push(Effect::Post(c));
         }
         if let Some(t) = a.topmost {
@@ -903,7 +904,7 @@ impl Bar {
         for (i, g) in self.groups.iter().enumerate() {
             let (x_offset, dragged) = self.center_drag.drawing(i + 1);
             let progress = g.wins.iter().find_map(|w| self.taskband.progress.get(w).filter(|p| p.shown()).copied());
-            let overlay = g.wins.iter().rev().find(|w| self.taskband.overlays.contains_key(w)).copied();
+            let overlay = g.wins.iter().rev().find(|w| self.settings.badges && self.taskband.overlays.contains_key(w)).copied();
             slots.push(Slot {
                 progress: progress.map(|p| (p, phase)),
                 overlay,
@@ -911,7 +912,7 @@ impl Bar {
                 pinned: g.pin.is_some(),
                 running: !g.wins.is_empty(),
                 active: self.model.is_active(g),
-                flashing: g.flashing,
+                flashing: g.flashing && self.settings.flashing,
                 hover: self.hover_v[i + 1],
                 press: self.press_v[i + 1],
                 focused: focus == Some(i + 1),
@@ -1037,7 +1038,9 @@ impl Bar {
 
     fn place_slide(&self) {
         let k = if self.want_shown { S::ease_out(self.shown) } else { 1.0 - S::ease_out(1.0 - self.shown) };
-        let top = if self.settings.autohide { S::slide_top(self.monitor.bottom, self.h_px, k) } else { self.monitor.bottom - self.h_px };
+        // Auto-hide just turned off still slides the bar back in.
+        let sliding = self.settings.autohide || self.shown < 1.0;
+        let top = if sliding { S::slide_top(self.monitor.bottom, self.h_px, k) } else { self.monitor.bottom - self.h_px };
         let visibility = if self.settings.autohide && !self.want_shown && self.shown == 0.0 {
             SWP_HIDEWINDOW
         } else {
@@ -1076,12 +1079,18 @@ impl Bar {
         let autohide_changed = s.autohide != self.settings.autohide;
         self.settings = s;
         if autohide_changed {
-            self.want_shown = !s.autohide;
-            self.shown = if s.autohide { 0.0 } else { 1.0 };
-            // SAFETY: the new setting starts from a settled position.
+            let switch = S::autohide_switched(s.autohide, self.shown);
+            self.shown = switch.from;
+            self.want_shown = switch.show;
+            self.slide_at = Instant::now();
+            log::line(&format!("autohide: switched {} ({switch:?})", if s.autohide { "on" } else { "off" }));
+            // SAFETY: timers on our own window; the slide runs from where the bar is now.
             unsafe {
                 let _ = KillTimer(Some(self.hwnd), TIMER_HIDE);
                 let _ = KillTimer(Some(self.hwnd), TIMER_SLIDE);
+                if switch.slide {
+                    SetTimer(Some(self.hwnd), TIMER_SLIDE, 8, None);
+                }
             }
             self.sync_reveal_timer();
         }
@@ -1484,7 +1493,9 @@ impl Bar {
         let id = self.ids.get(g.app_key()).cloned().unwrap_or_else(|| g.app_key().to_owned());
         let exe = g.wins.first().and_then(|h| self.exes.get(h)).cloned().unwrap_or_else(|| g.app_key().to_owned());
         let t = Instant::now();
-        let recent = if g.key.contains('\\') { Vec::new() } else { jumplist::recent(&id, 10) };
+        // Start_TrackDocs off (Settings > Start) also empties the jump lists' recent items.
+        let track_docs = reg_dword(w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"), w!("Start_TrackDocs")).unwrap_or(1) != 0;
+        let recent = if g.key.contains('\\') || !track_docs { Vec::new() } else { jumplist::recent(&id, 10) };
         let app = match pinned {
             Some(pin) if !pin.name.is_empty() => pin.name.clone(),
             _ => jumplist::app_name(&id, &exe),
