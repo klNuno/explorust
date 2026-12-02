@@ -68,6 +68,12 @@ impl Ctx<'_> {
         r
     }
 
+    /// The bar's top once shown, where popups anchor even during the auto-hide slide.
+    pub fn popup_top(&self) -> i32 {
+        let r = self.bar_rect();
+        crate::anchor::shown_top(self.monitor.bottom, r.top, r.bottom)
+    }
+
     /// Screen x of a DIP x on the bar.
     fn screen_x(&self, x: f32) -> i32 {
         self.bar_rect().left + (x * self.scale).round() as i32
@@ -297,7 +303,7 @@ impl Side {
         if label.is_empty() {
             return;
         }
-        self.tip = popup::tooltip(label, cx.screen_x(anchor), cx.bar_rect().top, cx.scale, cx.theme, cx.monitor);
+        self.tip = popup::tooltip(label, cx.screen_x(anchor), cx.popup_top(), cx.scale, cx.theme, cx.monitor);
         log::line(&format!("tooltip [{label}]: {}", self.tip.is_some()));
     }
 
@@ -334,7 +340,7 @@ impl Side {
         if let Some(i) = self.icon_at(hit) {
             let (x, y) = Self::cursor();
             if self.is_logo(i) {
-                a.menu = Some((context::Kind::Explorust, x, cx.bar_rect().top));
+                a.menu = Some((context::Kind::Explorust, x, cx.popup_top()));
             } else {
                 trayhost::forward(&self.tray.tray.icons[i], if right_button { Event::RightUp } else { Event::LeftUp }, x, y);
             }
@@ -347,7 +353,7 @@ impl Side {
                 Some(Hit::ShowDesktop) => context::Kind::ShowDesktop,
                 _ => context::Kind::Taskbar,
             };
-            a.menu = Some((kind, Self::cursor().0, cx.bar_rect().top));
+            a.menu = Some((kind, Self::cursor().0, cx.popup_top()));
             return a;
         }
         match hit {
@@ -379,7 +385,7 @@ impl Side {
         let icons = self.tray.tray.overflow();
         let x = self.layout.chevron.map_or(self.layout.left() - crate::right::TRAY_SLOT / 2.0, |(a, b)| (a + b) / 2.0);
         let anchor = cx.screen_x(x);
-        self.flyout = Flyout::open(icons.clone(), anchor, cx.bar_rect().top, cx.scale, cx.theme);
+        self.flyout = Flyout::open(icons.clone(), anchor, cx.popup_top(), cx.scale, cx.theme);
         let Some(f) = self.flyout.as_mut() else {
             log::line("flyout: not created");
             return None;

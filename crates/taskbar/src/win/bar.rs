@@ -536,7 +536,7 @@ fn run_effect(e: Effect) {
             let at = with_bar(|b| {
                 b.set_menu_up(true);
                 let (l, _, _, _) = b.row().slot_rect(0);
-                let wr = b.window_rect();
+                let wr = b.shown_rect();
                 (b.hwnd, wr.left + (l * b.scale()).round() as i32, wr.top)
             });
             if let Some((owner, x, y)) = at {
@@ -1283,6 +1283,13 @@ impl Bar {
         wr
     }
 
+    /// The bar's rect once shown: popups anchor on it, even while the auto-hide slide moves it.
+    fn shown_rect(&self) -> RECT {
+        let wr = self.window_rect();
+        let top = crate::anchor::shown_top(self.monitor.bottom, wr.top, wr.bottom);
+        RECT { top, bottom: top + (wr.bottom - wr.top), ..wr }
+    }
+
     /// The icon of a group: its pin, its AppsFolder entry, then its exe.
     fn group_image(&self, g: &Group, px: i32) -> Option<shelldata::Image> {
         if let Some(p) = g.pin {
@@ -1379,7 +1386,7 @@ impl Bar {
         let wins: Vec<HWND> = g.wins.iter().map(|h| HWND(*h as _)).collect();
         let k = self.scale();
         let icon = self.group_image(&g, (16.0 * k).round() as i32);
-        let wr = self.window_rect();
+        let wr = self.shown_rect();
         let anchor = wr.left + (row.cx(i) * k).round() as i32;
         let t = Instant::now();
         match ThumbFlyout::open(i, wins, icon, anchor, wr.top, k, &self.theme) {
@@ -1520,7 +1527,7 @@ impl Bar {
             .collect::<Vec<_>>();
         log::line(&format!("jump list {i} {} (app id {id}): {} recent, {} entries in {} ms", g.app_key(), recent.len(), nodes.len(), t.elapsed().as_millis()));
         let k = self.scale();
-        let wr = self.window_rect();
+        let wr = self.shown_rect();
         let x = wr.left + (self.row().cx(i) * k).round() as i32;
         let pin_request = if let Some(pin) = g.pin {
             let pidl = self.pins[pin].source.and_then(|slot| self.native_pins.get(slot))?;
@@ -1826,7 +1833,7 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                 let wr = b.window_rect();
                 let x = wr.left + (lp.0 & 0xffff) as i16 as i32;
                 if (wr.left..wr.right).contains(&x) && (0..wr.bottom - wr.top).contains(&((lp.0 >> 16) as i16 as i32)) {
-                    b.effects.push(Effect::Context(context::Kind::Taskbar, x, wr.top));
+                    b.effects.push(Effect::Context(context::Kind::Taskbar, x, b.shown_rect().top));
                 }
             }
             let (hw, m, k) = b.ctx();
@@ -2150,7 +2157,7 @@ fn popup_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT
                         _ => false,
                     };
                     if !handled && let Some((sx, _)) = b.side.flyout_mouse(msg, x, y, &b.theme) {
-                        let y = b.window_rect().top;
+                        let y = b.shown_rect().top;
                         b.effects.push(Effect::Context(context::Kind::Explorust, sx, y));
                     }
                 }
