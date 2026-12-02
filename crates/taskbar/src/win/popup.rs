@@ -12,7 +12,6 @@ use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::{D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_ROUNDED_RECT, ID2D1Bitmap1};
 use windows::Win32::Graphics::DirectWrite::{DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_METRICS, IDWriteTextFormat};
 use windows::Win32::Graphics::Dwm::{DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DWMWCP_ROUNDSMALL, DwmSetWindowAttribute};
-use windows::Win32::Graphics::Gdi::{CreateRoundRectRgn, DeleteObject, SetWindowRgn};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_core::{Result, w};
@@ -171,16 +170,8 @@ impl Flyout {
         let hwnd = create(x, y, w, h, true, DWMWCP_ROUND.0).ok()?;
         render::backdrop::apply(hwnd, render::backdrop::Backdrop::Acrylic { tint_abgr: theme.tint_abgr });
         let round = DWMWCP_ROUND.0;
-        let d = right::flyout_corner(scale);
-        // SAFETY: the accent backdrop turns DWM's corners off, so a region rounds the flyout as
-        // the bar's menus do; Windows owns the region once SetWindowRgn succeeds.
-        unsafe {
-            let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &round as *const _ as _, 4);
-            let region = CreateRoundRectRgn(0, 0, w + 1, h + 1, d, d);
-            if !region.is_invalid() && SetWindowRgn(hwnd, Some(region), false) == 0 {
-                let _ = DeleteObject(region.into());
-            }
-        }
+        // SAFETY: the backdrop squares the corners; the flyout keeps Windows' rounded ones.
+        let _ = unsafe { DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &round as *const _ as _, 4) };
         let popup = Popup::new(hwnd, w, h, scale).ok()?;
         Some(Flyout { popup, icons, hover: None, bitmaps: HashMap::new() })
     }

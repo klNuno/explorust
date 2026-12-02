@@ -42,6 +42,8 @@ pub struct Side {
     wheel: crate::volume::Wheel,
     pub status: Status,
     pub layout: Layout,
+    /// Bar width, clock right edge and clock width of the last layout, in DIPs.
+    metrics: (f32, f32, f32),
     pub hover: Option<Hit>,
     pub pressed: Option<Hit>,
     pub flyout: Option<Flyout>,
@@ -95,6 +97,7 @@ impl Side {
             wheel: Default::default(),
             status,
             layout: Layout::new(1280.0, 1261.0, 60.0, 0, false, 2),
+            metrics: (1280.0, 1261.0, 60.0),
             hover: None,
             pressed: None,
             flyout: None,
@@ -144,9 +147,8 @@ impl Side {
 
     /// Recomputes the layout for the clock's width and the promoted icons.
     pub fn relayout(&mut self, width: f32, clock_right: f32, clock_w: f32) {
-        let icons = self.tray.visible().len();
-        let chevron = !self.tray.tray.overflow().is_empty();
-        let l = Layout::new(width, clock_right, clock_w, icons, chevron, self.glyphs().len());
+        self.metrics = (width, clock_right, clock_w);
+        let l = self.fresh_layout();
         if l != self.layout {
             log::line(&format!(
                 "right side: chevron {:?} icons {:?} quick {:?} glyphs {:?} clock {:?}",
@@ -154,6 +156,13 @@ impl Side {
             ));
             self.layout = l;
         }
+    }
+
+    /// The layout of the current icons and glyphs on the last laid out bar width and clock.
+    fn fresh_layout(&self) -> Layout {
+        let (width, clock_right, clock_w) = self.metrics;
+        let chevron = !self.tray.tray.overflow().is_empty();
+        Layout::new(width, clock_right, clock_w, self.tray.visible().len(), chevron, self.glyphs().len())
     }
 
     /// Icon handles of the promoted icons, left to right.
@@ -209,19 +218,13 @@ impl Side {
             log::line(&format!("icon rect {:?}: no icon for {} bytes {hex}", q.corner, data.len()));
             return 0;
         };
-        let bar = cx.bar_rect();
-        let k = cx.scale;
-        let on_bar = |(l, r): (f32, f32)| {
-            Rect::new(
-                bar.left + (l * k).round() as i32,
-                bar.top + (crate::right::BUTTON_TOP * k).round() as i32,
-                bar.left + (r * k).round() as i32,
-                bar.top + ((crate::right::BUTTON_TOP + crate::right::BUTTON_H) * k).round() as i32,
-            )
-        };
-        let promoted = self.tray.visible().iter().position(|&v| v == i).and_then(|slot| self.layout.icons.get(slot).copied()).map(on_bar);
+        let bar = to_rect(cx.bar_rect());
+        let on_bar = |span| tray_rect::on_bar(bar, cx.monitor.bottom, cx.scale, span);
+        // The icons may have changed since the last paint: lay them out now, without painting.
+        let layout = self.fresh_layout();
+        let promoted = self.tray.visible().iter().position(|&v| v == i).and_then(|slot| layout.icons.get(slot).copied()).map(on_bar);
         let cell = self.flyout.as_ref().and_then(|f| f.icons.iter().position(|&v| v == i).map(|c| f.cell_rect(c)));
-        let chevron = self.layout.chevron.map(on_bar);
+        let chevron = layout.chevron.map(on_bar);
         let Some(r) = tray_rect::anchor(promoted, cell, chevron) else {
             log::line(&format!("icon rect {:?} {:#x}/{}: not shown", q.corner, self.tray.tray.icons[i].hwnd, self.tray.tray.icons[i].uid));
             return 0;

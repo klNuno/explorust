@@ -142,6 +142,8 @@ struct Bar {
     exes: HashMap<isize, String>,
     /// The icon handle each window answered last, to reload its button's icon on WM_SETICON.
     win_icons: HashMap<isize, isize>,
+    /// The window each unpinned button's cached icon came from, when it is that window's own.
+    icon_wins: HashMap<String, isize>,
     ids: HashMap<String, String>,
     groups: Vec<Group>,
     hover: Option<usize>,
@@ -396,6 +398,7 @@ fn create(class: &HSTRING) -> windows_core::Result<()> {
             task_lookup,
             exes: HashMap::new(),
             win_icons: HashMap::new(),
+            icon_wins: HashMap::new(),
             ids: HashMap::new(),
             groups: Vec::new(),
             hover: None,
@@ -809,12 +812,31 @@ impl Bar {
     }
 
     fn load_icons(&mut self) {
+        // A button showing a window's own icon reads it again once another window leads it.
+        let stale = icon_order::stale_window_icons(&self.icon_wins, |key| {
+            self.groups.iter().find(|g| g.pin.is_none() && g.key == key).and_then(|g| g.wins.first().copied())
+        });
+        for key in stale {
+            self.icon_wins.remove(&key);
+            if let Some(scene) = self.scene.as_mut() {
+                scene.forget_icon(&key);
+            }
+        }
         let Some(scene) = self.scene.as_ref() else { return };
         let px = scene.icon_px();
         let missing: Vec<Group> = self.groups.iter().filter(|g| !scene.has_icon(&g.key)).cloned().collect();
         for g in &missing {
             let t = Instant::now();
-            let img = self.group_image(g, px);
+            let found = self.group_image_from(g, px);
+            match g.wins.first() {
+                Some(&first) if found.as_ref().is_some_and(|&(_, source)| source == icon_order::Source::Window) => {
+                    self.icon_wins.insert(g.key.clone(), first);
+                }
+                _ => {
+                    self.icon_wins.remove(&g.key);
+                }
+            }
+            let img = found.map(|(image, _)| image);
             if g.pin.is_none() {
                 log::line(&format!("icon {} {}: {} ms", g.app_key(), if img.is_some() { "loaded" } else { "missing" }, t.elapsed().as_millis()));
             }
@@ -1295,11 +1317,16 @@ impl Bar {
     /// The icon of a group in Windows' order (`icon_order`): its pin; its AppsFolder entry when
     /// it has an AppUserModelID; its first window's own icon; then its exe.
     fn group_image(&self, g: &Group, px: i32) -> Option<shelldata::Image> {
+        self.group_image_from(g, px).map(|(image, _)| image)
+    }
+
+    /// `group_image` and the source that gave it.
+    fn group_image_from(&self, g: &Group, px: i32) -> Option<(shelldata::Image, icon_order::Source)> {
         if let Some(p) = g.pin {
-            return self.pins[p].item.as_ref()?.icon.clone();
+            return self.pins[p].item.as_ref()?.icon.clone().map(|image| (image, icon_order::Source::Pin));
         }
         let aumid = !g.key.contains('\\');
-        icon_order::sources(false, aumid).iter().find_map(|source| match source {
+        icon_order::sources(false, aumid).iter().find_map(|&source| match source {
             icon_order::Source::Pin => None,
             icon_order::Source::AppsFolder => {
                 let id = self.ids.get(&g.key).cloned().unwrap_or_else(|| g.key.clone());
@@ -1314,7 +1341,7 @@ impl Bar {
                 let exe = g.wins.first().and_then(|h| self.exes.get(h)).cloned().unwrap_or_else(|| g.key.clone());
                 shelldata::icons::icon_for_path(&exe, px)
             }
-        })
+        }.map(|image| (image, source)))
     }
 
     /// HSHELL_REDRAW: a window of an unpinned button that now answers another icon handle

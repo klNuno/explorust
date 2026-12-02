@@ -58,10 +58,9 @@ const VOLUME: &[Entry] = &[
 const BATTERY: &[Entry] = &[
     ("Power and sleep settings", "Paramètres d’alimentation et de mise en veille", Open("ms-settings:powersleep"), '\u{E713}'),
 ];
-// Explorer opens Get Help's troubleshooter; the exact URI is not public, so Settings' Troubleshoot page,
-// which lists the same Network and Audio troubleshooters.
-const NETWORK_TROUBLESHOOTER: &str = "ms-settings:troubleshoot";
-const SOUND_TROUBLESHOOTER: &str = "ms-settings:troubleshoot";
+// The Get Help entry points Windows 11's own tray icons open (SystemTray.dll of build 26300).
+const NETWORK_TROUBLESHOOTER: &str = "ms-contact-support://?ActivationType=NetworkDiagnostics&invoker=SystemTrayIcon";
+const SOUND_TROUBLESHOOTER: &str = "ms-contact-support://windows-speaker-icon";
 const SPEED_TEST: &str = "https://www.bing.com/search?q=speed+test";
 const DESKTOP: &[Entry] = &[("Show desktop", "Afficher le bureau", Desktop, '\u{E7F4}')];
 const EXPLORUST: &[Entry] = &[

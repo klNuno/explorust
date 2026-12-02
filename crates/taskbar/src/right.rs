@@ -164,15 +164,6 @@ pub fn flyout_size(n: usize) -> (f32, f32) {
     (cols as f32 * FLYOUT_CELL + 2.0 * FLYOUT_PAD, rows as f32 * FLYOUT_CELL + 2.0 * FLYOUT_PAD)
 }
 
-/// Corner radius of Windows 11 flyouts, in DIPs.
-pub const FLYOUT_RADIUS: f32 = 8.0;
-
-/// Diameter in px of the window region that rounds the flyout: the acrylic accent turns off
-/// DWM's own corners, so the region clips them as the bar's menus do.
-pub fn flyout_corner(scale: f32) -> i32 {
-    (2.0 * FLYOUT_RADIUS * scale).round() as i32
-}
-
 /// The icon cell under (x, y) in the flyout.
 pub fn flyout_hit(n: usize, x: f32, y: f32) -> Option<usize> {
     let (cx, cy) = (x - FLYOUT_PAD, y - FLYOUT_PAD);
@@ -257,12 +248,6 @@ mod tests {
         assert_eq!(l.quick_at(l.glyphs[0] + 8.0), Quick::Network);
         assert_eq!(l.quick_at(l.glyphs[1] + 8.0), Quick::Volume);
         assert_eq!(l.quick_at(l.glyphs[2] + 8.0), Quick::Battery);
-    }
-
-    #[test]
-    fn overflow_flyout_has_rounded_corners() {
-        assert_eq!(flyout_corner(1.0), 16);
-        assert_eq!(flyout_corner(1.5), 24);
     }
 
     #[test]

@@ -2,6 +2,8 @@
 //! with an AppUserModelID its app's icon (shortcut or package); then the window's own icon
 //! (WM_GETICON ICON_BIG, ICON_SMALL2, ICON_SMALL, then the class icons); the exe's icon last.
 
+use std::collections::HashMap;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
     Pin,
@@ -47,9 +49,32 @@ pub fn window_icon(answer: impl Fn(Handle) -> isize) -> Option<isize> {
     WINDOW_ORDER.iter().map(|&h| answer(h)).find(|&h| h != 0)
 }
 
+/// Unpinned buttons whose cached icon came from a window that is no longer the button's first
+/// window, or whose button is gone: their icon is read again.
+pub fn stale_window_icons(loaded: &HashMap<String, isize>, first_window: impl Fn(&str) -> Option<isize>) -> Vec<String> {
+    let mut keys: Vec<String> = loaded.iter().filter(|&(key, &hwnd)| first_window(key) != Some(hwnd)).map(|(key, _)| key.clone()).collect();
+    keys.sort();
+    keys
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_window_icon_is_read_again_when_its_window_leaves_the_button() {
+        let loaded = HashMap::from([("a.exe".to_string(), 11), ("b.exe".to_string(), 33)]);
+        // The first of two a.exe windows closed: the button now shows window 22.
+        let now = |k: &str| match k {
+            "a.exe" => Some(22),
+            "b.exe" => Some(33),
+            _ => None,
+        };
+        assert_eq!(stale_window_icons(&loaded, now), vec!["a.exe".to_string()], "kept the closed window's icon");
+        // a.exe's last window closed: its button is gone.
+        let gone = |k: &str| if k == "b.exe" { Some(33) } else { None };
+        assert_eq!(stale_window_icons(&loaded, gone), vec!["a.exe".to_string()]);
+    }
 
     #[test]
     fn an_unpinned_window_shows_its_own_icon_before_the_exe() {

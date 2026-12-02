@@ -77,6 +77,14 @@ pub fn anchor(promoted: Option<Rect>, flyout_cell: Option<Rect>, chevron: Option
     promoted.or(flyout_cell).or(chevron)
 }
 
+/// A span of the bar, in DIPs from its left edge, as a screen rect on the shown bar. An auto-hidden
+/// bar's window sits below the monitor's bottom; the icon is where it shows once revealed.
+pub fn on_bar(bar: Rect, monitor_bottom: i32, scale: f32, (l, r): (f32, f32)) -> Rect {
+    let top = monitor_bottom - (bar.bottom - bar.top);
+    let px = |v: f32| (v * scale).round() as i32;
+    Rect::new(bar.left + px(l), top + px(crate::right::BUTTON_TOP), bar.left + px(r), top + px(crate::right::BUTTON_TOP + crate::right::BUTTON_H))
+}
+
 /// MAKELONG of the top-left corner, or of the width and height.
 pub fn answer(r: Rect, corner: Corner) -> isize {
     let (x, y) = match corner {
@@ -116,6 +124,19 @@ mod tests {
         b[u..u + 4].copy_from_slice(&uid.to_le_bytes());
         b[g..g + 16].copy_from_slice(&guid);
         b
+    }
+
+    #[test]
+    fn an_auto_hidden_bar_answers_where_the_icon_shows() {
+        // A 48 px bar shown at the bottom of an 800 px monitor.
+        let shown = Rect::new(0, 752, 1280, 800);
+        assert_eq!(on_bar(shown, 800, 1.0, (1072.0, 1104.0)), Rect::new(1072, 756, 1104, 796));
+        // Auto-hidden: the window slid down, two pixels still on screen.
+        let hidden = Rect::new(0, 798, 1280, 846);
+        assert_eq!(on_bar(hidden, 800, 1.0, (1072.0, 1104.0)), Rect::new(1072, 756, 1104, 796), "answered below the screen");
+        // 150 %: a 72 px bar on a 1080 px monitor, hidden.
+        let r = on_bar(Rect::new(0, 1078, 1920, 1150), 1080, 1.5, (1000.0, 1032.0));
+        assert_eq!((r.left, r.top, r.right, r.bottom), (1500, 1014, 1548, 1074));
     }
 
     #[test]
