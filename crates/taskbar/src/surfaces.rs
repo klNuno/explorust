@@ -17,6 +17,13 @@ pub fn holds_bar(class: &str, exe: &str) -> bool {
     }
 }
 
+/// The shell surface that holds the bar: the window a foreground event named when it is one
+/// (quick settings can take the foreground while the current foreground still reads null), else
+/// the current foreground when it is one.
+pub fn surface_window<H: Copy>(event: Option<H>, current: H, holds: impl Fn(H) -> bool) -> Option<H> {
+    event.filter(|&h| holds(h)).or_else(|| holds(current).then_some(current))
+}
+
 /// Whether a shell surface in front reveals the auto-hidden bar. `fullscreen` is the bar's cached
 /// state; `refresh` reads the current foreground's fullscreen state and stores it. The shell's own
 /// windows (Start, search) never pass through the foreground refresh, so a cached "fullscreen"
@@ -44,6 +51,15 @@ mod tests {
         assert!(!reveal(true, true, true, false, || false), "already shown");
         assert!(!probed, "no fullscreen scan for an app window");
         assert!(reveal(true, false, true, false, || unreachable!("no scan when the cache says windowed")));
+    }
+
+    #[test]
+    fn quick_settings_named_by_the_foreground_event_holds_the_bar_while_the_foreground_reads_null() {
+        let holds = |h: u32| h == 7;
+        assert_eq!(surface_window(Some(7), 0, holds), Some(7), "Win+A left the bar hidden");
+        assert_eq!(surface_window(None, 7, holds), Some(7));
+        assert_eq!(surface_window(Some(3), 7, holds), Some(7), "an app event, Start in front");
+        assert_eq!(surface_window(Some(3), 0, holds), None);
     }
 
     #[test]
