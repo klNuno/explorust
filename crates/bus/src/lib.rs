@@ -363,9 +363,10 @@ pub mod shell_hook_sink {
     /// Codes Windows already broadcasts to every shell hook window (seen on twinui's window under
     /// explorust, 2026-11-20): they must not reach twinui twice. GETMINRECT (5) is a sent message
     /// with a pointer, never posted on. Handing on only 0x24 and 0x26 is not enough: the center
-    /// then never shows (g1, 2026-11-20).
+    /// then never shows (g1, 2026-11-20). APPCOMMAND (0xc) reaches every shell hook window too,
+    /// and the taskbar answers media and volume keys itself (`taskbar::appcommand`).
     pub fn taskman_only(code: usize) -> bool {
-        !matches!(code, 0x1 | 0x2 | 0x3 | 0x4 | 0x5 | 0x6 | 0x10 | 0x35 | 0x8004 | 0x8006)
+        !matches!(code, 0x1 | 0x2 | 0x3 | 0x4 | 0x5 | 0x6 | 0xc | 0x10 | 0x35 | 0x8004 | 0x8006)
     }
 }
 
@@ -393,6 +394,13 @@ mod tests {
         assert_eq!(Command::Minimize.owner(), Owner::Keys);
         assert_eq!(Command::Restore.owner(), Owner::Keys);
         assert_eq!(class_of(Owner::Keys), "explorust.keys");
+    }
+
+    #[test]
+    fn app_commands_are_not_handed_on_to_twinui() {
+        // HSHELL_APPCOMMAND reaches every shell hook window and the taskbar answers it itself.
+        assert!(!shell_hook_sink::taskman_only(0xc));
+        assert!(shell_hook_sink::taskman_only(0x24));
     }
 
     #[test]

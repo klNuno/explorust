@@ -130,6 +130,12 @@ impl Side {
         }
     }
 
+    /// A volume key the foreground app left to the shell. False with no audio watch.
+    pub fn volume_key(&self, key: crate::appcommand::Volume) -> bool {
+        let audio = self.watch.as_ref().and_then(|watch| watch.audio.as_ref());
+        audio.inspect(|audio| audio.key(key)).is_some()
+    }
+
     pub fn refresh_status_tip(&mut self, cx: &Ctx) {
         if self.tip.is_some() && self.tip_hover == Some(Tip::Status) {
             self.tip = None;

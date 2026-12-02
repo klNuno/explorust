@@ -2062,6 +2062,7 @@ dependencies = [
  "shelldata",
  "windows",
  "windows-core",
+ "windows-future",
  "windows-numerics",
 ]
 

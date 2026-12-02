@@ -9,6 +9,7 @@
 //! and logged by the shell, which starts `run()` again (at most 3 times in 5 minutes).
 
 pub mod appbar;
+pub mod appcommand;
 pub mod geom;
 pub mod jump;
 pub mod model;
