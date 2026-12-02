@@ -144,6 +144,24 @@ fn title_list(total: usize, (max_w, max_h): (f32, f32)) -> Layout {
     Layout { w, h: footer_y + button_h + GAP, cards, first: 0, total, scroll_buttons }
 }
 
+/// A toolbar button under the pointer: where it is (card, shown button), the window it belongs to
+/// and its id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ButtonPress {
+    pub at: (usize, usize),
+    pub window: isize,
+    pub id: u32,
+}
+
+/// The click a left button release sends: `pressed` is the button recorded at the press, `under`
+/// the button under the pointer now with whether it is still clickable. Only the same window's
+/// same button id clicks: a toolbar update between down and up can show another button in the
+/// pressed slot, which the press never meant.
+pub fn button_release(pressed: Option<ButtonPress>, under: Option<(ButtonPress, bool)>) -> Option<ButtonPress> {
+    let (pressed, (now, clickable)) = (pressed?, under?);
+    (pressed.window == now.window && pressed.id == now.id && clickable).then_some(now)
+}
+
 /// The toolbar button under a point: (card, index among its shown buttons).
 pub fn button_at(l: &Layout, x: f32, y: f32) -> Option<(usize, usize)> {
     l.cards.iter().enumerate().find_map(|(i, c)| {
@@ -427,6 +445,20 @@ mod tests {
         // The card still answers under its buttons, so a press there is not taken as a card click
         // only because the caller checks buttons first.
         assert_eq!(hit(&l, b.x + 1.0, b.y + 1.0), Some((1, false)));
+    }
+
+    #[test]
+    fn a_release_clicks_only_the_pressed_button() {
+        let press = |at, window, id| ButtonPress { at, window, id };
+        let pressed = Some(press((0, 0), 7, 21));
+        // An update between down and up hid button 21 and showed 22 in the same slot.
+        assert_eq!(button_release(pressed, Some((press((0, 0), 7, 22), true))), None, "replacement button");
+        assert_eq!(button_release(pressed, Some((press((0, 0), 8, 21), true))), None, "another window");
+        assert_eq!(button_release(pressed, Some((press((0, 0), 7, 21), false))), None, "disabled meanwhile");
+        assert_eq!(button_release(pressed, Some((press((0, 1), 7, 21), true))), Some(press((0, 1), 7, 21)), "moved slot");
+        assert_eq!(button_release(pressed, Some((press((0, 0), 7, 21), true))), pressed);
+        assert_eq!(button_release(None, Some((press((0, 0), 7, 21), true))), None);
+        assert_eq!(button_release(pressed, None), None);
     }
 
     #[test]

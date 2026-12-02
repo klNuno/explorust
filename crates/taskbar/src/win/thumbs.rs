@@ -5,7 +5,7 @@ use super::bar::WM_MOUSELEAVE;
 use super::popup::{self, Popup};
 use super::taskband::ThumbBar;
 use crate::thumbbar::{self as TB, Button};
-use crate::thumbs::{self as T, Layout, Presses, R};
+use crate::thumbs::{self as T, ButtonPress, Layout, Presses, R};
 use crate::volume::Wheel;
 use render::text::{Align, Text};
 use render::{Surface, rgba};
@@ -47,7 +47,8 @@ pub struct ThumbFlyout {
     /// Each window's shown thumbnail toolbar buttons.
     bars: Vec<Vec<BarButton>>,
     pub button_hover: Option<(usize, usize)>,
-    pub button_press: Option<(usize, usize)>,
+    /// The toolbar button under the left button press, with its window and id.
+    pub button_press: Option<ButtonPress>,
     tip: Option<Popup>,
     monitor: RECT,
 }
@@ -215,6 +216,13 @@ impl ThumbFlyout {
         Some(&self.bars.get(i)?.get(b)?.button)
     }
 
+    /// Toolbar button `at` with its window and id, and whether a click on it does something.
+    fn press_at(&self, at: (usize, usize)) -> Option<(ButtonPress, bool)> {
+        let b = self.button(at)?;
+        let window = self.wins.get(at.0)?.0 as isize;
+        Some((ButtonPress { at, window, id: b.id }, b.clickable()))
+    }
+
     /// The pointer is over toolbar button `at` (None: off the buttons): light it and show its tooltip.
     pub fn hover_button(&mut self, at: Option<(usize, usize)>, theme: &Theme) {
         if at == self.button_hover {
@@ -251,7 +259,7 @@ impl ThumbFlyout {
                 let Some(at) = at else { return ButtonEvent::NotMine };
                 self.presses.cancel();
                 self.tip = None;
-                self.button_press = self.button(at).filter(|b| b.clickable()).map(|_| at);
+                self.button_press = self.press_at(at).filter(|(_, clickable)| *clickable).map(|(p, _)| p);
                 self.draw(theme);
                 return ButtonEvent::Handled;
             }
@@ -265,11 +273,9 @@ impl ThumbFlyout {
                     return ButtonEvent::NotMine;
                 };
                 self.draw(theme);
-                return match self.button(at) {
-                    Some(b) if pressed == Some(at) && b.clickable() => {
-                        ButtonEvent::Clicked { window: self.wins[at.0], id: b.id, dismiss: b.dismisses() }
-                    }
-                    _ => ButtonEvent::Handled,
+                return match T::button_release(pressed, self.press_at(at)).and_then(|p| Some((p, self.button(p.at)?.dismisses()))) {
+                    Some((p, dismiss)) => ButtonEvent::Clicked { window: HWND(p.window as _), id: p.id, dismiss },
+                    None => ButtonEvent::Handled,
                 };
             }
             _ => {}
@@ -380,7 +386,7 @@ impl ThumbFlyout {
                 if let Some(bar) = self.bars.get(i) {
                     for (b, (r, bb)) in c.buttons().into_iter().zip(bar).enumerate() {
                         let lit = self.button_hover == Some((i, b)) && bb.button.lights();
-                        let pressed = lit && self.button_press == Some((i, b));
+                        let pressed = lit && self.button_press.is_some_and(|p| p.at == (i, b) && p.id == bb.button.id);
                         if lit {
                             let a = if pressed { card_hover.3 * 0.6 } else { card_hover.3 * 2.0 };
                             if let Ok(br) = s.brush(rgba(card_hover.0, card_hover.1, card_hover.2, a)) {
