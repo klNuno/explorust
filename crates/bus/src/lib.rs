@@ -92,6 +92,10 @@ pub enum Command {
     TaskbarNthRecent = 31,
     /// Alt released: commit a transient switcher.
     SwitcherAltUp = 32,
+    /// Send Win+A as input (lParam 0), for quick settings when notify does not open it. Answered
+    /// by explorust-keys.exe, whose UI access gets the keys past UIPI over an elevated foreground
+    /// window, where the shell's own SendInput is dropped.
+    WinA = 33,
 }
 
 impl Command {
@@ -130,6 +134,7 @@ impl Command {
             30 => TaskbarNthNew,
             31 => TaskbarNthRecent,
             32 => SwitcherAltUp,
+            33 => WinA,
             _ => return None,
         })
     }
@@ -146,7 +151,7 @@ impl Command {
             FilesOpen => Owner::Files,
             ShowDesktop | DesktopMinimize | DesktopRestore => Owner::Desktop,
             ShellAction => Owner::Shell,
-            Activate | Minimize | Restore => Owner::Keys,
+            Activate | Minimize | Restore | WinA => Owner::Keys,
             // Sent to each owner with `post_to`.
             Shutdown => Owner::Taskbar,
         }
@@ -396,12 +401,12 @@ mod tests {
 
     #[test]
     fn every_command_round_trips() {
-        for v in 1..=32 {
+        for v in 1..=33 {
             let c = Command::from_u32(v).unwrap();
             assert_eq!(c as u32, v);
         }
         assert!(Command::from_u32(0).is_none());
-        assert!(Command::from_u32(33).is_none());
+        assert!(Command::from_u32(34).is_none());
         assert_eq!(Command::DesktopMinimize.owner(), Owner::Desktop);
         assert_eq!(Command::DesktopRestore.owner(), Owner::Desktop);
         assert_eq!(Command::TaskbarNthNew.owner(), Owner::Taskbar);
@@ -410,6 +415,7 @@ mod tests {
         assert_eq!(Command::Activate.owner(), Owner::Keys);
         assert_eq!(Command::Minimize.owner(), Owner::Keys);
         assert_eq!(Command::Restore.owner(), Owner::Keys);
+        assert_eq!(Command::WinA.owner(), Owner::Keys);
         assert_eq!(class_of(Owner::Keys), "explorust.keys");
     }
 

@@ -17,9 +17,34 @@ pub fn holds_bar(class: &str, exe: &str) -> bool {
     }
 }
 
+/// Whether a shell surface in front reveals the auto-hidden bar. `fullscreen` is the bar's cached
+/// state; `refresh` reads the current foreground's fullscreen state and stores it. The shell's own
+/// windows (Start, search) never pass through the foreground refresh, so a cached "fullscreen"
+/// can describe the app Start just opened over.
+pub fn reveal(autohide: bool, shown: bool, holds: bool, fullscreen: bool, refresh: impl FnOnce() -> bool) -> bool {
+    if !autohide || shown || !holds {
+        return false;
+    }
+    !fullscreen || !refresh()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn start_over_a_fullscreen_app_reads_the_current_foreground() {
+        let mut probed = false;
+        assert!(reveal(true, false, true, true, || { probed = true; false }), "stale fullscreen state kept the bar hidden");
+        assert!(probed);
+        assert!(!reveal(true, false, true, true, || true), "still fullscreen");
+        let mut probed = false;
+        assert!(!reveal(true, false, false, true, || { probed = true; false }), "not a shell surface");
+        assert!(!reveal(false, false, true, false, || false), "auto-hide off");
+        assert!(!reveal(true, true, true, false, || false), "already shown");
+        assert!(!probed, "no fullscreen scan for an app window");
+        assert!(reveal(true, false, true, false, || unreachable!("no scan when the cache says windowed")));
+    }
 
     #[test]
     fn start_search_and_windows_panels_hold_the_bar() {

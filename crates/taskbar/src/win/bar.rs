@@ -1029,11 +1029,16 @@ impl Bar {
     /// Auto-hide: Start, search, quick settings or the notification center came to the front, so
     /// the bar slides in and stays while it is there, as on Windows 11.
     fn surface_reveal(&mut self) {
-        if !self.settings.autohide || self.want_shown || self.side.appbars.fullscreen {
-            return;
-        }
         // SAFETY: a plain query.
-        if !tasks::holds_bar(unsafe { GetForegroundWindow() }) {
+        let fg = unsafe { GetForegroundWindow() };
+        let (autohide, shown, cached) = (self.settings.autohide, self.want_shown, self.side.appbars.fullscreen);
+        let holds = autohide && !shown && tasks::holds_bar(fg);
+        // Start over a fullscreen app: the cached state is the app's, so read the surface's own.
+        let refresh = || {
+            self.fullscreen_changed(fg);
+            self.side.appbars.fullscreen
+        };
+        if !crate::surfaces::reveal(autohide, shown, holds, cached, refresh) {
             return;
         }
         log::line("autohide: a shell surface holds the bar");

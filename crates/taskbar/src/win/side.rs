@@ -483,15 +483,24 @@ impl Side {
 
 /// Opens Windows' quick settings like a click on Windows 11's network, volume or battery icons:
 /// the notify part when it replies that it handled the command, else Win+A, which Windows' own
-/// host answers without explorer (`.agents/research/twinui.md`). On a thread of its own: the
-/// reply is a cross-thread send the bar must not wait on.
+/// host answers without explorer (`.agents/research/twinui.md`). Win+A comes from
+/// explorust-keys.exe when it takes the request (its UI access reaches past an elevated
+/// foreground window, where this process's SendInput is dropped), else from here. On a thread of
+/// its own: the reply is a cross-thread send the bar must not wait on.
 fn quick_settings() {
     let _ = std::thread::Builder::new().name("quick-settings".into()).spawn(|| {
         let sent = bus::send(bus::Command::QuickSettings, 0, 500);
         let answer = crate::quick::answer(sent);
-        if !crate::quick::needs_win_a(answer) {
-            log::line("quick settings: notify handled it");
-            return;
+        match crate::quick::route(answer, || bus::post(bus::Command::WinA, 0)) {
+            crate::quick::Route::Notify => {
+                log::line("quick settings: notify handled it");
+                return;
+            }
+            crate::quick::Route::KeysHost => {
+                log::line(&format!("quick settings: notify {answer:?}, Win+A requested from the keys host"));
+                return;
+            }
+            crate::quick::Route::Local => {}
         }
         let key = |vk: VIRTUAL_KEY, up: bool| INPUT {
             r#type: INPUT_KEYBOARD,
@@ -501,6 +510,6 @@ fn quick_settings() {
         let inputs = [key(VK_LWIN, false), key(a, false), key(a, true), key(VK_LWIN, true)];
         // SAFETY: four keyboard events.
         let n = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
-        log::line(&format!("quick settings: notify {answer:?}, Win+A sent ({n} events)"));
+        log::line(&format!("quick settings: notify {answer:?}, no keys host, Win+A sent ({n} events)"));
     });
 }
