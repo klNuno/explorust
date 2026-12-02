@@ -120,7 +120,7 @@ pub const TASKBAR: &[Section] = &[
         en: "Taskbar behaviors",
         fr: "Comportements de la barre des tâches",
         items: &[
-            choices("Taskbar alignment", "Alignement de la barre des tâches", Store::Advanced("TaskbarAl"), ALIGNMENT, 1, Works),
+            choices("Taskbar icon alignment", "Alignement des icônes de la barre des tâches", Store::Advanced("TaskbarAl"), ALIGNMENT, 1, Works),
             toggle("Automatically hide the taskbar", "Masquer automatiquement la barre des tâches", Store::AutoHide, 0, Works),
             toggle("Show badges on taskbar apps", "Afficher les badges sur les applications de la barre des tâches", Store::Advanced("TaskbarBadges"), 1, Works),
             toggle("Show flashing on taskbar apps", "Afficher le clignotement sur les applications de la barre des tâches", Store::Advanced("TaskbarFlashing"), 1, Works),
@@ -157,14 +157,14 @@ pub const TASKBAR: &[Section] = &[
                 Coming,
             ),
             choices(
-                "Show smaller taskbar buttons",
-                "Afficher des boutons plus petits dans la barre des tâches",
+                "Show smaller app icons",
+                "Afficher des icônes d’application plus petites",
                 Store::Advanced("IconSizePreference"),
                 SMALL_BUTTONS,
                 2,
                 Coming,
             ),
-            toggle("End task", "Terminer la tâche", Store::Developer("TaskbarEndTask"), 0, Works),
+            toggle("End task (right-click a taskbar app)", "Terminer la tâche (clic droit sur une application de la barre des tâches)", Store::Developer("TaskbarEndTask"), 0, Works),
         ],
     },
 ];
