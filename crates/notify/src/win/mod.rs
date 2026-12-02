@@ -113,7 +113,11 @@ unsafe extern "system" fn cmd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     // SAFETY: ends this thread's message loop.
                     unsafe { PostQuitMessage(0) };
                 }
-                Some((cmd, arg)) => panel(cmd, arg),
+                Some((cmd, arg)) if crate::commands::answers(cmd) => {
+                    panel(cmd, arg);
+                    return LRESULT(1);
+                }
+                Some((cmd, _)) => log::line(&format!("notify: {cmd:?}: declined")),
                 None => {}
             }
             LRESULT(0)

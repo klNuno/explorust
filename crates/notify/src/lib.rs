@@ -13,6 +13,7 @@
 //! its own, creates its windows (its command window has the class `bus::class_of(Owner::Notify)`),
 //! runs its message loop and returns on `bus::Command::Shutdown` or `WM_QUIT`.
 
+pub mod commands;
 pub mod model;
 pub mod seen;
 

@@ -12,8 +12,10 @@ path = "src/bin/notify-dev.rs"
 name = "explorust-notify"
 path = "src/bin/explorust-notify.rs"
 
-[target.'cfg(target_os = "windows")'.dependencies]
+[dependencies]
 bus = { path = "../bus" }
+
+[target.'cfg(target_os = "windows")'.dependencies]
 render = { path = "../render" }
 shelldata = { path = "../shelldata" }
 windows-core.workspace = true

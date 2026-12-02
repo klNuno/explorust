@@ -481,20 +481,26 @@ impl Side {
     }
 }
 
-/// Opens Windows' quick settings: the notify part when it answers the bus, else Win+A, which
-/// Windows' own host answers without explorer (`.agents/research/twinui.md`).
+/// Opens Windows' quick settings like a click on Windows 11's network, volume or battery icons:
+/// the notify part when it replies that it handled the command, else Win+A, which Windows' own
+/// host answers without explorer (`.agents/research/twinui.md`). On a thread of its own: the
+/// reply is a cross-thread send the bar must not wait on.
 fn quick_settings() {
-    if bus::post(bus::Command::QuickSettings, 0) {
-        log::line("quick settings: bus QuickSettings posted");
-        return;
-    }
-    let key = |vk: VIRTUAL_KEY, up: bool| INPUT {
-        r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, dwFlags: if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) }, ..Default::default() } },
-    };
-    let a = VIRTUAL_KEY(0x41);
-    let inputs = [key(VK_LWIN, false), key(a, false), key(a, true), key(VK_LWIN, true)];
-    // SAFETY: four keyboard events.
-    let n = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
-    log::line(&format!("quick settings: Win+A sent ({n} events)"));
+    let _ = std::thread::Builder::new().name("quick-settings".into()).spawn(|| {
+        let sent = bus::send(bus::Command::QuickSettings, 0, 500);
+        let answer = crate::quick::answer(sent);
+        if !crate::quick::needs_win_a(answer) {
+            log::line("quick settings: notify handled it");
+            return;
+        }
+        let key = |vk: VIRTUAL_KEY, up: bool| INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, dwFlags: if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) }, ..Default::default() } },
+        };
+        let a = VIRTUAL_KEY(0x41);
+        let inputs = [key(VK_LWIN, false), key(a, false), key(a, true), key(VK_LWIN, true)];
+        // SAFETY: four keyboard events.
+        let n = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
+        log::line(&format!("quick settings: notify {answer:?}, Win+A sent ({n} events)"));
+    });
 }

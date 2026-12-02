@@ -252,7 +252,8 @@ mod win {
     use super::*;
     use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{
-        ChangeWindowMessageFilterEx, FindWindowExW, HWND_MESSAGE, MSGFLT_ALLOW, PostMessageW,
+        ChangeWindowMessageFilterEx, FindWindowExW, HWND_MESSAGE, MSGFLT_ALLOW, PostMessageW, SMTO_ABORTIFHUNG,
+        SMTO_BLOCK, SendMessageTimeoutW,
     };
     use windows::core::HSTRING;
 
@@ -284,6 +285,23 @@ mod win {
         let Some(h) = target(owner) else { return false };
         // SAFETY: posting to a window found above; a stale handle only makes the call fail.
         unsafe { PostMessageW(Some(h), MSG_COMMAND, WPARAM(cmd as usize), LPARAM(arg)) }.is_ok()
+    }
+
+    /// Sends `cmd` to its owner and waits at most `timeout_ms` for its reply: `None` when no
+    /// component has a command window, it hangs or the send fails. Never from a UI thread whose
+    /// stall would show: the owner's window may sit on a busy thread.
+    pub fn send(cmd: Command, arg: isize, timeout_ms: u32) -> Option<isize> {
+        let owner = cmd.owner();
+        if owner == Owner::Keys {
+            return None;
+        }
+        let h = target(owner)?;
+        let mut result = 0usize;
+        // SAFETY: a bounded send to a window found above; a stale handle only makes it fail.
+        let ok = unsafe {
+            SendMessageTimeoutW(h, MSG_COMMAND, WPARAM(cmd as usize), LPARAM(arg), SMTO_ABORTIFHUNG | SMTO_BLOCK, timeout_ms, Some(&mut result))
+        };
+        (ok.0 != 0).then_some(result as isize)
     }
 
     /// Lets a lower-integrity process (the shell, when a dev exe runs elevated) post commands here.
