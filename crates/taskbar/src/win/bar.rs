@@ -1044,7 +1044,7 @@ impl Bar {
         let from_event = event.is_some();
         // SAFETY: a visibility read on a window handle (a stale one reads false).
         let event = event.filter(|h| !h.is_invalid() && unsafe { IsWindowVisible(*h) }.as_bool());
-        let surface = crate::surfaces::surface_window(event, current, tasks::holds_bar);
+        let surface = crate::surfaces::surface_window(event, (!current.is_invalid()).then_some(current), tasks::holds_bar);
         let (fg, holds) = (surface.unwrap_or(current), surface.is_some());
         if !holds && from_event && current.is_invalid() {
             log::line(&format!("autohide: foreground reads null (event {:?}), looking again", event.map(|h| h.0)));

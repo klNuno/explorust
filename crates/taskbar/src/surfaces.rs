@@ -17,11 +17,15 @@ pub fn holds_bar(class: &str, exe: &str) -> bool {
     }
 }
 
-/// The shell surface that holds the bar: the window a foreground event named when it is one
-/// (quick settings can take the foreground while the current foreground still reads null), else
-/// the current foreground when it is one.
-pub fn surface_window<H: Copy>(event: Option<H>, current: H, holds: impl Fn(H) -> bool) -> Option<H> {
-    event.filter(|&h| holds(h)).or_else(|| holds(current).then_some(current))
+/// The shell surface that holds the bar: the current foreground when it is one. `current` is
+/// None while the foreground reads null; only then does the window a foreground event named
+/// count (quick settings can take the foreground before GetForegroundWindow reports it). A late
+/// event never outvotes a real foreground.
+pub fn surface_window<H: Copy>(event: Option<H>, current: Option<H>, holds: impl Fn(H) -> bool) -> Option<H> {
+    match current {
+        Some(h) => holds(h).then_some(h),
+        None => event.filter(|&h| holds(h)),
+    }
 }
 
 /// Whether a shell surface in front reveals the auto-hidden bar. `fullscreen` is the bar's cached
@@ -56,10 +60,12 @@ mod tests {
     #[test]
     fn quick_settings_named_by_the_foreground_event_holds_the_bar_while_the_foreground_reads_null() {
         let holds = |h: u32| h == 7;
-        assert_eq!(surface_window(Some(7), 0, holds), Some(7), "Win+A left the bar hidden");
-        assert_eq!(surface_window(None, 7, holds), Some(7));
-        assert_eq!(surface_window(Some(3), 7, holds), Some(7), "an app event, Start in front");
-        assert_eq!(surface_window(Some(3), 0, holds), None);
+        assert_eq!(surface_window(Some(7), None, holds), Some(7), "Win+A left the bar hidden");
+        assert_eq!(surface_window(None, Some(7), holds), Some(7));
+        assert_eq!(surface_window(Some(3), Some(7), holds), Some(7), "an app event, Start in front");
+        assert_eq!(surface_window(Some(3), None, holds), None);
+        // A late event for a panel that is still visible behind a new fullscreen app.
+        assert_eq!(surface_window(Some(7), Some(8), holds), None, "a stale panel event raised the bar");
     }
 
     #[test]
