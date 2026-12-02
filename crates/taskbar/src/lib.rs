@@ -10,6 +10,7 @@
 
 pub mod appbar;
 pub mod geom;
+pub mod icon_order;
 pub mod jump;
 pub mod model;
 #[cfg(any(target_os = "windows", test))]
@@ -26,6 +27,7 @@ mod task_windows;
 pub mod theme;
 pub mod thumbs;
 pub mod tray;
+pub mod tray_rect;
 #[cfg(any(windows, test))]
 mod volume;
 pub mod winx;

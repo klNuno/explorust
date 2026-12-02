@@ -29,6 +29,7 @@ mod thumbs;
 mod tips;
 mod trayhost;
 mod tray_settings;
+mod window_icon;
 mod workarea;
 mod winx;
 

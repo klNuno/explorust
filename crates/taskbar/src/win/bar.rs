@@ -9,7 +9,8 @@ use super::pin_changes::{self, Request as PinRequest};
 use super::pin_worker::{self, PinData, Update};
 use super::scene::{RightView, Scene, Slot};
 use super::side::{self, Asks, Ctx, Side};
-use super::{context, fullscreen, jumplist, menu, popup, settings, trayhost, winx};
+use super::{context, fullscreen, jumplist, menu, popup, settings, trayhost, window_icon, winx};
+use crate::icon_order;
 use super::taskband::{self as band, Taskband};
 use crate::settings::{self as S, Settings};
 use super::thumbs::ThumbFlyout;
@@ -139,6 +140,8 @@ struct Bar {
     task_lookup: task_lookup::Lookup,
     /// Exe path and original-case app id of each task window.
     exes: HashMap<isize, String>,
+    /// The icon handle each window answered last, to reload its button's icon on WM_SETICON.
+    win_icons: HashMap<isize, isize>,
     ids: HashMap<String, String>,
     groups: Vec<Group>,
     hover: Option<usize>,
@@ -392,6 +395,7 @@ fn create(class: &HSTRING) -> windows_core::Result<()> {
             last_tray_click: None,
             task_lookup,
             exes: HashMap::new(),
+            win_icons: HashMap::new(),
             ids: HashMap::new(),
             groups: Vec::new(),
             hover: None,
@@ -645,6 +649,7 @@ impl Bar {
     fn remove_task(&mut self, id: isize) {
         self.task_lookup.forget(id);
         self.exes.remove(&id);
+        self.win_icons.remove(&id);
         let band_changed = self.taskband.forget(id);
         if self.model.remove(id) || band_changed {
             self.dirty();
@@ -1218,7 +1223,11 @@ impl Bar {
             }
         }
         match code as u32 {
-            HSHELL_WINDOWCREATED | HSHELL_REDRAW | HSHELL_WINDOWREPLACED => self.refresh(h),
+            HSHELL_REDRAW => {
+                self.window_icon_changed(h);
+                self.refresh(h);
+            }
+            HSHELL_WINDOWCREATED | HSHELL_WINDOWREPLACED => self.refresh(h),
             HSHELL_WINDOWDESTROYED => {
                 let a = self.side.prune();
                 self.asks(a);
@@ -1283,21 +1292,48 @@ impl Bar {
         wr
     }
 
-    /// The icon of a group: its pin, its AppsFolder entry, then its exe.
+    /// The icon of a group in Windows' order (`icon_order`): its pin; its AppsFolder entry when
+    /// it has an AppUserModelID; its first window's own icon; then its exe.
     fn group_image(&self, g: &Group, px: i32) -> Option<shelldata::Image> {
         if let Some(p) = g.pin {
             return self.pins[p].item.as_ref()?.icon.clone();
         }
-        let mut img = None;
-        if !g.key.contains('\\') {
-            let id = self.ids.get(&g.key).cloned().unwrap_or_else(|| g.key.clone());
-            img = items::apps_folder_item(&id).and_then(|i| shelldata::icons::icon_for_item(&i, px));
+        let aumid = !g.key.contains('\\');
+        icon_order::sources(false, aumid).iter().find_map(|source| match source {
+            icon_order::Source::Pin => None,
+            icon_order::Source::AppsFolder => {
+                let id = self.ids.get(&g.key).cloned().unwrap_or_else(|| g.key.clone());
+                items::apps_folder_item(&id).and_then(|i| shelldata::icons::icon_for_item(&i, px))
+            }
+            icon_order::Source::Window => g
+                .wins
+                .first()
+                .and_then(|h| window_icon::handle(HWND(*h as _)))
+                .and_then(|icon| trayhost::icon_image(icon, px)),
+            icon_order::Source::Exe => {
+                let exe = g.wins.first().and_then(|h| self.exes.get(h)).cloned().unwrap_or_else(|| g.key.clone());
+                shelldata::icons::icon_for_path(&exe, px)
+            }
+        })
+    }
+
+    /// HSHELL_REDRAW: a window of an unpinned button that now answers another icon handle
+    /// (WM_SETICON) gets its button's icon loaded again.
+    fn window_icon_changed(&mut self, h: HWND) {
+        let id = h.0 as isize;
+        let Some(g) = self.groups.iter().find(|g| g.pin.is_none() && g.wins.first() == Some(&id)) else { return };
+        let icon = window_icon::handle(h).unwrap_or(0);
+        if self.win_icons.insert(id, icon) == Some(icon) {
+            return;
         }
-        if img.is_none() {
-            let exe = g.wins.first().and_then(|h| self.exes.get(h)).cloned().unwrap_or_else(|| g.key.clone());
-            img = shelldata::icons::icon_for_path(&exe, px);
+        let key = g.key.clone();
+        if let Some(scene) = self.scene.as_mut()
+            && scene.forget_icon(&key)
+        {
+            log::line(&format!("icon {key}: window {id:#x} set icon {icon:#x}, reloading"));
+            self.load_icons();
+            self.dirty();
         }
-        img
     }
 
     fn close_thumbs(&mut self) {

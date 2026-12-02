@@ -9,8 +9,9 @@ use super::popup::{self, Flyout, Popup};
 use super::status::{Status, Watch};
 use super::trayhost::{self, TrayHost};
 use crate::appbar::Rect;
-use crate::right::{Hit, Layout, Tip};
+use crate::right::{Hit, Layout, Quick, Tip};
 use crate::theme::Theme;
+use crate::tray_rect;
 use crate::tray::Event;
 use std::time::Instant;
 use windows::Win32::Foundation::{HWND, RECT};
@@ -188,11 +189,50 @@ impl Side {
                 asks.work_area = out.work_area;
                 (out.result, asks)
             }
+            3 => (self.icon_rect(data, cx), asks),
             n => {
                 log::line(&format!("WM_COPYDATA dwData {n}, {} bytes: ignored", data.len()));
                 (0, asks)
             }
         }
+    }
+
+    /// Shell_NotifyIconGetRect: one corner of the icon's screen rect as MAKELONG(x, y), 0 when
+    /// the icon is unknown.
+    fn icon_rect(&mut self, data: &[u8], cx: &Ctx) -> isize {
+        let hex: String = data.iter().take(64).map(|b| format!("{b:02x}")).collect();
+        let Some(q) = tray_rect::parse(data) else {
+            log::line(&format!("icon rect: unreadable payload of {} bytes: {hex}", data.len()));
+            return 0;
+        };
+        let Some(i) = tray_rect::find(&self.tray.tray.icons, &q) else {
+            log::line(&format!("icon rect {:?}: no icon for {} bytes {hex}", q.corner, data.len()));
+            return 0;
+        };
+        let bar = cx.bar_rect();
+        let k = cx.scale;
+        let on_bar = |(l, r): (f32, f32)| {
+            Rect::new(
+                bar.left + (l * k).round() as i32,
+                bar.top + (crate::right::BUTTON_TOP * k).round() as i32,
+                bar.left + (r * k).round() as i32,
+                bar.top + ((crate::right::BUTTON_TOP + crate::right::BUTTON_H) * k).round() as i32,
+            )
+        };
+        let promoted = self.tray.visible().iter().position(|&v| v == i).and_then(|slot| self.layout.icons.get(slot).copied()).map(on_bar);
+        let cell = self.flyout.as_ref().and_then(|f| f.icons.iter().position(|&v| v == i).map(|c| f.cell_rect(c)));
+        let chevron = self.layout.chevron.map(on_bar);
+        let Some(r) = tray_rect::anchor(promoted, cell, chevron) else {
+            log::line(&format!("icon rect {:?} {:#x}/{}: not shown", q.corner, self.tray.tray.icons[i].hwnd, self.tray.tray.icons[i].uid));
+            return 0;
+        };
+        let icon = &self.tray.tray.icons[i];
+        log::line(&format!(
+            "icon rect {:?} {:#x}/{} ({} bytes): {},{},{},{} from {}",
+            q.corner, icon.hwnd, icon.uid, data.len(), r.left, r.top, r.right, r.bottom,
+            if promoted.is_some() { "bar" } else if cell.is_some() { "flyout" } else { "chevron" }
+        ));
+        tray_rect::answer(r, q.corner)
     }
 
     /// The work area the taskbar and the AppBars leave.
@@ -343,7 +383,14 @@ impl Side {
         if right_button {
             let kind = match hit {
                 Some(Hit::Clock) => context::Kind::Clock,
-                Some(Hit::QuickSettings) => context::Kind::QuickSettings,
+                Some(Hit::QuickSettings) => {
+                    let x = (Self::cursor().0 - cx.bar_rect().left) as f32 / cx.scale;
+                    match self.layout.quick_at(x) {
+                        Quick::Network => context::Kind::Network,
+                        Quick::Volume => context::Kind::Volume,
+                        Quick::Battery => context::Kind::Battery,
+                    }
+                }
                 Some(Hit::ShowDesktop) => context::Kind::ShowDesktop,
                 _ => context::Kind::Taskbar,
             };

@@ -105,6 +105,11 @@ impl Scene {
         self.icons.insert(key.to_string(), bmp);
     }
 
+    /// Drops a button's icon so the next load reads it again; true when there was one.
+    pub fn forget_icon(&mut self, key: &str) -> bool {
+        self.icons.remove(key).is_some()
+    }
+
     pub fn keep_window_icons(&mut self, groups: &[crate::model::Group]) {
         // Keep previously used icons hot across app reopens, but bound entries that are no
         // longer pinned or running. The currently visible icons are never evicted.
