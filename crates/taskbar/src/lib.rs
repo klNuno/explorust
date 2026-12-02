@@ -21,6 +21,7 @@ mod pins;
 mod pin_updates;
 pub mod right;
 pub mod settings;
+pub mod surfaces;
 pub mod taskband;
 #[cfg(any(windows, test))]
 mod task_windows;

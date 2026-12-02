@@ -72,6 +72,8 @@ const WM_APP_STATUS: u32 = WM_APP + 3;
 const WM_APP_CLOSE_FLYOUT: u32 = WM_APP + 4;
 const WM_APP_EMBEDDED: u32 = WM_APP + 7;
 const WM_APP_AUDIO_OUTPUT: u32 = WM_APP + 8;
+/// One of the shell's own windows (Start, search) took the foreground.
+const WM_APP_SURFACE: u32 = WM_APP + 9;
 const WM_COPYGLOBALDATA: u32 = 0x0049;
 const TIMER_ANIM: usize = 1;
 const TIMER_CLOCK: usize = 2;
@@ -601,6 +603,10 @@ unsafe extern "system" fn on_winevent(_: HWINEVENTHOOK, event: u32, hwnd: HWND, 
     }
     // The Files frame is in our process and needs the same lifecycle events as other apps.
     if tasks::is_internal(hwnd) {
+        if event == EVENT_SYSTEM_FOREGROUND {
+            // SAFETY: posts to our own window; Start must reveal an auto-hidden bar.
+            let _ = unsafe { PostMessageW(Some(bar), WM_APP_SURFACE, WPARAM(0), LPARAM(0)) };
+        }
         return;
     }
     // SAFETY: posts to our own window; handled in order with the shell hook messages.
@@ -1020,6 +1026,21 @@ impl Bar {
         }
     }
 
+    /// Auto-hide: Start, search, quick settings or the notification center came to the front, so
+    /// the bar slides in and stays while it is there, as on Windows 11.
+    fn surface_reveal(&mut self) {
+        if !self.settings.autohide || self.want_shown || self.side.appbars.fullscreen {
+            return;
+        }
+        // SAFETY: a plain query.
+        if !tasks::holds_bar(unsafe { GetForegroundWindow() }) {
+            return;
+        }
+        log::line("autohide: a shell surface holds the bar");
+        self.effects.push(Effect::Topmost(true));
+        self.slide_to(true);
+    }
+
     /// One slide frame; false once it arrived.
     fn slide_step(&mut self) -> bool {
         let dt = self.slide_at.elapsed().as_secs_f32() * 1000.0;
@@ -1057,7 +1078,7 @@ impl Bar {
         let cursor_read = unsafe { GetCursorPos(&mut pt) }.is_ok();
         // SAFETY: reads the foreground window.
         let fg = unsafe { GetForegroundWindow() };
-        let held_open = self.thumbs.is_some() || self.side.flyout.is_some() || fg == self.hwnd;
+        let held_open = self.thumbs.is_some() || self.side.flyout.is_some() || fg == self.hwnd || tasks::holds_bar(fg);
         let bar = super::appbars::to_rect(self.window_rect());
         if !cursor_read || !S::should_hide(bar, pt.x, pt.y, held_open) {
             // SAFETY: a timer on our own window.
@@ -1862,6 +1883,10 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             b.receive_tasks();
             LRESULT(0)
         }),
+        WM_APP_SURFACE => with_bar(|b| {
+            b.surface_reveal();
+            LRESULT(0)
+        }),
         WM_APP_EVENT => with_bar(|b| {
             let h = HWND(wp.0 as _);
             match lp.0 as u32 {
@@ -1869,6 +1894,7 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                     b.set_active(h);
                     // SAFETY: the queued event may describe a window that has already lost focus.
                     b.fullscreen_changed(unsafe { GetForegroundWindow() });
+                    b.surface_reveal();
                 }
                 EVENT_OBJECT_LOCATIONCHANGE => {
                     // SAFETY: a queued event can outlive the window's foreground activation.
