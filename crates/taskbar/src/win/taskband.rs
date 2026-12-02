@@ -91,28 +91,26 @@ impl Taskband {
         a || b
     }
 
-    /// One taskband message; None when `msg` is not one.
-    pub fn on_message(&mut self, msg: u32, wp: WPARAM, lp: LPARAM, overlay_px: i32) -> Option<Change> {
-        let h = wp.0 as isize;
-        let c = match msg {
-            tb::MSG_PROGRESS_VALUE => {
+    /// Applies a message `read` took in.
+    pub fn apply(&mut self, m: Incoming) -> Change {
+        match m {
+            Incoming::ProgressValue(h, v) => {
                 let p = self.progress.entry(h).or_default();
-                p.set_value(lp.0 as u32);
+                p.set_value(v);
                 log::line(&format!("progress {h:#x}: {:?} {:.3}", p.state, p.value));
                 Change::Redraw
             }
-            tb::MSG_PROGRESS_STATE => {
+            Incoming::ProgressState(h, state) => {
                 let p = self.progress.entry(h).or_default();
-                p.set_state(lp.0 as u32);
-                log::line(&format!("progress {h:#x}: state {:#x} = {:?}", lp.0, p.state));
+                p.set_state(state);
+                log::line(&format!("progress {h:#x}: state {state:#x} = {:?}", p.state));
                 if !p.shown() {
                     self.progress.remove(&h);
                 }
                 Change::Redraw
             }
-            tb::MSG_OVERLAY => {
-                let img = trayhost::icon_image(lp.0, overlay_px);
-                log::line(&format!("overlay {h:#x}: icon {:#x}, {}", lp.0, if img.is_some() { "drawn" } else { "removed" }));
+            Incoming::Overlay(h, icon, img) => {
+                log::line(&format!("overlay {h:#x}: icon {icon:#x}, {}", if img.is_some() { "drawn" } else { "removed" }));
                 match &img {
                     Some(i) => {
                         self.overlays.entry(h).or_default();
@@ -125,72 +123,113 @@ impl Taskband {
                 }
                 Change::Overlay(h, img)
             }
-            tb::MSG_OVERLAY_TEXT | tb::MSG_TOOLTIP => {
-                let s = shared_string(lp.0).unwrap_or_default();
-                log::line(&format!("{} {h:#x}: [{s}]", if msg == tb::MSG_TOOLTIP { "thumbnail tooltip" } else { "overlay text" }));
-                if msg == tb::MSG_TOOLTIP {
-                    self.tooltips.insert(h, s);
+            Incoming::Text { tooltip, h, text } => {
+                log::line(&format!("{} {h:#x}: [{text}]", if tooltip { "thumbnail tooltip" } else { "overlay text" }));
+                if tooltip {
+                    self.tooltips.insert(h, text);
                 } else {
-                    self.overlays.insert(h, s);
+                    self.overlays.insert(h, text);
                 }
                 Change::None
             }
-            tb::MSG_CLIP => {
-                let r = shared_bytes(lp.0, 16).map(|b| {
-                    let i = |k: usize| i32::from_le_bytes([b[k], b[k + 1], b[k + 2], b[k + 3]]);
-                    format!("{},{} {},{}", i(0), i(4), i(8), i(12))
-                });
+            Incoming::Clip(h, r) => {
                 log::line(&format!("thumbnail clip {h:#x}: {}", r.unwrap_or_else(|| "none".into())));
                 Change::None
             }
-            tb::MSG_THUMB_ADD | tb::MSG_THUMB_UPDATE => {
-                let Some(entries) = shared_bytes(lp.0, 4 + tbb::MAX_BUTTONS * tbb::ENTRY).and_then(|b| tbb::parse(&b)) else {
-                    log::line(&format!("thumbnail toolbar {msg:#x} {h:#x}: unreadable block"));
-                    return Some(Change::None);
+            Incoming::ThumbButtons { add, h, entries, icons } => {
+                let Some(entries) = entries else {
+                    log::line(&format!("thumbnail toolbar {} {h:#x}: unreadable block", if add { "add" } else { "update" }));
+                    return Change::None;
                 };
                 let bar = self.thumbbars.entry(h).or_default();
-                if msg == tb::MSG_THUMB_ADD {
+                if add {
                     bar.buttons = tbb::add(&entries);
                     bar.icons.clear();
                 } else if !tbb::update(&mut bar.buttons, &entries) {
                     log::line(&format!("thumbnail toolbar update {h:#x}: no matching button"));
-                    return Some(Change::None);
+                    return Change::None;
                 }
-                for e in entries.iter().filter(|e| e.mask & tbb::THB_ICON != 0) {
-                    // A handle that crossed processes keeps its low 32 bits, sign-extended.
-                    match trayhost::icon_image(e.icon as i32 as isize, overlay_px) {
-                        Some(img) => bar.icons.insert(e.id, img),
-                        None => bar.icons.remove(&e.id),
+                for (id, img) in icons {
+                    match img {
+                        Some(img) => bar.icons.insert(id, img),
+                        None => bar.icons.remove(&id),
                     };
                 }
                 let list: Vec<String> = bar.buttons.iter().map(|b| format!("{}:{:#x}:{}", b.id, b.flags, b.tip)).collect();
-                log::line(&format!("thumbnail toolbar {} {h:#x}: {} buttons [{}]", if msg == tb::MSG_THUMB_ADD { "add" } else { "update" }, bar.buttons.len(), list.join(", ")));
+                log::line(&format!("thumbnail toolbar {} {h:#x}: {} buttons [{}]", if add { "add" } else { "update" }, bar.buttons.len(), list.join(", ")));
                 Change::ThumbBar(h)
             }
-            tb::MSG_THUMB_IMAGES => {
-                let images = read_image_list(lp.0, overlay_px);
+            Incoming::ThumbImages(h, images) => {
                 log::line(&format!("thumbnail toolbar images {h:#x}: {}", images.as_ref().map_or("unreadable".into(), |i| format!("{} images", i.len()))));
                 self.thumbbars.entry(h).or_default().images = images.unwrap_or_default();
                 Change::ThumbBar(h)
             }
-            tb::MSG_FULLSCREEN => {
-                let w = lp.0 as isize;
-                log::line(&format!("fullscreen {w:#x}: {}", wp.0 != 0));
-                self.fullscreen.insert(w, wp.0 != 0);
+            Incoming::Fullscreen(w, on) => {
+                log::line(&format!("fullscreen {w:#x}: {on}"));
+                self.fullscreen.insert(w, on);
                 Change::None
             }
-            tb::MSG_ACTIVE_ALT => {
-                log::line(&format!("active alt {:#x}", lp.0));
-                Change::Active(lp.0)
+            Incoming::ActiveAlt(h) => {
+                log::line(&format!("active alt {h:#x}"));
+                Change::Active(h)
             }
-            tb::MSG_REGISTER_TAB | tb::MSG_UNREGISTER_TAB | tb::MSG_TAB_ORDER | tb::MSG_TAB_ACTIVE | tb::MSG_TAB_PROPERTIES => {
-                log::line(&format!("tab message {msg:#x}: {:#x} {:#x}", wp.0, lp.0));
+            Incoming::Tab(msg, wp, lp) => {
+                log::line(&format!("tab message {msg:#x}: {wp:#x} {lp:#x}"));
                 Change::None
             }
-            _ => return None,
-        };
-        Some(c)
+        }
     }
+}
+
+/// A taskband message with everything its sender owns copied out: the shared blocks and icon
+/// copies are valid only until the send returns, while the bar may be busy in a call of its own
+/// (an app's `ThumbBarAddButtons` arrives during the bar's own `WM_GETICON` to that app).
+pub enum Incoming {
+    ProgressValue(isize, u32),
+    ProgressState(isize, u32),
+    Overlay(isize, isize, Option<shelldata::Image>),
+    Text { tooltip: bool, h: isize, text: String },
+    Clip(isize, Option<String>),
+    ThumbButtons { add: bool, h: isize, entries: Option<Vec<tbb::Entry>>, icons: Vec<(u32, Option<shelldata::Image>)> },
+    ThumbImages(isize, Option<Vec<Option<shelldata::Image>>>),
+    Fullscreen(isize, bool),
+    ActiveAlt(isize),
+    Tab(u32, usize, isize),
+}
+
+/// Reads a taskband message while its sender waits; None when `msg` is not one. `overlay_px` is
+/// the badge and button icon size.
+pub fn read(msg: u32, wp: WPARAM, lp: LPARAM, overlay_px: i32) -> Option<Incoming> {
+    let h = wp.0 as isize;
+    Some(match msg {
+        tb::MSG_PROGRESS_VALUE => Incoming::ProgressValue(h, lp.0 as u32),
+        tb::MSG_PROGRESS_STATE => Incoming::ProgressState(h, lp.0 as u32),
+        tb::MSG_OVERLAY => Incoming::Overlay(h, lp.0, trayhost::icon_image(lp.0, overlay_px)),
+        tb::MSG_OVERLAY_TEXT | tb::MSG_TOOLTIP => Incoming::Text { tooltip: msg == tb::MSG_TOOLTIP, h, text: shared_string(lp.0).unwrap_or_default() },
+        tb::MSG_CLIP => Incoming::Clip(
+            h,
+            shared_bytes(lp.0, 16).filter(|b| b.len() >= 16).map(|b| {
+                let i = |k: usize| i32::from_le_bytes([b[k], b[k + 1], b[k + 2], b[k + 3]]);
+                format!("{},{} {},{}", i(0), i(4), i(8), i(12))
+            }),
+        ),
+        tb::MSG_THUMB_ADD | tb::MSG_THUMB_UPDATE => {
+            let entries = shared_bytes(lp.0, 4 + tbb::MAX_BUTTONS * tbb::ENTRY).and_then(|b| tbb::parse(&b));
+            // A handle that crossed processes keeps its low 32 bits, sign-extended.
+            let icons = entries
+                .iter()
+                .flatten()
+                .filter(|e| e.mask & tbb::THB_ICON != 0)
+                .map(|e| (e.id, trayhost::icon_image(e.icon as i32 as isize, overlay_px)))
+                .collect();
+            Incoming::ThumbButtons { add: msg == tb::MSG_THUMB_ADD, h, entries, icons }
+        }
+        tb::MSG_THUMB_IMAGES => Incoming::ThumbImages(h, read_image_list(lp.0, overlay_px)),
+        tb::MSG_FULLSCREEN => Incoming::Fullscreen(lp.0, wp.0 != 0),
+        tb::MSG_ACTIVE_ALT => Incoming::ActiveAlt(lp.0),
+        tb::MSG_REGISTER_TAB | tb::MSG_UNREGISTER_TAB | tb::MSG_TAB_ORDER | tb::MSG_TAB_ACTIVE | tb::MSG_TAB_PROPERTIES => Incoming::Tab(msg, wp.0, lp.0),
+        _ => return None,
+    })
 }
 
 /// Up to `max` bytes of an `SHAllocShared` block sent to us, bounded by its mapping.

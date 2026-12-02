@@ -72,6 +72,8 @@ const WM_APP_STATUS: u32 = WM_APP + 3;
 const WM_APP_CLOSE_FLYOUT: u32 = WM_APP + 4;
 const WM_APP_EMBEDDED: u32 = WM_APP + 7;
 const WM_APP_AUDIO_OUTPUT: u32 = WM_APP + 8;
+/// Applies the taskband messages that arrived while the bar was busy.
+const WM_APP_TASKBAND: u32 = WM_APP + 11;
 const WM_COPYGLOBALDATA: u32 = 0x0049;
 const TIMER_ANIM: usize = 1;
 const TIMER_CLOCK: usize = 2;
@@ -96,6 +98,8 @@ thread_local! {
     static BAR: RefCell<Option<Bar>> = const { RefCell::new(None) };
     static BAR_HWND: Cell<isize> = const { Cell::new(0) };
     static PANICKED: Cell<bool> = const { Cell::new(false) };
+    /// Taskband messages read while the bar was busy, applied once it is free.
+    static TASKBAND: RefCell<Vec<band::Incoming>> = const { RefCell::new(Vec::new()) };
 }
 
 enum Effect {
@@ -947,10 +951,19 @@ impl Bar {
         }
     }
 
-    /// A taskband message (`crate::taskband`); None when `msg` is not one.
-    fn on_taskband(&mut self, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
-        let px = (band::OVERLAY * self.scale()).round() as i32;
-        match self.taskband.on_message(msg, wp, lp, px)? {
+    /// Applies the taskband messages read so far, in their order.
+    fn drain_taskband(&mut self) {
+        while let Some(m) = TASKBAND.with(|q| {
+            let mut q = q.borrow_mut();
+            (!q.is_empty()).then(|| q.remove(0))
+        }) {
+            self.on_taskband(m);
+        }
+    }
+
+    /// One taskband message (`crate::taskband`), read by `band::read`.
+    fn on_taskband(&mut self, m: band::Incoming) {
+        match self.taskband.apply(m) {
             band::Change::None => {}
             band::Change::Redraw => self.dirty(),
             band::Change::Overlay(h, img) => {
@@ -970,7 +983,6 @@ impl Bar {
                 }
             }
         }
-        Some(LRESULT(0))
     }
 
     /// Auto-hide: starts sliding the bar in or out.
@@ -1787,8 +1799,17 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         return with_bar(|b| b.on_shellhook(wp.0, lp));
     }
     if (crate::taskband::MSG_ACTIVE_ALT..=crate::taskband::MSG_TAB_PROPERTIES).contains(&msg) {
-        if let Some(r) = with_bar(|b| b.on_taskband(msg, wp, lp)).flatten() {
-            return Some(r);
+        // Read now: the sender's shared block and icon copy last only until this returns.
+        // SAFETY: a DPI read on our own window.
+        let px = (band::OVERLAY * unsafe { GetDpiForWindow(hwnd) }.max(96) as f32 / 96.0).round() as i32;
+        if let Some(m) = band::read(msg, wp, lp, px) {
+            TASKBAND.with(|q| q.borrow_mut().push(m));
+            if with_bar(|b| b.drain_taskband()).is_none() {
+                log::line(&format!("taskband {msg:#x}: bar busy, applied once free"));
+                // SAFETY: posts to our own window.
+                let _ = unsafe { PostMessageW(Some(hwnd), WM_APP_TASKBAND, WPARAM(0), LPARAM(0)) };
+            }
+            return Some(LRESULT(0));
         }
     }
     match msg {
@@ -1872,6 +1893,10 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             b.dirty_posted = false;
             b.rebuild();
             b.paint();
+            LRESULT(0)
+        }),
+        WM_APP_TASKBAND => with_bar(|b| {
+            b.drain_taskband();
             LRESULT(0)
         }),
         WM_APP_EMBEDDED => with_bar(|b| {
