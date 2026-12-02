@@ -1,6 +1,6 @@
 //! `Shell_NotifyIconGetRect`: shell32 sends `Shell_TrayWnd` a WM_COPYDATA with dwData 3 holding
-//! the tray signature, a message (1: top-left corner, 2: bottom-right corner) and the icon's
-//! NOTIFYICONIDENTIFIER, and reads the corner back from the result as MAKELONG(x, y). Apps such
+//! the tray signature, a message (1: top-left corner, 2: size) and the icon's
+//! NOTIFYICONIDENTIFIER, and reads each back from the result as MAKELONG(x, y) or (cx, cy). Apps such
 //! as OneDrive place their flyouts with it. Pure logic, tested on any OS.
 
 use crate::appbar::Rect;
@@ -9,7 +9,8 @@ use crate::tray::{Icon, SIGNATURE};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Corner {
     TopLeft,
-    BottomRight,
+    /// shell32 adds this answer to the top-left one to get the right and bottom edges.
+    Size,
 }
 
 /// One identifier as the payload may lay it out: (hwnd, uid, guid) offsets.
@@ -41,7 +42,7 @@ pub fn parse(data: &[u8]) -> Option<Query> {
     }
     let corner = match u32_at(data, 4)? {
         1 => Corner::TopLeft,
-        2 => Corner::BottomRight,
+        2 => Corner::Size,
         _ => return None,
     };
     let candidates = LAYOUTS
@@ -76,11 +77,11 @@ pub fn anchor(promoted: Option<Rect>, flyout_cell: Option<Rect>, chevron: Option
     promoted.or(flyout_cell).or(chevron)
 }
 
-/// MAKELONG(x, y) of the asked corner.
+/// MAKELONG of the top-left corner, or of the width and height.
 pub fn answer(r: Rect, corner: Corner) -> isize {
     let (x, y) = match corner {
         Corner::TopLeft => (r.left, r.top),
-        Corner::BottomRight => (r.right, r.bottom),
+        Corner::Size => (r.right - r.left, r.bottom - r.top),
     };
     ((x as u16 as u32) | ((y as u16 as u32) << 16)) as i32 as isize
 }
@@ -125,7 +126,7 @@ mod tests {
             assert_eq!(q.corner, Corner::TopLeft);
             assert_eq!(find(&icons, &q), Some(1), "layout {layout}");
             let q = parse(&payload(2, layout, 0, 0, [9; 16])).unwrap();
-            assert_eq!(q.corner, Corner::BottomRight);
+            assert_eq!(q.corner, Corner::Size);
             assert_eq!(find(&icons, &q), Some(2), "guid, layout {layout}");
         }
         assert_eq!(find(&icons, &parse(&payload(1, 0, 0x20020, 8, [0; 16])).unwrap()), None);
@@ -144,7 +145,9 @@ mod tests {
         assert_eq!(anchor(None, Some(cell), Some(chevron)), Some(cell));
         assert_eq!(anchor(None, None, Some(chevron)), Some(chevron));
         assert_eq!(answer(button, Corner::TopLeft), (752 << 16 | 1098) as isize);
-        assert_eq!(answer(button, Corner::BottomRight), (792 << 16 | 1130) as isize);
+        // shell32 adds the second answer to the first: it is the icon's size, not its corner
+        // (a test icon read back as 1072,756,2176,1552 when the corner was answered).
+        assert_eq!(answer(button, Corner::Size), (40 << 16 | 32) as isize);
         // Negative coordinates on a monitor left of the primary stay in their 16 bits.
         assert_eq!(answer(Rect::new(-100, 10, 0, 20), Corner::TopLeft) & 0xffff, 0xff9c);
     }
