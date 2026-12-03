@@ -20,6 +20,8 @@ mod address;
 #[cfg(any(test, target_os = "windows"))]
 mod chrome_look;
 #[cfg(any(test, target_os = "windows"))]
+mod completions;
+#[cfg(any(test, target_os = "windows"))]
 mod cut;
 #[cfg(any(test, target_os = "windows"))]
 mod details_look;
