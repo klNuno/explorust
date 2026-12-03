@@ -1,7 +1,11 @@
 //! The non-activating window chooser above a task button. The bar drives its timers and clicks.
 
 use crate::theme::Theme;
-use crate::thumbs::{self as T, Layout, Presses, R};
+use super::bar::WM_MOUSELEAVE;
+use super::popup::{self, Popup};
+use super::taskband::ThumbBar;
+use crate::thumbbar::{self as TB, Button};
+use crate::thumbs::{self as T, ButtonPress, Layout, Presses, R};
 use crate::volume::Wheel;
 use render::text::{Align, Text};
 use render::{Surface, rgba};
@@ -40,6 +44,31 @@ pub struct ThumbFlyout {
     layout: Layout,
     scale: f32,
     peeking: bool,
+    /// Each window's shown thumbnail toolbar buttons.
+    bars: Vec<Vec<BarButton>>,
+    pub button_hover: Option<(usize, usize)>,
+    /// The toolbar button under the left button press, with its window and id.
+    pub button_press: Option<ButtonPress>,
+    tip: Option<Popup>,
+    monitor: RECT,
+}
+
+/// What a mouse message did on the toolbar buttons.
+pub enum ButtonEvent {
+    /// Not on a button: the card handles it.
+    NotMine,
+    Handled,
+    /// A click on button `id` of `window`; `dismiss`: THBF_DISMISSIONCLICK.
+    Clicked { window: HWND, id: u32, dismiss: bool },
+}
+
+struct BarButton {
+    button: Button,
+    image: Option<ID2D1Bitmap1>,
+}
+
+fn shown_count(bar: Option<&ThumbBar>) -> usize {
+    bar.map_or(0, |b| TB::shown(&b.buttons).len())
 }
 
 fn title_of(h: HWND) -> String {
@@ -86,7 +115,9 @@ mod tests {
 
 impl ThumbFlyout {
     /// Opens over `anchor_x` (screen px, the button's center) above `bar_top`.
-    pub fn open(slot: usize, wins: Vec<HWND>, icon: Option<shelldata::Image>, anchor_x: i32, bar_top: i32, scale: f32, theme: &Theme) -> Result<ThumbFlyout> {
+    /// `bars`: each window's thumbnail toolbar, if it has one.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open(slot: usize, wins: Vec<HWND>, bars: Vec<Option<ThumbBar>>, icon: Option<shelldata::Image>, anchor_x: i32, bar_top: i32, scale: f32, theme: &Theme) -> Result<ThumbFlyout> {
         // SAFETY: window creation, DWM thumbnails and drawing on this thread's own windows.
         unsafe {
             let monitor = MonitorFromPoint(POINT { x: anchor_x, y: bar_top }, MONITOR_DEFAULTTONEAREST);
@@ -120,7 +151,8 @@ impl ThumbFlyout {
                 thumbs.push(id);
                 sizes.push((sz.cx as f32, sz.cy as f32));
             }
-            let layout = T::layout(&sizes, available);
+            let counts: Vec<usize> = bars.iter().map(|b| shown_count(b.as_ref())).collect();
+            let layout = T::layout_with(&sizes, &counts, available);
             if layout.cards.iter().all(|c| c.thumb.is_none()) {
                 unregister(&mut thumbs);
             }
@@ -137,12 +169,118 @@ impl ThumbFlyout {
             })?;
             let icon = icon.and_then(|i| surface.bitmap(i.width, i.height, &i.to_premultiplied_bgra()).ok());
             let titles = wins.iter().map(|h| title_of(*h)).collect();
-            let f = ThumbFlyout { hwnd, slot, wins, hover: None, presses: Presses::default(), wheel: Wheel::default(), surface, text, title_fmt, glyph_fmt, titles, icon, thumbs, layout, scale, peeking: false };
+            let mut f = ThumbFlyout {
+                hwnd, slot, wins, hover: None, presses: Presses::default(), wheel: Wheel::default(), surface, text, title_fmt,
+                glyph_fmt, titles, icon, thumbs, layout, scale, peeking: false, bars: Vec::new(), button_hover: None,
+                button_press: None, tip: None, monitor: info.rcMonitor,
+            };
+            f.bars = bars.iter().map(|b| f.bar_buttons(b.as_ref())).collect();
             f.place_thumbs();
             f.draw(theme);
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             Ok(f)
         }
+    }
+
+    fn bar_buttons(&self, bar: Option<&ThumbBar>) -> Vec<BarButton> {
+        let Some(bar) = bar else { return Vec::new() };
+        TB::shown(&bar.buttons)
+            .into_iter()
+            .map(|b| BarButton {
+                button: b.clone(),
+                image: bar.image(b).and_then(|i| self.surface.bitmap(i.width, i.height, &i.to_premultiplied_bgra()).ok()),
+            })
+            .collect()
+    }
+
+    /// A window's toolbar changed: redraw it, or false when its button count changed and the
+    /// flyout needs a new layout.
+    pub fn set_bar(&mut self, window: isize, bar: Option<&ThumbBar>, theme: &Theme) -> bool {
+        let Some(i) = self.wins.iter().position(|w| w.0 as isize == window) else { return true };
+        let layout_count = self.layout.cards.get(i.wrapping_sub(self.layout.first)).and_then(|c| c.bar).map_or(0, |(_, n)| n);
+        let thumbs_shown = self.layout.cards.iter().any(|c| c.thumb.is_some());
+        if thumbs_shown && shown_count(bar) != layout_count {
+            return false;
+        }
+        self.bars[i] = self.bar_buttons(bar);
+        self.draw(theme);
+        true
+    }
+
+    /// The toolbar button under a client point in px: (window, shown button).
+    pub fn button_at(&self, x_px: i32, y_px: i32) -> Option<(usize, usize)> {
+        T::button_at(&self.layout, x_px as f32 / self.scale, y_px as f32 / self.scale)
+    }
+
+    pub fn button(&self, (i, b): (usize, usize)) -> Option<&Button> {
+        Some(&self.bars.get(i)?.get(b)?.button)
+    }
+
+    /// Toolbar button `at` with its window and id, and whether a click on it does something.
+    fn press_at(&self, at: (usize, usize)) -> Option<(ButtonPress, bool)> {
+        let b = self.button(at)?;
+        let window = self.wins.get(at.0)?.0 as isize;
+        Some((ButtonPress { at, window, id: b.id }, b.clickable()))
+    }
+
+    /// The pointer is over toolbar button `at` (None: off the buttons): light it and show its tooltip.
+    pub fn hover_button(&mut self, at: Option<(usize, usize)>, theme: &Theme) {
+        if at == self.button_hover {
+            return;
+        }
+        self.button_hover = at;
+        self.tip = None;
+        if let Some((i, b)) = at
+            && let Some(button) = self.button((i, b)).filter(|b| !b.tip.is_empty())
+            && let Some(r) = i.checked_sub(self.layout.first).and_then(|row| self.layout.cards.get(row)).and_then(|c| c.buttons().get(b).copied())
+        {
+            let mut wr = RECT::default();
+            // SAFETY: reads our own window's rect.
+            let _ = unsafe { GetWindowRect(self.hwnd, &mut wr) };
+            let k = self.scale;
+            let x = wr.left + ((r.x + r.w / 2.0) * k).round() as i32;
+            let top = wr.top + (r.y * k).round() as i32;
+            self.tip = popup::tooltip(&button.tip, x, top, k, theme, self.monitor);
+        }
+        self.draw(theme);
+    }
+
+    /// A mouse message for the toolbar buttons, before the card sees it.
+    pub fn button_mouse(&mut self, msg: u32, x: i32, y: i32, theme: &Theme) -> ButtonEvent {
+        let at = self.button_at(x, y);
+        match msg {
+            WM_MOUSEMOVE => self.hover_button(at, theme),
+            WM_MOUSELEAVE => {
+                self.button_press = None;
+                self.hover_button(None, theme);
+            }
+            WM_CANCELMODE | WM_CAPTURECHANGED => self.button_press = None,
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+                let Some(at) = at else { return ButtonEvent::NotMine };
+                self.presses.cancel();
+                self.tip = None;
+                self.button_press = self.press_at(at).filter(|(_, clickable)| *clickable).map(|(p, _)| p);
+                self.draw(theme);
+                return ButtonEvent::Handled;
+            }
+            WM_LBUTTONUP => {
+                let pressed = self.button_press.take();
+                let Some(at) = at else {
+                    if pressed.is_some() {
+                        self.draw(theme);
+                        return ButtonEvent::Handled;
+                    }
+                    return ButtonEvent::NotMine;
+                };
+                self.draw(theme);
+                return match T::button_release(pressed, self.press_at(at)).and_then(|p| Some((p, self.button(p.at)?.dismisses()))) {
+                    Some((p, dismiss)) => ButtonEvent::Clicked { window: HWND(p.window as _), id: p.id, dismiss },
+                    None => ButtonEvent::Handled,
+                };
+            }
+            _ => {}
+        }
+        ButtonEvent::NotMine
     }
 
     fn place_thumbs(&self) {
@@ -243,6 +381,25 @@ impl ThumbFlyout {
                     if let Ok(l) = self.text.factory.CreateTextLayout(&wt, &self.title_fmt, (text_right - text_x).max(1.0), t.h) {
                         let top = t.y + (t.h - 16.0) / 2.0;
                         ctx.DrawTextLayout(Vector2 { X: text_x, Y: top }, &l, b, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                    }
+                }
+                if let Some(bar) = self.bars.get(i) {
+                    for (b, (r, bb)) in c.buttons().into_iter().zip(bar).enumerate() {
+                        let lit = self.button_hover == Some((i, b)) && bb.button.lights();
+                        let pressed = lit && self.button_press.is_some_and(|p| p.at == (i, b) && p.id == bb.button.id);
+                        if lit {
+                            let a = if pressed { card_hover.3 * 0.6 } else { card_hover.3 * 2.0 };
+                            if let Ok(br) = s.brush(rgba(card_hover.0, card_hover.1, card_hover.2, a)) {
+                                let rr = D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: r.x, top: r.y, right: r.x + r.w, bottom: r.y + r.h }, radiusX: T::RADIUS, radiusY: T::RADIUS };
+                                ctx.FillRoundedRectangle(&rr, &br);
+                            }
+                        }
+                        if let Some(bmp) = &bb.image {
+                            let (x, y) = (r.x + (r.w - TB::ICON) / 2.0, r.y + (r.h - TB::ICON) / 2.0);
+                            let dst = D2D_RECT_F { left: x, top: y, right: x + TB::ICON, bottom: y + TB::ICON };
+                            let opacity = if bb.button.disabled() { 0.4 } else { 1.0 };
+                            ctx.DrawBitmap(bmp, Some(&dst), opacity, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None);
+                        }
                     }
                 }
                 if hovered {
