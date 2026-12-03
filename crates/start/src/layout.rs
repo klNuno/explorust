@@ -55,11 +55,12 @@ pub const ALL_BTN_W: f32 = 48.0;
 pub const BACK_BTN_W: f32 = 64.0;
 
 /// Width of a header pill around a label `text_w` DIPs wide (measured with DirectWrite): the text
-/// with Windows' padding, 10 on the left and the chevron's 18 on the right ("< Back": the chevron's
-/// 24 on the left, 10 on the right), never narrower than Windows' English pill.
+/// with Windows' padding, 10 on the left and 22 on the right for the gap and the chevron, as
+/// Windows' English "All >" leaves them ("< Back": the chevron's 24 on the left, 10 on the right),
+/// never narrower than Windows' English pill.
 pub fn header_button_width(text_w: f32, back: bool) -> f32 {
     let text = text_w.max(0.0).ceil();
-    if back { (24.0 + text + 10.0).max(BACK_BTN_W) } else { (10.0 + text + 18.0).max(ALL_BTN_W) }
+    if back { (24.0 + text + 10.0).max(BACK_BTN_W) } else { (10.0 + text + 22.0).max(ALL_BTN_W) }
 }
 
 /// The widths of the "All >" and "< Back" pills for the UI language.
@@ -227,6 +228,13 @@ mod tests {
         let wide = header_button_width(60.0, false);
         let b = header_button(PINNED_BASELINE, wide);
         assert_eq!(Geometry::default().hit_main(b.x + 1.0, b.y + 1.0, 0, 1, 0, wide), Hit::AllApps);
+    }
+
+    #[test]
+    fn a_longer_label_keeps_the_english_gap_before_the_chevron() {
+        // "All" measures 15.2 DIPs: Windows leaves 22.8 DIPs from its end to the pill's right edge.
+        let gap = |text: f32| header_button_width(text, false) - 10.0 - text;
+        assert!((gap(23.4) - gap(15.2)).abs() < 1.0, "Tout leaves {} DIPs before the edge, All {}", gap(23.4), gap(15.2));
     }
 
     #[test]
