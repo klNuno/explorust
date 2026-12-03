@@ -104,6 +104,28 @@ impl Audio {
     }
 }
 
+impl Audio {
+    /// A volume key, as Windows steps it: the endpoint's own step (2 %) and a mute toggle.
+    pub fn key(&self, key: crate::appcommand::Volume) {
+        use crate::appcommand::Volume;
+        let Some(endpoint) = &self.endpoint else {
+            log::line(&format!("volume key {key:?}: no default output"));
+            return;
+        };
+        // SAFETY: the bar owns the endpoint interface, and a null event context is supported.
+        let done = unsafe {
+            match key {
+                Volume::Up => endpoint.VolumeStepUp(std::ptr::null()),
+                Volume::Down => endpoint.VolumeStepDown(std::ptr::null()),
+                Volume::Mute => endpoint.GetMute().and_then(|m| endpoint.SetMute(!m.as_bool(), std::ptr::null())),
+            }
+        };
+        if let Err(e) = done {
+            log::line(&format!("volume key {key:?}: {e}"));
+        }
+    }
+}
+
 impl Drop for Audio {
     fn drop(&mut self) {
         // SAFETY: unregisters callbacks on the same thread that registered them.

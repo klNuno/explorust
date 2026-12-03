@@ -9,12 +9,15 @@
 //! bring a window forward, which explorust alone cannot do over an elevated window.
 
 pub mod chords;
+pub mod shortcut_keys;
 #[cfg(target_os = "windows")]
 mod activate;
 #[cfg(target_os = "windows")]
 mod hook;
 #[cfg(target_os = "windows")]
 mod pipe;
+#[cfg(target_os = "windows")]
+pub mod shortcut_host;
 #[cfg(any(target_os = "windows", test))]
 mod restore;
 #[cfg(target_os = "windows")]

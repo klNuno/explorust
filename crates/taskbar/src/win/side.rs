@@ -68,6 +68,12 @@ impl Ctx<'_> {
         r
     }
 
+    /// The bar's top once shown, where popups anchor even during the auto-hide slide.
+    pub fn popup_top(&self) -> i32 {
+        let r = self.bar_rect();
+        crate::anchor::shown_top(self.monitor.bottom, r.top, r.bottom)
+    }
+
     /// Screen x of a DIP x on the bar.
     fn screen_x(&self, x: f32) -> i32 {
         self.bar_rect().left + (x * self.scale).round() as i32
@@ -128,6 +134,12 @@ impl Side {
         if steps != 0 && let Some(audio) = self.watch.as_ref().and_then(|watch| watch.audio.as_ref()) {
             audio.step(steps);
         }
+    }
+
+    /// A volume key the foreground app left to the shell. False with no audio watch.
+    pub fn volume_key(&self, key: crate::appcommand::Volume) -> bool {
+        let audio = self.watch.as_ref().and_then(|watch| watch.audio.as_ref());
+        audio.inspect(|audio| audio.key(key)).is_some()
     }
 
     pub fn refresh_status_tip(&mut self, cx: &Ctx) {
@@ -297,7 +309,7 @@ impl Side {
         if label.is_empty() {
             return;
         }
-        self.tip = popup::tooltip(label, cx.screen_x(anchor), cx.bar_rect().top, cx.scale, cx.theme, cx.monitor);
+        self.tip = popup::tooltip(label, cx.screen_x(anchor), cx.popup_top(), cx.scale, cx.theme, cx.monitor);
         log::line(&format!("tooltip [{label}]: {}", self.tip.is_some()));
     }
 
@@ -334,7 +346,7 @@ impl Side {
         if let Some(i) = self.icon_at(hit) {
             let (x, y) = Self::cursor();
             if self.is_logo(i) {
-                a.menu = Some((context::Kind::Explorust, x, cx.bar_rect().top));
+                a.menu = Some((context::Kind::Explorust, x, cx.popup_top()));
             } else {
                 trayhost::forward(&self.tray.tray.icons[i], if right_button { Event::RightUp } else { Event::LeftUp }, x, y);
             }
@@ -347,7 +359,7 @@ impl Side {
                 Some(Hit::ShowDesktop) => context::Kind::ShowDesktop,
                 _ => context::Kind::Taskbar,
             };
-            a.menu = Some((kind, Self::cursor().0, cx.bar_rect().top));
+            a.menu = Some((kind, Self::cursor().0, cx.popup_top()));
             return a;
         }
         match hit {
@@ -379,7 +391,7 @@ impl Side {
         let icons = self.tray.tray.overflow();
         let x = self.layout.chevron.map_or(self.layout.left() - crate::right::TRAY_SLOT / 2.0, |(a, b)| (a + b) / 2.0);
         let anchor = cx.screen_x(x);
-        self.flyout = Flyout::open(icons.clone(), anchor, cx.bar_rect().top, cx.scale, cx.theme);
+        self.flyout = Flyout::open(icons.clone(), anchor, cx.popup_top(), cx.scale, cx.theme);
         let Some(f) = self.flyout.as_mut() else {
             log::line("flyout: not created");
             return None;
@@ -481,20 +493,35 @@ impl Side {
     }
 }
 
-/// Opens Windows' quick settings: the notify part when it answers the bus, else Win+A, which
-/// Windows' own host answers without explorer (`.agents/research/twinui.md`).
+/// Opens Windows' quick settings like a click on Windows 11's network, volume or battery icons:
+/// the notify part when it replies that it handled the command, else Win+A, which Windows' own
+/// host answers without explorer (`.agents/research/twinui.md`). Win+A comes from
+/// explorust-keys.exe when it takes the request (its UI access reaches past an elevated
+/// foreground window, where this process's SendInput is dropped), else from here. On a thread of
+/// its own: the reply is a cross-thread send the bar must not wait on.
 fn quick_settings() {
-    if bus::post(bus::Command::QuickSettings, 0) {
-        log::line("quick settings: bus QuickSettings posted");
-        return;
-    }
-    let key = |vk: VIRTUAL_KEY, up: bool| INPUT {
-        r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, dwFlags: if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) }, ..Default::default() } },
-    };
-    let a = VIRTUAL_KEY(0x41);
-    let inputs = [key(VK_LWIN, false), key(a, false), key(a, true), key(VK_LWIN, true)];
-    // SAFETY: four keyboard events.
-    let n = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
-    log::line(&format!("quick settings: Win+A sent ({n} events)"));
+    let _ = std::thread::Builder::new().name("quick-settings".into()).spawn(|| {
+        let sent = bus::send(bus::Command::QuickSettings, 0, 500);
+        let answer = crate::quick::answer(sent);
+        match crate::quick::route(answer, || bus::post(bus::Command::WinA, 0)) {
+            crate::quick::Route::Notify => {
+                log::line("quick settings: notify handled it");
+                return;
+            }
+            crate::quick::Route::KeysHost => {
+                log::line(&format!("quick settings: notify {answer:?}, Win+A requested from the keys host"));
+                return;
+            }
+            crate::quick::Route::Local => {}
+        }
+        let key = |vk: VIRTUAL_KEY, up: bool| INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, dwFlags: if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) }, ..Default::default() } },
+        };
+        let a = VIRTUAL_KEY(0x41);
+        let inputs = [key(VK_LWIN, false), key(a, false), key(a, true), key(VK_LWIN, true)];
+        // SAFETY: four keyboard events.
+        let n = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
+        log::line(&format!("quick settings: notify {answer:?}, no keys host, Win+A sent ({n} events)"));
+    });
 }

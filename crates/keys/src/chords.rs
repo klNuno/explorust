@@ -23,6 +23,16 @@ pub const VK_LCTRL: u32 = 0xA2;
 pub const VK_RCTRL: u32 = 0xA3;
 pub const VK_LALT: u32 = 0xA4;
 pub const VK_RALT: u32 = 0xA5;
+pub const VK_A: u32 = 0x41;
+
+/// dwExtraInfo of the keys the hook injects (masked key ups, the shell's Win+A), so it lets them
+/// pass without counting them as typed.
+pub const OWN_INPUT: usize = 0x6578_706C;
+
+/// Win+A as the keys host sends it for the shell (`bus::Command::WinA`): (virtual key, key up).
+/// Marked `OWN_INPUT`, so the hook passes every event on; unmarked, Win+A is no chord of ours
+/// either (`win_chord`), so it would still reach Windows' quick settings host.
+pub const WIN_A: [(u32, bool); 4] = [(VK_LWIN, false), (VK_A, false), (VK_A, true), (VK_LWIN, true)];
 
 /// The command a key sends while Win is held, with its argument. Shell actions (Win+R, Win+I and
 /// the like) go to explorust's own window as `Command::ShellAction`. Win+Alt chords are Windows'
@@ -166,6 +176,13 @@ mod tests {
         assert_eq!(win_chord(0x42, false, false, true), None, "Win+Alt+B stays with Windows");
         assert_eq!(switcher_key(VK_DELETE), Some((Command::SwitcherClose, 0)));
         assert_eq!(switcher_key(0x41), None);
+    }
+
+    #[test]
+    fn the_shells_win_a_is_win_down_a_tap_win_up_and_no_chord_of_ours() {
+        assert_eq!(WIN_A.map(|(vk, _)| vk), [VK_LWIN, VK_A, VK_A, VK_LWIN]);
+        assert_eq!(WIN_A.map(|(_, up)| up), [false, false, true, true]);
+        assert_eq!(win_chord(VK_A, false, false, false), None);
     }
 
     #[test]

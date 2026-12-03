@@ -12,7 +12,7 @@ use windows::Win32::UI::HiDpi::{
     SetThreadDpiAwarenessContext,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, GetCursorPos, GetWindowRect, PostMessageW, SWP_NOACTIVATE, SWP_NOZORDER,
+    CreateWindowExW, DestroyWindow, FindWindowW, GetCursorPos, GetWindowRect, PostMessageW, SWP_NOACTIVATE, SWP_NOZORDER,
     SetWindowPos, WINDOW_EX_STYLE, WM_APP, WS_POPUP,
 };
 use windows_core::w;
@@ -44,7 +44,22 @@ fn monitor_info(monitor: HMONITOR) -> Option<MONITORINFO> {
 
 fn bounds(info: MONITORINFO, scale: f32) -> L::Placement {
     let work = info.rcWork;
-    L::fit_work_area(work.left, work.top, work.right, work.bottom, scale)
+    let bottom = L::start_bottom(work.bottom, info.rcMonitor.bottom, taskbar_height(info.rcMonitor));
+    L::fit_work_area(work.left, work.top, work.right, bottom, scale)
+}
+
+/// The height of the taskbar on `monitor`, shown or auto-hidden (the hidden bar waits just below
+/// the monitor's bottom edge), None when the primary taskbar is elsewhere.
+fn taskbar_height(monitor: RECT) -> Option<i32> {
+    let mut bar = RECT::default();
+    // SAFETY: plain lookups and a rect read on the taskbar window.
+    unsafe {
+        let h = FindWindowW(w!("Shell_TrayWnd"), None).ok()?;
+        GetWindowRect(h, &mut bar).ok()?;
+    }
+    let height = bar.bottom - bar.top;
+    let on_monitor = bar.left < monitor.right && bar.right > monitor.left && bar.top >= monitor.top && bar.top <= monitor.bottom;
+    (height > 0 && on_monitor).then_some(height)
 }
 
 fn monitor_scale(rect: RECT, fallback: f32) -> f32 {

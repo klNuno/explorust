@@ -1,6 +1,6 @@
 //! menu-input.exe: a guest test tool for the context menu. Mouse and keys from one process with no
 //! window, so no console comes in front between the right-click and the keys (the menu closes when
-//! it loses the foreground). Each argument: `rclick|click|move:<x>,<y>` (screen pixels),
+//! it loses the foreground). Each argument: `rclick|click|move|back|forward:<x>,<y>` (screen pixels; back and forward press XBUTTON1 and 2),
 //! `key:<chord>` (`+`-joined: ctrl alt shift esc enter space tab home end up down left right apps
 //! delete f1..f12 a..z 0..9 or vk<hex>), `type:<text>`, `down:<key>`, `up:<key>`, `wait:<s>`,
 //! `shot:<file.bmp>` (the screen through GDI), `run:<exe>|<arg>|...` (started, not waited for),
@@ -43,7 +43,7 @@ fn main() {
     let mut required = String::new();
     for arg in steps {
         let (op, rest) = arg.split_once(':').unwrap_or((arg.as_str(), ""));
-        if !required.is_empty() && matches!(op, "key" | "type" | "down" | "up" | "click" | "rclick") {
+        if !required.is_empty() && matches!(op, "key" | "type" | "down" | "up" | "click" | "rclick" | "back" | "forward") {
             let class = win::foreground();
             if class != required {
                 log(format!("stopped before {op}: wanted {required}, foreground {class}"));
@@ -59,7 +59,7 @@ fn main() {
                 std::thread::sleep(std::time::Duration::from_secs_f32(rest.parse().unwrap_or(1.0)));
                 Ok(())
             }
-            "rclick" | "click" | "move" => win::mouse(op, rest),
+            "rclick" | "click" | "move" | "back" | "forward" => win::mouse(op, rest),
             "key" => win::chord(rest),
             "down" | "up" => win::key(rest, op == "up"),
             "type" => win::text(rest),
@@ -173,14 +173,21 @@ mod win {
         // SAFETY: plain metrics.
         let (w, h) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
         let (ax, ay) = ((x * 65535) / (w - 1).max(1), (y * 65535) / (h - 1).max(1));
+        // XBUTTON1 is back, XBUTTON2 forward; the button rides in mouseData.
+        let data = match op {
+            "back" => 1,
+            "forward" => 2,
+            _ => 0,
+        };
         let m = |flags: MOUSE_EVENT_FLAGS| INPUT {
             r#type: INPUT_MOUSE,
-            Anonymous: INPUT_0 { mi: MOUSEINPUT { dx: ax, dy: ay, mouseData: 0, dwFlags: flags | MOUSEEVENTF_ABSOLUTE, time: 0, dwExtraInfo: 0 } },
+            Anonymous: INPUT_0 { mi: MOUSEINPUT { dx: ax, dy: ay, mouseData: data, dwFlags: flags | MOUSEEVENTF_ABSOLUTE, time: 0, dwExtraInfo: 0 } },
         };
         let mut v = vec![m(MOUSEEVENTF_MOVE)];
         match op {
             "rclick" => v.extend([m(MOUSEEVENTF_RIGHTDOWN), m(MOUSEEVENTF_RIGHTUP)]),
             "click" => v.extend([m(MOUSEEVENTF_LEFTDOWN), m(MOUSEEVENTF_LEFTUP)]),
+            "back" | "forward" => v.extend([m(MOUSEEVENTF_XDOWN), m(MOUSEEVENTF_XUP)]),
             _ => {}
         }
         send(&v)

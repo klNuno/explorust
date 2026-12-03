@@ -10,6 +10,7 @@ mod embedded;
 mod fullscreen;
 mod jumplist;
 mod log;
+mod media_keys;
 mod menu;
 mod notification_state;
 mod peek;
