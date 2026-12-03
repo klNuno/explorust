@@ -143,6 +143,9 @@ pub struct Scene {
     ink: ID2D1SolidColorBrush,
     logo: Option<ID2D1Bitmap1>,
     logo_small: Option<ID2D1Bitmap1>,
+    text: Text,
+    /// Measured widths of dropdown values in the `ui` format, by label.
+    widths: std::cell::RefCell<std::collections::HashMap<&'static str, f32>>,
 }
 
 const TEXT: Color = rgba(245, 246, 253, 1.0);
@@ -206,6 +209,8 @@ impl Scene {
             logo: load_logo(256),
             logo_small: load_logo(16),
             surface,
+            widths: Default::default(),
+            text,
         })
     }
 
@@ -240,6 +245,24 @@ impl Scene {
                 DWRITE_MEASURING_MODE_NATURAL,
             );
         }
+    }
+
+    /// Width of `value` in the `ui` format (DirectWrite), measured once per label.
+    fn width(&self, value: &'static str) -> f32 {
+        if let Some(&w) = self.widths.borrow().get(value) {
+            return w;
+        }
+        let text: Vec<u16> = value.encode_utf16().collect();
+        // SAFETY: a throwaway layout to measure the string.
+        let w = unsafe {
+            self.text.factory.CreateTextLayout(&text, &self.ui, 4096.0, 64.0).map_or(0.0, |l| {
+                let mut m = DWRITE_TEXT_METRICS::default();
+                let _ = l.GetMetrics(&mut m);
+                m.widthIncludingTrailingWhitespace
+            })
+        };
+        self.widths.borrow_mut().insert(value, w);
+        w
     }
 
     fn icon(&self, name: &str, x: f32, y: f32, color: Color) {

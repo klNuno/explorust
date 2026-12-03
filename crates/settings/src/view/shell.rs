@@ -1,6 +1,7 @@
 //! The Taskbar and Start pages: Windows 11's Personalization rows over Windows' own values.
 
 use super::*;
+use settings::layout;
 use settings::options::{self, Item, Kind, Section, Status};
 
 const HEADER: f32 = 36.0;
@@ -79,7 +80,10 @@ impl Scene {
                 let raw = m.values.get(id as usize).copied().flatten();
                 let control_w = match item.kind {
                     Kind::Toggle => 130.0,
-                    Kind::Choices(_) => 250.0f32.min(width * 0.42),
+                    Kind::Choices(list) => {
+                        let widest = list.iter().map(|c| self.width(if m.fr { c.2 } else { c.1 })).fold(0.0, f32::max);
+                        layout::dropdown_width(widest, layout::CHOICE_PAD, layout::CHOICE_W.min(width * 0.42), width * 0.55)
+                    }
                 };
                 let control = rect(r.right - 16.0 - control_w, y - GAP - ITEM + 15.0, control_w, 32.0);
                 let label_w = control.left - x - 30.0 - if coming { 28.0 } else { 0.0 };
@@ -121,7 +125,7 @@ impl Scene {
                             self.control(m, control, action);
                             hits.push(Hit { action, rect: control, scrolls: true });
                         }
-                        self.text(value_label(item, raw, m.fr), &self.ui, rect(control.left + 10.0, control.top + 7.0, control_w - 40.0, 22.0), dim(TEXT));
+                        self.text(value_label(item, raw, m.fr), &self.ui, rect(control.left + 10.0, control.top + 7.0, control_w - layout::CHOICE_PAD, 22.0), dim(TEXT));
                         self.icon("\u{E70D}", control.right - 26.0, control.top + 8.0, dim(MUTED));
                         if m.menu == Some(id) {
                             anchor = Some((control, id, item, raw));
