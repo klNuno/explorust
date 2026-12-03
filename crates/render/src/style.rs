@@ -16,6 +16,8 @@ const MAX_DOCUMENT: u64 = 1024 * 1024;
 /// Version 2: the opacity of Acrylic and Mica is the extra tint over Windows' own material
 /// (0 = the material untouched). Version 1 meant a grey layer over a legacy blur.
 const VERSION: u64 = 2;
+/// Where a version 1 Acrylic or Mica opacity is kept after the migration.
+const LEGACY_OPACITY: &str = "opacity_v1";
 static SEQUENCE: AtomicU32 = AtomicU32::new(0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -123,8 +125,11 @@ impl Document {
     }
 
     /// A version 1 file (or one with no version, which only version 1 wrote) stored the old
-    /// grey layer's opacity for Acrylic and Mica: those become 0, Windows' own material with no
-    /// extra tint. Other materials keep their opacity. Newer versions are left alone.
+    /// grey layer's opacity for Acrylic and Mica. Its meaning changed, so those opacities are
+    /// reset to 0, Windows' own material with no extra tint; the saved value moves to
+    /// `opacity_v1` in the same entry, where it stays through later saves and can be restored
+    /// ([`Document::legacy_opacity`]). A part with no saved opacity gets no `opacity_v1`. Other
+    /// materials keep their opacity. Newer versions are left alone.
     fn migrate(&mut self) {
         let version = self.0.get("version").map(|v| v.as_u64());
         if !matches!(version, None | Some(Some(1))) {
@@ -137,7 +142,10 @@ impl Document {
                 && tinted
                 && entry.contains_key("opacity")
             {
-                entry.insert("opacity".into(), json!(0));
+                let old = entry.insert("opacity".into(), json!(0));
+                if let Some(old) = old {
+                    entry.insert(LEGACY_OPACITY.into(), old);
+                }
             }
         }
         self.0.insert("version".into(), json!(VERSION));
@@ -159,6 +167,12 @@ impl Document {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "appearance file exceeds 1 MiB"));
         }
         Self::parse(&bytes)
+    }
+
+    /// The opacity a version 1 file stored for this part's Acrylic or Mica before the migration
+    /// reset it to 0 (see [`Document::migrate`]).
+    pub fn legacy_opacity(&self, part: Part) -> Option<u8> {
+        self.0.get(part.key())?.get(LEGACY_OPACITY)?.as_u64().map(|n| n.min(100) as u8)
     }
 
     pub fn get(&self, part: Part) -> Style {
@@ -366,6 +380,45 @@ mod tests {
         assert_eq!(doc.get(Part::Start), Style { material: Material::Acrylic, opacity: 0 });
         assert_eq!(doc.get(Part::Menus), Style { material: Material::Windows, opacity: 72 });
         assert_eq!(doc.0["version"], 2);
+    }
+
+    #[test]
+    fn a_customised_v1_opacity_stays_recoverable_and_an_absent_one_adds_nothing() {
+        let doc = Document::parse(
+            br#"{"version":1,"start":{"material":"acrylic","opacity":58},
+                "files":{"material":"mica"},
+                "menus":{"material":"transparent","opacity":40}}"#,
+        )
+        .unwrap();
+        assert_eq!(doc.get(Part::Start).opacity, 0);
+        assert_eq!(doc.legacy_opacity(Part::Start), Some(58));
+        // No opacity saved: the default applied, nothing to recover.
+        assert_eq!(doc.get(Part::Files), Style { material: Material::Mica, opacity: 0 });
+        assert_eq!(doc.legacy_opacity(Part::Files), None);
+        // Transparent kept its meaning and its value.
+        assert_eq!(doc.legacy_opacity(Part::Menus), None);
+        assert_eq!(doc.get(Part::Menus).opacity, 40);
+    }
+
+    #[test]
+    fn an_unrelated_save_keeps_the_v1_opacity_and_does_not_migrate_twice() {
+        let dir = std::env::temp_dir().join(format!("explorust-style-legacy-{}", std::process::id()));
+        let path = dir.join("style.json");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&path, br#"{"version":1,"start":{"material":"acrylic","opacity":58}}"#).unwrap();
+        let mut doc = Document::load_from(&path).unwrap();
+        doc.set(Part::Taskbar, Style { material: Material::Oled, opacity: 0 });
+        doc.save_to(&path).unwrap();
+        let mut saved = Document::load_from(&path).unwrap();
+        assert_eq!(saved.get(Part::Start), Style { material: Material::Acrylic, opacity: 0 });
+        assert_eq!(saved.legacy_opacity(Part::Start), Some(58));
+        // A tint chosen under version 2 stays, and the old value stays recoverable.
+        saved.set(Part::Start, Style { material: Material::Acrylic, opacity: 20 });
+        saved.save_to(&path).unwrap();
+        let again = Document::load_from(&path).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+        assert_eq!(again.get(Part::Start).opacity, 20);
+        assert_eq!(again.legacy_opacity(Part::Start), Some(58));
     }
 
     #[test]
