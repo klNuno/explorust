@@ -81,7 +81,7 @@ pub struct Plan {
     pub dark: bool,
     /// The accent policy's gradient alpha byte (Transparent), 0 for the other routes.
     pub accent: u8,
-    /// High Contrast's colours: the surface paints them instead of its own ([`recolor`]).
+    /// High Contrast's colours: the surface paints them instead of its own ([`super::roles::Roles`]).
     pub contrast: Option<Contrast>,
 }
 
@@ -152,7 +152,7 @@ pub fn plan(material: Material, opacity: u8, kind: Kind, env: Env) -> Plan {
     let solid = |base| Plan { route: Route::Solid, base, alpha: 1.0, keep_active: false, dark: env.dark, accent: 0, contrast: None };
     if let Some(hc) = env.high_contrast {
         // No material, tint or OLED black: the system window colour, as Windows paints it. `dark`
-        // stays the surface's own recipe, which [`recolor`] maps; DWM's frame follows the palette.
+        // stays the surface's own recipe, which its roles map ([`super::roles::Roles::of`]); DWM's frame follows the palette.
         return Plan { contrast: Some(hc), ..solid(hc.window) };
     }
     match material {
@@ -183,42 +183,33 @@ pub fn plan(material: Material, opacity: u8, kind: Kind, env: Env) -> Plan {
     }
 }
 
-/// Transparent's gradient keeps the RGB each surface always sent (its native tint, COLORREF
-/// order 0x00BBGGRR: the menus' #2C2C2C, the taskbar's theme tint) with the planned alpha. The
-/// other routes keep the theme colour of [`plan`].
-pub fn with_native_rgb(plan: Plan, native: u32) -> Plan {
+/// The RGB a surface gives Transparent's accent gradient, COLORREF order 0x00BBGGRR: one tint
+/// whatever the theme (the menus' #2C2C2C), or one per recipe (the taskbar and toast cards, light
+/// in the light theme), picked from the same plan that picks the surface's ink.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tint {
+    Fixed(u32),
+    Themed { dark: u32, light: u32 },
+}
+
+impl Tint {
+    /// The tint for `plan`'s own recipe ([`Plan::dark`]).
+    pub fn for_plan(self, plan: &Plan) -> u32 {
+        match self {
+            Tint::Fixed(rgb) => rgb,
+            Tint::Themed { dark, light } => if plan.dark { dark } else { light },
+        }
+    }
+}
+
+/// Transparent's gradient keeps the RGB each surface always sent (its native tint) with the
+/// planned alpha, in the theme of the plan. The other routes keep the theme colour of [`plan`].
+pub fn with_native_rgb(plan: Plan, native: Tint) -> Plan {
     if plan.route != Route::AccentClear {
         return plan;
     }
-    Plan { base: ((native & 0xFF) as u8, (native >> 8 & 0xFF) as u8, (native >> 16 & 0xFF) as u8), ..plan }
-}
-
-/// A colour a custom surface draws in its own recipe (`dark`: light ink on a dark fill), as High
-/// Contrast paints it. Straight RGBA in 0..1. A faint overlay (hover, pressed, divider, control
-/// fill: alpha below 0.2) is dropped, since no system colour keeps the text over it legible (a
-/// surface that knows its selection paints the selection pair itself); the system colours stay
-/// as they are; a saturated colour (accent, focus line, selection, close button) is the
-/// highlight; a colour near the recipe's own fill is the window colour; any other (text, dimmed
-/// or disabled text, glyphs, lines) is the window text colour, opaque.
-pub fn recolor(c: [f32; 4], hc: &Contrast, dark: bool) -> [f32; 4] {
-    let [r, g, b, a] = c;
-    let opaque = |(r, g, b): (u8, u8, u8)| [f32::from(r) / 255.0, f32::from(g) / 255.0, f32::from(b) / 255.0, 1.0];
-    let close = |s: (u8, u8, u8)| [(r, s.0), (g, s.1), (b, s.2)].iter().all(|&(c, s)| (c * 255.0 - f32::from(s)).abs() < 0.5);
-    if a <= 0.0 {
-        return c;
-    }
-    if a < 0.2 {
-        return [r, g, b, 0.0];
-    }
-    if let Some(&own) = [hc.window, hc.text, hc.highlight, hc.highlight_text].iter().find(|&&s| close(s)) {
-        return opaque(own);
-    }
-    let (max, min) = (r.max(g).max(b), r.min(g).min(b));
-    if max - min > 0.25 {
-        return opaque(hc.highlight);
-    }
-    let fill = f32::from(theme_base(dark).0) / 255.0;
-    if ((r + g + b) / 3.0 - fill).abs() < 0.3 { opaque(hc.window) } else { opaque(hc.text) }
+    let rgb = native.for_plan(&plan);
+    Plan { base: ((rgb & 0xFF) as u8, (rgb >> 8 & 0xFF) as u8, (rgb >> 16 & 0xFF) as u8), ..plan }
 }
 
 #[cfg(test)]
@@ -318,39 +309,27 @@ mod tests {
     }
 
     #[test]
-    fn high_contrast_recolours_text_fills_and_accents_with_the_system_colours() {
-        let rgb = |c: (u8, u8, u8)| [f32::from(c.0) / 255.0, f32::from(c.1) / 255.0, f32::from(c.2) / 255.0, 1.0];
-        let white = [1.0, 1.0, 1.0, 1.0];
-        let accent = [96.0 / 255.0, 205.0 / 255.0, 1.0, 1.0];
-        let hover = [1.0, 1.0, 1.0, 0.0605];
-        let control = [30.0 / 255.0, 30.0 / 255.0, 30.0 / 255.0, 0.85];
-        let black_text = [0.0, 0.0, 0.0, 0.896];
-        for hc in [DESERT, AQUATIC] {
-            // The dark recipe's white text is the window text, on a light palette too.
-            assert_eq!(recolor(white, &hc, true), rgb(hc.text));
-            assert_eq!(recolor(black_text, &hc, false), rgb(hc.text));
-            assert_eq!(recolor(accent, &hc, true), rgb(hc.highlight));
-            assert_eq!(recolor(control, &hc, true), rgb(hc.window));
-            assert_eq!(recolor(hover, &hc, true)[3], 0.0);
-            // Disabled text (36 %) stays readable.
-            assert_eq!(recolor([1.0, 1.0, 1.0, 0.36], &hc, true), rgb(hc.text));
-            // System colours already resolved stay as they are.
-            for c in [hc.window, hc.text, hc.highlight, hc.highlight_text] {
-                assert_eq!(recolor(rgb(c), &hc, true), rgb(c));
-            }
-            assert_eq!(recolor([0.5, 0.5, 0.5, 0.0], &hc, true)[3], 0.0);
-        }
-    }
-
-    #[test]
     fn transparent_keeps_the_native_rgb_of_each_surface_and_its_planned_alpha() {
         // The menus' native tint 0xE62C2C2C, the light taskbar's 0xFFEEEEEE, Mica's #202020.
         for (native, rgb) in [(0xE62C_2C2Cu32, (0x2C, 0x2C, 0x2C)), (0xFFEE_EEEE, (0xEE, 0xEE, 0xEE)), (0x0011_2233, (0x33, 0x22, 0x11))] {
-            let p = with_native_rgb(plan(Material::Transparent, 100, Kind::Popup, DARK), native);
+            let p = with_native_rgb(plan(Material::Transparent, 100, Kind::Popup, DARK), Tint::Fixed(native));
             assert_eq!((p.route, p.base, p.accent, p.alpha), (Route::AccentClear, rgb, 255, 0.0));
         }
         let acrylic = plan(Material::Acrylic, 58, Kind::Popup, DARK);
-        assert_eq!(with_native_rgb(acrylic, 0xE62C_2C2C), acrylic);
+        assert_eq!(with_native_rgb(acrylic, Tint::Fixed(0xE62C_2C2C)), acrylic);
+    }
+
+    #[test]
+    fn an_open_transparent_toast_takes_its_tint_from_the_plan_that_picks_its_ink() {
+        // One card, created in either theme: its tint is the toast's pair, never a value picked
+        // when it was created.
+        let card = Tint::Themed { dark: 0xE02C_2C2C, light: 0xE0EE_EEEE };
+        let transparent = Style { material: Material::Transparent, opacity: 100 };
+        let light = Env { dark: false, ..DARK };
+        for (env, dark, rgb) in [(DARK, true, (0x2C, 0x2C, 0x2C)), (light, false, (0xEE, 0xEE, 0xEE)), (DARK, true, (0x2C, 0x2C, 0x2C))] {
+            let p = with_native_rgb(resolve(Part::Notifications, transparent, env), card);
+            assert_eq!((p.dark, p.base, p.accent), (dark, rgb, 255), "dark {dark}");
+        }
     }
 
     #[test]

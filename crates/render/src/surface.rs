@@ -142,6 +142,18 @@ impl Surface {
         crate::style::ink(self.hwnd, c)
     }
 
+    /// The window's colour roles, from its own settled plan ([`crate::style::roles`]).
+    pub fn roles(&self) -> crate::style::roles::Roles {
+        crate::style::roles(self.hwnd)
+    }
+
+    /// A brush of a colour already resolved from the window's roles
+    /// ([`crate::style::roles::Roles::role_or`]): drawn as it is, never recoloured again.
+    pub fn resolved_brush(&self, c: [f32; 4]) -> Result<ID2D1SolidColorBrush> {
+        let c = crate::style::color(c);
+        self.swap.check(unsafe { self.ctx.CreateSolidColorBrush(&c, None) })
+    }
+
     /// The base layer of the window's own settled plan ([`crate::style::paint_base`]).
     pub fn paint_base(&self, part: crate::style::Part) {
         crate::style::paint_base(&self.ctx, self.hwnd, part);

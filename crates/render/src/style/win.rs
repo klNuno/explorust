@@ -1,4 +1,6 @@
-use super::material::{self, Contrast, Env, Plan, Route};
+use super::material::{self, Contrast, Env, Plan, Route, Tint};
+use super::publish::Gate;
+use super::roles::Roles;
 use super::settled::{self, Windows};
 use super::{Document, Part, Style, path};
 use crate::{backdrop, rgba};
@@ -31,6 +33,9 @@ pub enum Native {
     Mica,
     /// The surface paints its own default background. The color supplies the optional tint.
     Solid(u32),
+    /// Acrylic with one tint per recipe (the taskbar, toast cards): Transparent's gradient takes
+    /// the one of the plan that also picks the surface's ink ([`Tint::for_plan`]).
+    Themed { dark: u32, light: u32 },
 }
 
 #[derive(Clone, Copy)]
@@ -164,9 +169,21 @@ fn high_contrast() -> Option<Contrast> {
     })
 }
 
+/// Sampling and publication of the environment, one refresh at a time ([`Gate`]).
+static SAMPLING: Gate = Gate::new();
+
 /// Re-reads the environment; on a change every bound window applies its material again.
 fn refresh_env() {
-    let env = read_env();
+    refresh_env_then(|_, _| ());
+}
+
+/// [`refresh_env`], then `then` with the state and the snapshot just published, before any other
+/// refresh: a bind registers its window there, so a later change always reaches it.
+fn refresh_env_then<R>(then: impl FnOnce(&mut State, Env) -> R) -> R {
+    SAMPLING.refresh(read_env, publish_env, |env| then(&mut state().lock().unwrap(), env))
+}
+
+fn publish_env(env: Env) {
     let mut state = state().lock().unwrap();
     if env != state.env {
         state.env = env;
@@ -203,10 +220,11 @@ fn plan_for(part: Part, style: Style, env: Env) -> Plan {
 }
 
 /// The RGB a surface always gave its accent policy (COLORREF order).
-fn native_rgb(native: Native) -> u32 {
+fn native_rgb(native: Native) -> Tint {
     match native {
-        Native::Acrylic(tint) | Native::Solid(tint) => tint & 0x00FF_FFFF,
-        Native::Mica => 0x0020_2020,
+        Native::Acrylic(tint) | Native::Solid(tint) => Tint::Fixed(tint & 0x00FF_FFFF),
+        Native::Themed { dark, light } => Tint::Themed { dark: dark & 0x00FF_FFFF, light: light & 0x00FF_FFFF },
+        Native::Mica => Tint::Fixed(0x0020_2020),
     }
 }
 
@@ -324,13 +342,14 @@ pub fn bind(hwnd: HWND, part: Part, window: WindowStyle) {
 
 pub fn bind_with_repaint(hwnd: HWND, part: Part, window: WindowStyle, repaint: Option<fn(HWND)>) {
     const ID: usize = 0x7374_796C;
-    // A window that hears no broadcast (a message-only owner) may have kept an old state.
-    refresh_env();
+    start_watch();
     // Subclass data belongs to the UI thread, and is released on WM_NCDESTROY.
     unsafe {
         let existing = GetPropW(hwnd, PROPERTY).0.cast::<Binding>();
         if !existing.is_null() {
-            let applied = current_with_env(part);
+            // A window that hears no broadcast (a message-only owner) may have kept an old
+            // state: it applies the snapshot its own refresh published.
+            let applied = refresh_env_then(|state, env| (state.styles[part as usize], env));
             (*existing).window = window;
             (*existing).applied = applied;
             (*existing).repaint = repaint;
@@ -340,7 +359,7 @@ pub fn bind_with_repaint(hwnd: HWND, part: Part, window: WindowStyle, repaint: O
         let mut binding = Box::new(Binding {
             part,
             window,
-            applied: (part.defaults(), read_env()),
+            applied: (part.defaults(), state().lock().unwrap().env),
             repaint,
         });
         let raw = &mut *binding as *mut Binding;
@@ -351,16 +370,15 @@ pub fn bind_with_repaint(hwnd: HWND, part: Part, window: WindowStyle, repaint: O
             let _ = RemovePropW(hwnd, PROPERTY);
             return;
         }
-        {
-            let mut state = state().lock().unwrap();
+        // Registered under the same gate as the refresh: a later change posts to this window.
+        binding.applied = refresh_env_then(|state, env| {
             state.windows.push((hwnd.0 as isize, part));
-            binding.applied = (state.styles[part as usize], state.env);
-        }
+            (state.styles[part as usize], env)
+        });
         let applied = binding.applied;
         let _ = Box::into_raw(binding);
         apply_settled(hwnd, part, window, applied);
     }
-    start_watch();
 }
 
 unsafe extern "system" fn subclass(
@@ -479,23 +497,27 @@ pub fn base_color(hwnd: HWND, part: Part) -> Option<crate::Color> {
     plan_base(&settled(hwnd, part).1)
 }
 
-/// A colour `hwnd` draws in its own recipe, in High Contrast's colours while it is on
-/// ([`material::recolor`]); unchanged otherwise.
-pub fn ink(hwnd: HWND, c: crate::Color) -> crate::Color {
+/// The colour roles `hwnd` draws with, resolved from its own settled plan ([`Roles::of`]). A
+/// window not bound (yet) has its recipe's dark roles.
+pub fn roles(hwnd: HWND) -> Roles {
     let plan = state().lock().unwrap().settled.get(hwnd.0 as isize).map(|e| e.settled());
-    plan_ink(plan.as_ref(), c)
+    plan.as_ref().map_or(Roles::recipe(true), Roles::of)
 }
 
-/// [`ink`] for a plan the caller already resolved.
-pub fn plan_ink(plan: Option<&Plan>, c: crate::Color) -> crate::Color {
-    match plan.and_then(|p| p.contrast.map(|hc| (hc, p))) {
-        Some((hc, p)) => {
-            // `dark`: the recipe the surface's own colours were made for.
-            let [r, g, b, a] = material::recolor([c.r, c.g, c.b, c.a], &hc, p.dark);
-            crate::Color { r, g, b, a }
-        }
-        None => c,
-    }
+/// A colour `hwnd` draws in its own recipe, in its role's High Contrast colour while it is on
+/// ([`Roles::ink`]); unchanged otherwise.
+pub fn ink(hwnd: HWND, c: crate::Color) -> crate::Color {
+    roles_ink(&roles(hwnd), c)
+}
+
+/// [`ink`] with roles the caller already resolved.
+pub fn roles_ink(roles: &Roles, c: crate::Color) -> crate::Color {
+    color(roles.ink([c.r, c.g, c.b, c.a]))
+}
+
+/// A resolved role colour as a brush colour.
+pub fn color([r, g, b, a]: [f32; 4]) -> crate::Color {
+    crate::Color { r, g, b, a }
 }
 
 /// The base layer of a plan the caller already resolved, so a surface paints its backdrop and
