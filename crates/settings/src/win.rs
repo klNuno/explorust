@@ -4,7 +4,6 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 use std::process::Command;
 use windows::Win32::Foundation::*;
-use windows::Win32::Globalization::GetUserDefaultUILanguage;
 use windows::Win32::Graphics::Dwm::{DWMWA_COLOR_DEFAULT, DWMWCP_ROUND};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, EndPaint, GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
@@ -51,7 +50,7 @@ fn with<R>(f: impl FnOnce(&mut Window) -> R) -> Option<R> {
 }
 
 fn french() -> bool {
-    unsafe { GetUserDefaultUILanguage() & 0x3ff == 0x0c }
+    render::lang::ui_language() & 0x3ff == 0x0c
 }
 
 pub fn report_error(detail: &str) {

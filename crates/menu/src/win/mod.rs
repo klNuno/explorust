@@ -22,7 +22,6 @@ use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{IPersistFolder2, SVGIO_ALLVIEW};
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Globalization::GetUserDefaultUILanguage;
 use windows::Win32::System::Ole::IObjectWithSite;
 use windows::Win32::System::Registry::{HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegOpenKeyExW, RegQueryValueExW};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, SetFocus, VK_CONTROL, VK_SHIFT};
@@ -157,8 +156,7 @@ fn log_entries(items: bool, tq: f64, hr: windows_core::HRESULT, entries: &[model
 }
 
 pub(crate) fn more_label() -> &'static str {
-    // SAFETY: plain query of the UI language.
-    model::more_label(unsafe { GetUserDefaultUILanguage() })
+    model::more_label(render::lang::ui_language())
 }
 
 fn background_key(defview: HWND) -> String {

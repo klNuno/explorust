@@ -639,8 +639,7 @@ impl Ui {
         let Some(l) = self.levels.first() else { return };
         let Some(Hit::Top(i)) = l.hover else { return };
         let Some((verb, _)) = l.top.get(i) else { return };
-        // SAFETY: plain query of the UI language.
-        let text = model::top_tip(verb, unsafe { windows::Win32::Globalization::GetUserDefaultUILanguage() });
+        let text = model::top_tip(verb, render::lang::ui_language());
         if text.is_empty() {
             return;
         }

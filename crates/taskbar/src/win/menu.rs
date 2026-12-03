@@ -2,13 +2,11 @@
 
 use super::actions;
 use windows::Win32::Foundation::{HWND, POINT};
-use windows::Win32::Globalization::GetUserDefaultUILanguage;
 
 pub use ::menu::CommandItem as Node;
 
 pub fn french() -> bool {
-    // SAFETY: a plain query.
-    crate::winx::is_french(unsafe { GetUserDefaultUILanguage() })
+    crate::winx::is_french(render::lang::ui_language())
 }
 
 pub fn track(owner: HWND, x: i32, y: i32, nodes: &[Node], centered: bool) -> u32 {
