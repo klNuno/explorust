@@ -347,6 +347,11 @@ impl Tab {
         })
     }
 
+    /// The folder browser and the search results browser, when there is one.
+    pub fn browsers(&self) -> impl Iterator<Item = &Browser> {
+        std::iter::once(&self.host).chain(self.results.as_ref().map(|(_, view)| view))
+    }
+
     pub fn browser(&self) -> &Browser {
         self.results.as_ref().map(|(_, view)| view).unwrap_or(&self.host)
     }

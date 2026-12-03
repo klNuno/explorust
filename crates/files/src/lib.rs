@@ -28,6 +28,8 @@ pub mod history;
 pub mod layout;
 #[cfg(any(test, target_os = "windows"))]
 mod panes;
+#[cfg(any(test, target_os = "windows"))]
+mod pane_backdrop;
 mod scope;
 #[cfg(any(test, target_os = "windows"))]
 mod search_delivery;

@@ -5,14 +5,15 @@
 use std::{collections::HashSet, ffi::c_void};
 use std::sync::{Arc, Mutex};
 use crate::start_folder::StartFolder;
-use windows::Win32::Foundation::{E_ABORT, E_INVALIDARG, HWND, LPARAM, POINTL};
+use windows::Win32::Foundation::{COLORREF, E_ABORT, E_INVALIDARG, HWND, LPARAM, POINTL};
+use windows::Win32::Graphics::Gdi::InvalidateRect;
 use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree, IDataObject};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Ole::{DROPEFFECT_COPY, DROPEFFECT_MOVE, DROPEFFECT_NONE, IDropTarget};
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, REG_DWORD, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::System::SystemServices::{MK_CONTROL, MK_SHIFT, SFGAO_BROWSABLE, SFGAO_FOLDER, SFGAO_LINK};
-use windows::Win32::UI::Controls::SetWindowTheme;
+use windows::Win32::UI::Controls::{CLR_DEFAULT, SetWindowTheme};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -446,6 +447,50 @@ pub fn dark_children(root: HWND) {
     unsafe {
         let _ = EnumChildWindows(Some(root), Some(dark_child), LPARAM(0));
     }
+}
+
+struct PaneWalk {
+    tree: u32,
+    classes: Vec<String>,
+}
+
+unsafe extern "system" fn pane_child(h: HWND, lp: LPARAM) -> BOOL {
+    // SAFETY: `lp` is the walk below, alive for the enumeration.
+    let walk = unsafe { &mut *(lp.0 as *mut PaneWalk) };
+    let mut buf = [0u16; 64];
+    let n = unsafe { GetClassNameW(h, &mut buf) } as usize;
+    let class = String::from_utf16_lossy(&buf[..n]);
+    if class == "SysTreeView32" {
+        // TVM_SETBKCOLOR: the navigation pane's background.
+        unsafe { SendMessageW(h, 0x111D, None, Some(LPARAM(walk.tree as isize))) };
+    }
+    unsafe {
+        let _ = InvalidateRect(Some(h), None, true);
+    }
+    if !walk.classes.contains(&class) {
+        walk.classes.push(class);
+    }
+    true.into()
+}
+
+/// Puts the browser's native panes on the window's backdrop ([`crate::pane_backdrop`]): the
+/// navigation tree and the items view paint `look`'s colours. Returns what it did for the log.
+pub fn pane_backdrop(root: HWND, view: Option<&IShellView>, look: crate::pane_backdrop::PaneLook) -> String {
+    let mut walk = PaneWalk { tree: look.tree, classes: Vec::new() };
+    unsafe {
+        let _ = EnumChildWindows(Some(root), Some(pane_child), LPARAM(&raw mut walk as isize));
+    }
+    let color = look.view.unwrap_or(CLR_DEFAULT as u32);
+    let view = view
+        .map(|v| v.cast::<IVisualProperties>().and_then(|p| unsafe { p.SetColor(VPCF_BACKGROUND, COLORREF(color)) }));
+    format!(
+        "pane backdrop: whole client {}, tree {:06X}, view {:?} {:?}, windows {}",
+        look.whole_client,
+        look.tree,
+        look.view.map(|c| format!("{c:06X}")),
+        view.map(|r| r.map_err(|e| e.code())),
+        walk.classes.join(" ")
+    )
 }
 
 /// The icon of `item` as premultiplied BGRA at `px`.

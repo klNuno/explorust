@@ -14,7 +14,9 @@ use crate::win::shell::{self, Pidl};
 use crate::win::tab::{self, Tab};
 use crate::win::input::{self, BrowserInput};
 use crate::win::{address, breadcrumb, clipboard, log, menus, operations, search, share, shellwindows};
-use render::style::{self, Native, Part, WindowStyle};
+use crate::pane_backdrop::{self, Backdrop, PaneLook};
+use render::style::material::Route;
+use render::style::{self, Material, Native, Part, WindowStyle};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -162,6 +164,30 @@ fn find(hwnd: HWND) -> Option<Rc<FrameSlot>> {
     FRAMES.with(|f| f.borrow().iter().find(|(h, _)| *h == hwnd).map(|(_, r)| r.clone()))
 }
 
+/// The native panes' look for Files' current material and Windows' transparency state.
+fn pane_look() -> PaneLook {
+    let material = style::current(Part::Files).material;
+    let backdrop = match (material, style::plan(Part::Files).route) {
+        (Material::Oled, _) => Backdrop::Oled,
+        (_, Route::Solid) => Backdrop::Solid,
+        (Material::Windows, _) => Backdrop::Windows,
+        _ => Backdrop::SeeThrough,
+    };
+    pane_backdrop::pane_look(backdrop)
+}
+
+/// A style.json or theme change: the frame margins, the native panes and the chrome follow.
+fn restyle(hwnd: HWND) {
+    with(hwnd, |f| {
+        f.extend_frame();
+        f.restyle_panes();
+        f.draw();
+    });
+    unsafe {
+        let _ = RedrawWindow(Some(hwnd), None, None, RDW_ERASE | RDW_INVALIDATE | RDW_ALLCHILDREN);
+    }
+}
+
 /// Runs `f` on the frame of `hwnd` unless it is already in use further up the stack.
 fn with<R>(hwnd: HWND, f: impl FnOnce(&mut Frame) -> R) -> Option<R> {
     find(hwnd)?.with(hwnd, f)
@@ -244,9 +270,9 @@ pub fn create(place: &Pidl, x: i32, y: i32, reload_folder: Arc<Mutex<Option<Stri
         let k = scale(hwnd);
         let on: i32 = 1;
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &on as *const _ as _, 4);
-        style::bind(hwnd, Part::Files, WindowStyle {
+        style::bind_with_repaint(hwnd, Part::Files, WindowStyle {
             native: Native::Mica, border: DWMWA_COLOR_DEFAULT, corner: DWMWCP_DEFAULT, popup: false,
-        });
+        }, Some(restyle));
         shell::allow_dark(hwnd);
         let rc = client(hwnd);
         let chrome_height = (L::CHROME_H * k).ceil() as u32;
@@ -534,8 +560,11 @@ impl Frame {
     }
 
     fn extend_frame(&self) {
-        let m = MARGINS {
-            cxLeftWidth: 0, cxRightWidth: 0, cyTopHeight: self.chrome_px(), cyBottomHeight: 0
+        // See-through materials extend over the panes too: one backdrop across the window.
+        let m = if pane_look().whole_client {
+            MARGINS { cxLeftWidth: -1, cxRightWidth: -1, cyTopHeight: -1, cyBottomHeight: -1 }
+        } else {
+            MARGINS { cxLeftWidth: 0, cxRightWidth: 0, cyTopHeight: self.chrome_px(), cyBottomHeight: 0 }
         };
         unsafe {
             let _ = DwmExtendFrameIntoClientArea(self.hwnd, &m);
@@ -755,7 +784,7 @@ impl Frame {
                 1 => t.and_then(Tab::shell_view).as_ref().and_then(shell::single_selection),
                 _ => None,
             };
-            if let Err(error) = pane.draw(detail_item.as_ref(), selected, self.s) {
+            if let Err(error) = pane.draw(detail_item.as_ref(), selected, self.s, pane_look().whole_client) {
                 log::line(&format!("details draw failed: {error}"));
             }
         }
@@ -1604,10 +1633,21 @@ impl Frame {
         Some(place)
     }
 
+    /// Native panes of every tab on the window's backdrop, after a style or theme change.
+    fn restyle_panes(&self) {
+        let look = pane_look();
+        for browser in self.tabs.iter().flat_map(Tab::browsers) {
+            if let Some(root) = browser.window() {
+                shell::pane_backdrop(root, browser.shell_view().as_ref(), look);
+            }
+        }
+    }
+
     fn view_created(&mut self, id: usize) {
         let Some((tab, browser)) = self.tabs.iter().find_map(|tab| Some((tab, tab.source(id)?))) else { return };
         if let Some(root) = browser.window() {
             shell::dark_children(root);
+            log::line(&shell::pane_backdrop(root, browser.shell_view().as_ref(), pane_look()));
             if self.parked && tab.id == self.tabs[self.active].id {
                 self.initial_view_themed = true;
             }
