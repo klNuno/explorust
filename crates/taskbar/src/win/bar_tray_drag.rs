@@ -115,20 +115,25 @@ impl Bar {
             );
             movement.temporary_flyout |= self.side.flyout.is_some();
         }
-        let in_flyout = self.side.flyout.as_ref().and_then(|f| {
+        let flyout_rect = self.side.flyout.as_ref().and_then(|f| {
             let mut r = RECT::default();
-            if unsafe { GetWindowRect(f.popup.hwnd, &mut r) }.is_err() || !in_rect(point, r) {
-                return None;
-            }
+            unsafe { GetWindowRect(f.popup.hwnd, &mut r) }.is_ok().then_some(r)
+        });
+        let in_flyout = self.side.flyout.as_ref().zip(flyout_rect).filter(|(_, r)| in_rect(point, *r)).map(|(f, r)| {
             let k = f.popup.scale;
             let slots = f.icons.len() + usize::from(from == Area::Bar);
-            Some(tray_drop::flyout_slot(slots, (point.x - r.left) as f32 / k, (point.y - r.top) as f32 / k))
+            tray_drop::flyout_slot(slots, (point.x - r.left) as f32 / k, (point.y - r.top) as f32 / k)
         });
-        let bar_hit = match hit {
+        let exact = match hit {
             Some(Hit::Icon(slot)) => Some(BarHit::Icon(slot)),
             Some(Hit::Chevron) => Some(BarHit::Chevron),
             _ => None,
         };
+        // Below the flyout, between icons or left of the chevron: the nearest slot.
+        let l = &self.side.layout;
+        let zone_left = flyout_rect.map_or(l.left(), |r| ((r.left - rect.left) as f32 / scale).min(l.left()));
+        let on_bar = (0.0..BAR_H).contains(&y);
+        let bar_hit = if on_bar { tray_drop::bar_hit(from, exact, x, &l.icons, (zone_left, l.quick.0)) } else { exact };
         let overflow_len = self.side.flyout.as_ref().map_or(self.side.tray.overflow().len(), |f| f.icons.len());
         movement.target = tray_drop::target(from, bar_hit, in_flyout, overflow_len);
         if let Some(Drop { area: Area::Bar, slot }) = movement.target {
@@ -136,10 +141,11 @@ impl Bar {
                 self.side.layout.quick.0 - TRAY_SLOT,
                 self.side.layout.quick.0,
             ));
-            movement.x = if hit == Some(Hit::Chevron) {
-                (left + right) / 2.0
-            } else {
+            // On an icon the dragged one follows the pointer; elsewhere it shows at its slot.
+            movement.x = if matches!(hit, Some(Hit::Icon(_))) {
                 x
+            } else {
+                (left + right) / 2.0
             };
         }
         let cells = match movement.target {
@@ -170,6 +176,9 @@ impl Bar {
             return;
         };
         if movement.active {
+            if movement.target.is_none() {
+                super::log::line(&format!("tray drag dropped at {},{} with no target", point.x, point.y));
+            }
             if let Some(i) = self.tray_registration(movement.from)
                 && let Some(to) = movement.target
             {

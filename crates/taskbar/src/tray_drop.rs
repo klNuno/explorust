@@ -40,6 +40,18 @@ pub fn flyout_slot(slots: usize, x: f32, y: f32) -> usize {
     (row * FLYOUT_COLS + col).min(slots.saturating_sub(1))
 }
 
+/// What an overflow icon is over on the bar, in bar DIPs. `exact` is the bar's own hit test
+/// (an icon slot or the chevron). The flyout sits centered above the chevron, so a drag straight
+/// down from its left columns lands on the bar left of the chevron, between icons or past the
+/// last one: anywhere in `zone` (from the flyout's left edge to the quick settings) takes the
+/// nearest slot among the promoted `icons`, like Windows. A bar icon keeps the exact hit only.
+pub fn bar_hit(from: Area, exact: Option<BarHit>, x: f32, icons: &[(f32, f32)], zone: (f32, f32)) -> Option<BarHit> {
+    if exact.is_some() || from == Area::Bar || !(zone.0..zone.1).contains(&x) {
+        return exact;
+    }
+    Some(BarHit::Icon(icons.iter().filter(|r| (r.0 + r.1) / 2.0 < x).count()))
+}
+
 /// Where the dragged icon would land. `in_flyout` is the flyout slot under the pointer, when the
 /// pointer is over the open flyout; `bar` what it is over on the bar.
 pub fn target(from: Area, bar: Option<BarHit>, in_flyout: Option<usize>, overflow_len: usize) -> Option<Drop> {
@@ -170,5 +182,36 @@ mod tests {
         assert_eq!(preview(&[1, 2, 3, 4], 4, 0), vec![4, 1, 2, 3]);
         // An icon from the bar is not in the flyout's cells: nothing moves.
         assert_eq!(preview(&[1, 2, 3], 9, 0), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn the_owner_flyout_cells_at_100_percent() {
+        // 15 icons, 3 full rows of 5: every cell is reachable, the last one included.
+        assert_eq!(crate::right::flyout_hit(15, 12.0 + 40.0 * 4.5, 12.0 + 40.0 * 2.5), Some(14));
+        assert_eq!(flyout_slot(15, 12.0 + 40.0 * 2.5, 12.0 + 40.0 * 2.5), 12);
+        assert_eq!(flyout_slot(15, 223.0, 143.0), 14);
+    }
+
+    #[test]
+    fn an_overflow_icon_dropped_below_the_flyout_takes_the_nearest_bar_slot() {
+        // A bar at 100 % scale, 2560 px wide: 15 hidden icons in a 224x144 flyout at x 2090,
+        // the chevron at 2186..2218, 6 promoted icons from 2218 to 2410, quick settings at 2410.
+        let icons: Vec<(f32, f32)> = (0..6).map(|i| (2218.0 + 32.0 * i as f32, 2250.0 + 32.0 * i as f32)).collect();
+        let zone = (2090.0, 2410.0);
+        // Straight down from the flyout's first two columns (x 2102..2182): left of the chevron.
+        assert_eq!(bar_hit(O, None, 2120.0, &icons, zone), Some(BarHit::Icon(0)));
+        assert_eq!(bar_hit(O, None, 2170.0, &icons, zone), Some(BarHit::Icon(0)));
+        // The bar's own hit wins.
+        assert_eq!(bar_hit(O, Some(BarHit::Chevron), 2200.0, &icons, zone), Some(BarHit::Chevron));
+        assert_eq!(bar_hit(O, Some(BarHit::Icon(3)), 2330.0, &icons, zone), Some(BarHit::Icon(3)));
+        // Outside the zone (the task buttons, the clock): no drop.
+        assert_eq!(bar_hit(O, None, 1500.0, &icons, zone), None);
+        assert_eq!(bar_hit(O, None, 2500.0, &icons, zone), None);
+        // A bar icon is not promoted by the zone: a miss stays a miss.
+        assert_eq!(bar_hit(B, None, 2120.0, &icons, zone), None);
+        // No promoted icon yet: the first slot.
+        assert_eq!(bar_hit(O, None, 2300.0, &[], (2200.0, 2410.0)), Some(BarHit::Icon(0)));
+        // Then the whole path: the drop promotes the icon at bar slot 0.
+        assert_eq!(target(O, bar_hit(O, None, 2120.0, &icons, zone), None, 15), Some(Drop { area: B, slot: 0 }));
     }
 }
