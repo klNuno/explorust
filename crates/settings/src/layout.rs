@@ -107,6 +107,21 @@ pub fn option_row(row_w: f32, coming: bool, control: Control, label_h: impl Fn(f
     OptionRow { height: top + ch + 12.0, stacked: true, label_w, label_h: lh, control: (LABEL_X, top, cw, ch), list_w }
 }
 
+/// The header of a section of an option page, the gap under each row, the gap after a section.
+pub const SECTION_HEADER: f32 = 36.0;
+pub const ROW_GAP: f32 = 4.0;
+pub const SECTION_GAP: f32 = 22.0;
+
+/// Height of an option page whose sections hold rows of these heights, as it is drawn.
+pub fn page_height<S: IntoIterator<Item = f32>>(sections: impl IntoIterator<Item = S>) -> f32 {
+    sections.into_iter().map(|rows| SECTION_HEADER + rows.into_iter().map(|h| h + ROW_GAP).sum::<f32>() + SECTION_GAP).sum()
+}
+
+/// `scroll` kept inside a page `content` DIPs tall seen through `view` DIPs.
+pub fn clamp_scroll(scroll: f32, content: f32, view: f32) -> f32 {
+    scroll.min(content - view).max(0.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -211,5 +226,37 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn widening_while_scrolled_to_the_bottom_keeps_the_page_inside_its_new_end() {
+        use crate::options::{self, Kind, Status};
+        // The French Taskbar page with the longest multi-display value shown: some rows stack in
+        // the 548 DIP row of the minimum window and go back inline at 700.
+        let rows = |row_w: f32| -> Vec<Vec<f32>> {
+            options::TASKBAR.iter().map(|section| section.items.iter().map(|item| {
+                let (control, n) = match item.kind {
+                    Kind::Toggle => (Control::Toggle, 10),
+                    Kind::Choices(list) => {
+                        let v = list.iter().map(|c| c.2.chars().count()).max().unwrap_or(0);
+                        let widest = v as f32 * 6.6;
+                        (Control::Choice { shown: widest, widest }, v)
+                    }
+                };
+                option_row(row_w, item.status == Status::Coming, control, wrapped(item.fr.chars().count()), wrapped(n)).height
+            }).collect()).collect()
+        };
+        let view = 720.0 - 32.0 - 120.0 - 38.0;
+        let narrow = page_height(rows(548.0));
+        let wide = page_height(rows(700.0));
+        assert!(wide < narrow, "widening did not shorten the page: {narrow} then {wide}");
+        // Scrolled to the bottom of the narrow page, then widened.
+        let bottom = narrow - view;
+        let after = clamp_scroll(bottom, wide, view);
+        assert!(after <= (wide - view).max(0.0), "the page stays scrolled {} DIPs past its new end", after - (wide - view).max(0.0));
+        assert_eq!(after, (wide - view).max(0.0));
+        assert_eq!(clamp_scroll(f32::MAX, narrow, view), bottom);
+        assert_eq!(clamp_scroll(-5.0, wide, view), 0.0);
+        assert_eq!(page_height([[62.0, 62.0]]), 36.0 + 66.0 * 2.0 + 22.0);
     }
 }

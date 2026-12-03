@@ -4,10 +4,10 @@ use super::*;
 use settings::layout;
 use settings::options::{self, Item, Kind, Section, Status};
 
-const HEADER: f32 = 36.0;
+const HEADER: f32 = layout::SECTION_HEADER;
 const ITEM: f32 = layout::ROW_H;
-const GAP: f32 = 4.0;
-const SECTION_GAP: f32 = 22.0;
+const GAP: f32 = layout::ROW_GAP;
+const SECTION_GAP: f32 = layout::SECTION_GAP;
 const PICK: f32 = 34.0;
 
 /// Every option of both pages, Taskbar then Start; `Action::Option(i)` indexes this list.
@@ -26,8 +26,8 @@ fn sections(page: Page) -> (&'static [Section], usize) {
     }
 }
 
-/// Height of the scrolling rows of an option page at the design row height; a drawn page
-/// measures its own (`Scene::max_scroll`).
+/// Height of the scrolling rows of an option page at the design row height; the window measures
+/// its rows at the current width (`Scene::option_rows`).
 pub fn content(page: Page) -> f32 {
     let (list, _) = sections(page);
     list.iter().map(|s| HEADER + s.items.len() as f32 * (ITEM + GAP) + SECTION_GAP).sum()
@@ -50,6 +50,37 @@ fn value_label(item: &Item, raw: Option<u32>, fr: bool) -> &'static str {
 }
 
 impl Scene {
+    /// The rows of the option page `m.page` laid out `width` DIPs wide, section by section, with
+    /// each item's label, value and control: the one layout the scroll range, the draw and the
+    /// hits use.
+    pub(super) fn option_rows(&self, m: &Model, width: f32) -> Vec<Vec<layout::OptionRow>> {
+        let (list, first) = sections(m.page);
+        let mut index = first;
+        list.iter()
+            .map(|section| {
+                section
+                    .items
+                    .iter()
+                    .map(|item| {
+                        let raw = m.values.get(index).copied().flatten();
+                        index += 1;
+                        let label = tr(m.fr, item.en, item.fr);
+                        let value = value_label(item, raw, m.fr);
+                        let control = match item.kind {
+                            Kind::Toggle => layout::Control::Toggle,
+                            Kind::Choices(list) => layout::Control::Choice {
+                                shown: self.width(value),
+                                widest: list.iter().map(|c| self.width(if m.fr { c.2 } else { c.1 })).fold(0.0, f32::max),
+                            },
+                        };
+                        let coming = item.status == Status::Coming;
+                        layout::option_row(width, coming, control, |w| self.wrapped_height(label, w), |w| self.wrapped_height(value, w))
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
     pub(super) fn options_page(&self, m: &Model, x: f32, width: f32, h: f32, hits: &mut Vec<Hit>) {
         let intro = if m.page == Page::Start {
             tr(m.fr, "Recent apps and items, folders", "Applications et éléments récents, dossiers")
@@ -66,26 +97,19 @@ impl Scene {
                 D2D1_ANTIALIAS_MODE_ALIASED,
             )
         };
+        let rows = self.option_rows(m, width);
         let mut y = TOP - m.scroll;
         let mut index = first;
-        for section in list {
+        for (section, rows) in list.iter().zip(&rows) {
             self.text(tr(m.fr, section.en, section.fr), &self.strong, rect(x, y + 6.0, width, 26.0), TEXT);
             y += HEADER;
-            for item in section.items {
+            for (item, &row) in section.items.iter().zip(rows) {
                 let id = index as u8;
                 index += 1;
                 let coming = item.status == Status::Coming;
                 let raw = m.values.get(id as usize).copied().flatten();
                 let label = tr(m.fr, item.en, item.fr);
                 let value = value_label(item, raw, m.fr);
-                let control = match item.kind {
-                    Kind::Toggle => layout::Control::Toggle,
-                    Kind::Choices(list) => layout::Control::Choice {
-                        shown: self.width(value),
-                        widest: list.iter().map(|c| self.width(if m.fr { c.2 } else { c.1 })).fold(0.0, f32::max),
-                    },
-                };
-                let row = layout::option_row(width, coming, control, |w| self.wrapped_height(label, w), |w| self.wrapped_height(value, w));
                 let r = rect(x, y, width, row.height);
                 y += row.height + GAP;
                 self.box_(r, 6.0, CARD, Some(BORDER));
@@ -145,7 +169,6 @@ impl Scene {
             y += SECTION_GAP;
         }
         unsafe { self.surface.ctx.PopAxisAlignedClip() };
-        self.content.set(Some((m.page, y + m.scroll - TOP)));
         if let Some((r, w, id, item, raw, stacked)) = anchor {
             self.choices(m, r, w, id, item, raw, stacked, h, hits);
         }

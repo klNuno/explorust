@@ -148,8 +148,6 @@ pub struct Scene {
     widths: std::cell::RefCell<std::collections::HashMap<&'static str, f32>>,
     /// Wrapped heights in the `wrap` format, by label and width.
     heights: std::cell::RefCell<std::collections::HashMap<(&'static str, u32), f32>>,
-    /// Content height of the option page drawn last, rows grown for long labels included.
-    content: std::cell::Cell<Option<(Page, f32)>>,
 }
 
 const TEXT: Color = rgba(245, 246, 253, 1.0);
@@ -168,6 +166,15 @@ fn rect(x: f32, y: f32, w: f32, h: f32) -> D2D_RECT_F {
         right: x + w,
         bottom: y + h,
     }
+}
+
+fn sidebar(w: f32) -> f32 {
+    if w < 865.0 { 196.0 } else { 218.0 }
+}
+
+/// Width of the page column of a window `w` DIPs wide.
+fn content_width(w: f32) -> f32 {
+    (w - 28.0 - (sidebar(w) + 28.0)).max(1.0)
 }
 
 pub fn max_scroll(page: Page, height: f32) -> f32 {
@@ -215,7 +222,6 @@ impl Scene {
             surface,
             widths: Default::default(),
             heights: Default::default(),
-            content: Default::default(),
             text,
         })
     }
@@ -290,11 +296,17 @@ impl Scene {
         h
     }
 
-    /// The scroll range of `page` in a window `height` DIPs tall.
-    pub fn max_scroll(&self, page: Page, height: f32) -> f32 {
-        match self.content.get() {
-            Some((p, content)) if p == page => (TOP + content + FOOTER - height).max(0.0),
-            _ => max_scroll(page, height),
+    /// `m.scroll` kept inside the page as it is laid out in a window `w` by `h` DIPs now, so a
+    /// resize or a reload that shortens the page never leaves it scrolled past its end.
+    pub fn clamp_scroll(&self, m: &Model, w: f32, h: f32) -> f32 {
+        let view = h - TOP - FOOTER;
+        match m.page {
+            Page::Taskbar | Page::Start => {
+                let rows = self.option_rows(m, content_width(w));
+                let content = settings::layout::page_height(rows.iter().map(|s| s.iter().map(|r| r.height)));
+                settings::layout::clamp_scroll(m.scroll, content, view)
+            }
+            page => m.scroll.clamp(0.0, max_scroll(page, h)),
         }
     }
 
@@ -365,10 +377,9 @@ impl Scene {
     }
 
     pub fn draw(&self, m: &Model, w: f32, h: f32) -> Result<Vec<Hit>> {
-        let side = if w < 865.0 { 196.0 } else { 218.0 };
+        let side = sidebar(w);
         let left = side + 28.0;
-        let right = w - 28.0;
-        let width = (right - left).max(1.0);
+        let width = content_width(w);
         let mut hits = Vec::new();
         self.surface.begin();
         self.box_(rect(0.0, 0.0, w, h), 0.0, rgba(19, 23, 36, 0.90), None);
