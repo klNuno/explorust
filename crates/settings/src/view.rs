@@ -376,12 +376,18 @@ impl Scene {
         }
     }
 
-    pub fn draw(&self, m: &Model, w: f32, h: f32) -> Result<Vec<Hit>> {
+    /// `base`: the opaque fill under the layers when no material is drawn under the window
+    /// ([`settings::backdrop::fill`]).
+    pub fn draw(&self, m: &Model, w: f32, h: f32, base: Option<[f32; 4]>) -> Result<Vec<Hit>> {
         let side = sidebar(w);
         let left = side + 28.0;
         let width = content_width(w);
         let mut hits = Vec::new();
         self.surface.begin();
+        if let Some([r, g, b, a]) = base {
+            // SAFETY: between begin and end on the surface's own context.
+            unsafe { self.surface.ctx.Clear(Some(&Color { r, g, b, a })) };
+        }
         self.box_(rect(0.0, 0.0, w, h), 0.0, rgba(19, 23, 36, 0.90), None);
         self.box_(rect(0.0, 0.0, side, h), 0.0, SIDEBAR, None);
         self.box_(

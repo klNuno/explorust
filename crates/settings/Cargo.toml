@@ -11,8 +11,10 @@ path = "src/lib.rs"
 name = "explorust-settings"
 path = "src/main.rs"
 
-[target.'cfg(windows)'.dependencies]
+[dependencies]
 render = { path = "../render" }
+
+[target.'cfg(windows)'.dependencies]
 shelldata = { path = "../shelldata" }
 windows-core.workspace = true
 windows = { workspace = true, features = [
