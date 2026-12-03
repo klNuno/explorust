@@ -33,7 +33,11 @@ pub mod theme;
 pub mod thumbbar;
 pub mod thumbs;
 pub mod tray;
+pub mod tray_commit;
+pub mod tray_drag_flyout;
 pub mod tray_drop;
+pub mod tray_edge;
+pub mod tray_key;
 pub mod tray_order;
 pub mod tray_rect;
 #[cfg(any(windows, test))]

@@ -638,7 +638,7 @@ impl Bar {
 
     fn row(&self) -> Row {
         let width = self.scene.as_ref().map_or(1280.0, |s| s.width);
-        let limit = self.embedded.limit(self.side.layout.left(), self.scale());
+        let limit = self.embedded.limit(self.tray_left(), self.scale());
         Row::new(width, self.groups.len() + 1, self.settings.align_left, limit)
     }
 
@@ -896,7 +896,9 @@ impl Bar {
         let Some(scene) = self.scene.as_mut() else { return };
         let cw = scene.clock_width(&self.clock);
         self.side.relayout(scene.width, scene.width - G::CLOCK_RIGHT, cw);
-        self.embedded.place_tray(self.hwnd, self.side.layout.left(), scene.scale);
+        let left = self.tray_left();
+        let Some(scene) = self.scene.as_mut() else { return };
+        self.embedded.place_tray(self.hwnd, left, scene.scale);
         let all = self.side.all_hicons();
         let px = scene.tray_px();
         for h in self.side.visible_hicons() {
@@ -2043,7 +2045,7 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             LRESULT(0)
         }),
         WM_APP_EMBEDDED => with_bar(|b| {
-            let left = b.side.layout.left();
+            let left = b.tray_left();
             let scale = b.scale();
             let before = b.embedded.limit(left, scale);
             b.embedded.refresh(hwnd);

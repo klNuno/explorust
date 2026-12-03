@@ -2,7 +2,9 @@ use super::{Bar, Ctx, Effect, LPARAM, drag};
 use crate::geom::BAR_H;
 use crate::right::{Hit, TRAY_SLOT};
 use crate::tray::{self, Event};
-use crate::tray_drop::{self, Area, BarHit, Drop};
+use crate::right::Layout;
+use crate::tray_drag_flyout::{self, Flyout, Step};
+use crate::tray_drop::{self, Area, BarHit, BarPreview, Drop};
 use crate::win::{context, scene::TrayDragView, tray_settings::Registration};
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
@@ -20,6 +22,8 @@ pub(super) struct TrayDrag {
     start: POINT,
     active: bool,
     temporary_flyout: bool,
+    /// The flyout at the press, put back when the drag is cancelled.
+    flyout_before: Flyout,
     target: Option<Drop>,
     last: POINT,
     /// The pointer's bar x while it drags a bar icon over the bar's icons.
@@ -47,6 +51,7 @@ impl Bar {
             start,
             active: false,
             temporary_flyout: false,
+            flyout_before: self.flyout_state(),
             target: None,
             last: start,
             x: None,
@@ -73,7 +78,7 @@ impl Bar {
             return;
         };
         let Some(i) = self.tray_registration(movement.from) else {
-            self.end_tray_drag(movement);
+            self.end_tray_drag(movement, true);
             return;
         };
         if !movement.active
@@ -97,35 +102,17 @@ impl Bar {
         let y = (point.y - rect.top) as f32 / scale;
         let l = &self.side.layout;
         let hit = (0.0..BAR_H).contains(&y).then(|| l.hit(x, y)).flatten();
-        // A flyout opened before the drag has no cell for a bar icon: the hover reopens it with one.
-        if is_visible && self.side.flyout.as_ref().is_some_and(|f| f.room == 0) {
-            self.side.close_flyout();
-        }
         // Windows opens the flyout when a bar icon is dragged over the chevron or just above the
-        // notification area, so it can be dropped among the hidden icons.
-        let l = &self.side.layout;
-        if is_visible
-            && self.side.flyout.is_none()
-            && (hit == Some(Hit::Chevron)
-                || ((-75.0..0.0).contains(&y) && (l.left() - TRAY_SLOT..l.quick.0).contains(&x)))
-        {
-            let (hwnd, monitor, scale) = self.ctx();
-            let _ = self.side.open_flyout(
-                &Ctx {
-                    hwnd,
-                    monitor,
-                    scale,
-                    theme: &self.theme,
-                },
-                false,
-                1,
-            );
+        // notification area, so it can be dropped among the hidden icons. A flyout open before the
+        // drag stays as it is until the icon enters it, then opens a cell for it.
+        let entering = hit == Some(Hit::Chevron)
+            || ((-75.0..0.0).contains(&y) && (l.left() - TRAY_SLOT..l.quick.0).contains(&x))
+            || self.flyout_rect().is_some_and(|r| in_rect(point, r));
+        if let Step::Open { room } = tray_drag_flyout::during(is_visible, self.flyout_state(), entering) {
+            self.reopen_flyout(room);
             movement.temporary_flyout |= self.side.flyout.is_some();
         }
-        let flyout_rect = self.side.flyout.as_ref().and_then(|f| {
-            let mut r = RECT::default();
-            unsafe { GetWindowRect(f.popup.hwnd, &mut r) }.is_ok().then_some(r)
-        });
+        let flyout_rect = self.flyout_rect();
         let in_flyout = self.side.flyout.as_ref().zip(flyout_rect).filter(|(_, r)| in_rect(point, *r)).map(|(f, r)| {
             let k = f.popup.scale;
             let slots = f.icons.len() + usize::from(from == Area::Bar);
@@ -176,6 +163,8 @@ impl Bar {
         if movement.active {
             if movement.target.is_none() {
                 super::log::line(&format!("tray drag dropped at {},{} with no target", point.x, point.y));
+                self.end_tray_drag(movement, true);
+                return;
             }
             if let Some(i) = self.tray_registration(movement.from)
                 && let Some(to) = movement.target
@@ -196,7 +185,7 @@ impl Bar {
         } else {
             self.tray_click(&movement, point);
         }
-        self.end_tray_drag(movement);
+        self.end_tray_drag(movement, false);
     }
 
     fn tray_click(&mut self, press: &TrayDrag, point: POINT) {
@@ -242,19 +231,49 @@ impl Bar {
         }
     }
 
-    fn end_tray_drag(&mut self, press: TrayDrag) {
+    /// Ends the drag; a `cancelled` one puts the flyout back as it was at the press.
+    fn end_tray_drag(&mut self, press: TrayDrag, cancelled: bool) {
         self.side.pressed = None;
         self.side.preview_flyout(None, &self.theme);
-        if press.temporary_flyout {
-            self.side.close_flyout();
+        let step = if cancelled {
+            tray_drag_flyout::cancelled(press.flyout_before, self.flyout_state())
+        } else if press.temporary_flyout && press.flyout_before == Flyout::Closed {
+            Step::Close
+        } else {
+            Step::Keep
+        };
+        match step {
+            Step::Keep => {}
+            Step::Close => self.side.close_flyout(),
+            Step::Open { room } => self.reopen_flyout(room),
         }
         self.effects.push(Effect::Capture(false));
         self.paint();
     }
 
+    fn flyout_state(&self) -> Flyout {
+        self.side.flyout.as_ref().map_or(Flyout::Closed, |f| Flyout::Open { room: f.room > 0 })
+    }
+
+    fn flyout_rect(&self) -> Option<RECT> {
+        self.side.flyout.as_ref().and_then(|f| {
+            let mut r = RECT::default();
+            unsafe { GetWindowRect(f.popup.hwnd, &mut r) }.is_ok().then_some(r)
+        })
+    }
+
+    /// Opens the flyout without taking the focus, with `room` empty cells, closing the open one
+    /// first.
+    fn reopen_flyout(&mut self, room: usize) {
+        self.side.close_flyout();
+        let (hwnd, monitor, scale) = self.ctx();
+        let _ = self.side.open_flyout(&Ctx { hwnd, monitor, scale, theme: &self.theme }, false, room);
+    }
+
     pub(super) fn cancel_drag(&mut self) -> bool {
         if let Some(press) = self.tray_drag.take() {
-            self.end_tray_drag(press);
+            let cancelled = press.active;
+            self.end_tray_drag(press, cancelled);
             return true;
         }
         self.center_cancel()
@@ -320,13 +339,8 @@ impl Bar {
     /// The bar during a drag onto it, from the drop's own orders (`tray_drop::bar_preview`): the
     /// incumbents in the slots the drop leaves them, a gap at the drop slot.
     pub(super) fn tray_visual(&self) -> Option<TrayDragView> {
-        let drag = self.tray_drag.as_ref().filter(|d| d.active)?;
-        let Some(Drop { area: Area::Bar, slot: to }) = drag.target else {
-            return None;
-        };
-        let i = self.tray_registration(drag.from)?;
-        let p = tray_drop::bar_preview(&self.side.tray.visible(), &self.side.tray.overflow(), i, to);
-        let l = self.side.layout_for(p.icons, p.chevron);
+        let drag = self.tray_drag.as_ref()?;
+        let (i, p, l) = self.tray_preview()?;
         let gap = l.icons.get(p.dragged).copied().unwrap_or((l.quick.0 - TRAY_SLOT, l.quick.0));
         Some(TrayDragView {
             slots: p.slots.iter().map(|s| s.and_then(|k| l.icons.get(k).copied())).collect(),
@@ -334,6 +348,28 @@ impl Bar {
             x: drag.x.unwrap_or((gap.0 + gap.1) / 2.0),
             icon: self.side.tray.tray.icons[i].hicon,
         })
+    }
+}
+
+impl Bar {
+    /// The bar a drag onto it would leave: the dragged icon, the drop's orders
+    /// (`tray_drop::bar_preview`) and the right side laid out for them.
+    fn tray_preview(&self) -> Option<(usize, BarPreview, Layout)> {
+        let drag = self.tray_drag.as_ref().filter(|d| d.active)?;
+        let Some(Drop { area: Area::Bar, slot: to }) = drag.target else {
+            return None;
+        };
+        let i = self.tray_registration(drag.from)?;
+        let p = tray_drop::bar_preview(&self.side.tray.visible(), &self.side.tray.overflow(), i, to);
+        let l = self.side.layout_for(p.icons, p.chevron);
+        Some((i, p, l))
+    }
+
+    /// The notification area's left edge as drawn, the drop preview's during a drag onto the
+    /// bar: the task row and the embedded tray window stay clear of it (`tray_edge`).
+    pub(super) fn tray_left(&self) -> f32 {
+        let preview = self.tray_preview().map(|(_, _, l)| l);
+        crate::tray_edge::reserved_left(&self.side.layout, preview.as_ref())
     }
 }
 

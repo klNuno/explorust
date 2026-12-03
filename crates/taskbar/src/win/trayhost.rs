@@ -4,6 +4,7 @@
 
 use super::log;
 use super::tray_settings::Settings;
+use crate::tray_commit::Outcome;
 use crate::tray_drop::{self, Drop};
 use crate::tray::{self, Change, Event, Icon, Notify, Tray};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
@@ -57,28 +58,23 @@ impl TrayHost {
     }
 
     /// Drops icon `from` at `to`: reorders the bar or the flyout, and promotes or demotes it when
-    /// it changes area, in the user's `NotifyIconSettings` like Explorer. A drop whose order could
-    /// not be stored is undone, its promotion included, and the error returned.
+    /// it changes area, in the user's `NotifyIconSettings` like Explorer. The orders and the
+    /// promotion are stored together (`tray_commit`): a drop that could not be stored is undone
+    /// and the error returned; the icon's promotion here always follows the registry.
     pub fn relocate(&mut self, from: usize, to: Drop) -> Result<(), String> {
         let (visible, overflow) = (self.visible(), self.overflow());
         let (visible, overflow, promoted) = tray_drop::apply(&visible, &overflow, from, to);
-        let was = self.tray.icons[from].promoted;
-        if let Some(value) = promoted {
-            if !self.settings.set_promoted(&self.tray.icons[from], value) {
-                return Err("could not save promotion for this notification icon".into());
+        let icon = self.tray.icons[from].clone();
+        match self.settings.save_drop(&self.tray.icons, &visible, &overflow, &icon, promoted) {
+            Outcome::Saved => {
+                if let Some(value) = promoted {
+                    self.tray.icons[from].promoted = value;
+                }
+                log::line(&format!("tray icon {:#x}/{} moved to {:?} slot {} (promoted {promoted:?})", icon.hwnd, icon.uid, to.area, to.slot));
+                Ok(())
             }
-            self.tray.icons[from].promoted = value;
+            Outcome::Undone(e) | Outcome::Pending(e) => Err(e),
         }
-        if let Err(e) = self.settings.save_order(&self.tray.icons, &visible, &overflow) {
-            if promoted.is_some() {
-                let _ = self.settings.set_promoted(&self.tray.icons[from], was);
-                self.tray.icons[from].promoted = was;
-            }
-            return Err(format!("{e}; drop undone"));
-        }
-        let icon = &self.tray.icons[from];
-        log::line(&format!("tray icon {:#x}/{} moved to {:?} slot {} (promoted {promoted:?})", icon.hwnd, icon.uid, to.area, to.slot));
-        Ok(())
     }
 
     /// One `Shell_NotifyIcon` payload: (the call's result for the sender, redraw).
