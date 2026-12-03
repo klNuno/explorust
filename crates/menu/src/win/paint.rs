@@ -3,6 +3,7 @@
 
 use crate::model::{Entry, Hit, Kind, Layout, metrics::*, top_glyph};
 use render::text::{Align, Text};
+use render::style::roles::Role;
 use render::style::{self, Part};
 use render::{Surface, rgba};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
@@ -99,12 +100,14 @@ pub fn draw(s: &Surface, f: &Fonts, v: &View, scale: f32) -> Result<()> {
     // transparency or when DWM refused it, OLED black, High Contrast's window colour.
     let plan = style::settled(s.hwnd, Part::Menus).1;
     let fill = style::plan_base(&plan).map(|c| s.brush(c)).transpose()?;
-    // High Contrast: the hot row is the system selection pair, separators the window text.
-    let system = |c: (u8, u8, u8)| rgba(c.0, c.1, c.2, 1.0);
-    let contrast = plan.contrast;
-    let hover = s.brush(contrast.map_or(rgba(255, 255, 255, if v.pressed { 0.04 } else { 0.065 }), |hc| system(hc.highlight)))?;
-    let hot_text = contrast.map(|hc| s.brush(system(hc.highlight_text))).transpose()?;
-    let line = s.brush(contrast.map_or(rgba(255, 255, 255, 0.084), |hc| system(hc.text)))?;
+    // The hot row is the selection pair and separators the text, resolved from the menu's roles
+    // and drawn as they are: the system pair in High Contrast, the menu's own colours otherwise.
+    let roles = s.roles();
+    let hover_fill = [1.0, 1.0, 1.0, if v.pressed { 0.04 } else { 0.065 }];
+    let (hot_fill, hot_ink) = roles.selection(hover_fill, [1.0, 1.0, 1.0, 1.0]);
+    let hover = s.resolved_brush(hot_fill)?;
+    let hot_text = roles.contrast.then(|| s.resolved_brush(hot_ink)).transpose()?;
+    let line = s.resolved_brush(roles.role_or(Role::Text, [1.0, 1.0, 1.0, 0.084]))?;
     s.begin();
     // SAFETY: drawing calls between begin and end on this thread's device context.
     unsafe {

@@ -21,6 +21,8 @@ mod address;
 mod chrome_look;
 #[cfg(any(test, target_os = "windows"))]
 mod cut;
+#[cfg(any(test, target_os = "windows"))]
+mod details_look;
 pub mod edit;
 #[cfg(any(test, target_os = "windows"))]
 mod file_commands;

@@ -78,11 +78,6 @@ pub fn play_sound() {
     let _ = unsafe { PlaySoundW(w!("Notification.Default"), None, SND_ALIAS | SND_ASYNC | SND_NODEFAULT) };
 }
 
-/// True when apps should look dark (Windows' toasts follow the system theme).
-pub fn dark() -> bool {
-    dword(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "SystemUsesLightTheme") == Some(0)
-}
-
 /// The toast activator COM class a Win32 sender registered for its AUMID, if any.
 fn activator(aumid: &str) -> Option<GUID> {
     let s = string(&format!(r"Software\Classes\AppUserModelId\{aumid}"), "CustomActivator")?;

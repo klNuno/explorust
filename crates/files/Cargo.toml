@@ -16,10 +16,12 @@ path = "src/bin/files-test.rs"
 name = "explorust-open"
 path = "src/bin/explorust-open.rs"
 
+[dependencies]
+render = { path = "../render" }
+
 [target.'cfg(target_os = "windows")'.dependencies]
 bus = { path = "../bus" }
 shelldata = { path = "../shelldata" }
-render = { path = "../render" }
 menu = { path = "../menu" }
 fsindex = { path = "../index" }
 windows-core.workspace = true

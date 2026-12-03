@@ -744,7 +744,8 @@ impl Frame {
         let create = t.is_some_and(|t| t.path.is_some() && t.query.is_empty());
         // This window's own plan, as DWM took its backdrop and its latest frame extension.
         let (applied, plan) = style::settled(self.hwnd, Part::Files);
-        self.canvas.set_plan(plan);
+        let roles = render::style::roles::Roles::of(&plan);
+        self.canvas.set_roles(roles);
         let view = chrome::View {
             w,
             bottom: L::chrome_bottom(k),
@@ -785,7 +786,7 @@ impl Frame {
                 1 => t.and_then(Tab::shell_view).as_ref().and_then(shell::single_selection),
                 _ => None,
             };
-            if let Err(error) = pane.draw(detail_item.as_ref(), selected, self.s) {
+            if let Err(error) = pane.draw(detail_item.as_ref(), selected, roles, self.s) {
                 log::line(&format!("details draw failed: {error}"));
             }
         }

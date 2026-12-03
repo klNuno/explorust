@@ -6,7 +6,7 @@
 use crate::edit::LineEdit;
 use crate::layout::{self as L, Cmd, Hit};
 use crate::text::{self, Strings};
-use crate::win::gfx::{Canvas, rect};
+use crate::win::gfx::{Canvas, Ink, rect};
 use render::{Color, rgba};
 use render::style::Material;
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
@@ -231,16 +231,29 @@ fn editor(c: &Canvas, e: &LineEdit, x0: f32, x1: f32, baseline: f32, hint: &str,
     let origin = left - scroll.unwrap_or_else(|| scroll_for_caret(caret, right - left));
     c.with_clip(rect(left, L::BOX_TOP, right - left, L::BOX_H), || {
         let selection = e.selection_utf16();
-        if !selection.is_empty() {
+        // The selection pair, resolved: selected text over the selection fill, the rest of the
+        // text in the text colour ([`render::style::roles::Roles::selection`]).
+        let (fill, selected) = c.roles().selection(rgba_of(SELECTION), rgba_of(TEXT));
+        let band = (!selection.is_empty()).then(|| {
             let a = c.caret_x(f, &s, selection.start);
             let b = c.caret_x(f, &s, selection.end);
-            c.fill(rect(origin + a.min(b), L::BOX_TOP + 7.0, (a - b).abs(), L::BOX_H - 14.0), SELECTION);
+            rect(origin + a.min(b), L::BOX_TOP + 7.0, (a - b).abs(), L::BOX_H - 14.0)
+        });
+        if let Some(band) = band {
+            c.fill(band, Ink::Resolved(fill));
         }
         c.text(f, &s, origin, origin + 1_000_000.0, baseline, TEXT);
+        if let Some(band) = band {
+            c.with_clip(band, || c.text(f, &s, origin, origin + 1_000_000.0, baseline, Ink::Resolved(selected)));
+        }
         if selection.is_empty() {
             c.fill(rect((origin + caret).round(), L::BOX_TOP + 8.0, 1.0, L::BOX_H - 16.0), TEXT);
         }
     });
+}
+
+fn rgba_of(c: Color) -> [f32; 4] {
+    [c.r, c.g, c.b, c.a]
 }
 
 fn scroll_for_caret(caret: f32, width: f32) -> f32 {

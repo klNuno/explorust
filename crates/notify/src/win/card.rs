@@ -3,7 +3,7 @@
 
 use crate::model::{self, Toast, geo};
 use render::text::{Align, Text};
-use render::style::{self, Part, WindowStyle};
+use render::style::{self, Native, Part, WindowStyle};
 use render::{Surface, rgba};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
@@ -57,9 +57,10 @@ impl Card {
         let scale = if scale > 0.0 { scale } else { 1.0 };
         let height_dip = model::card_height(toast.body().len());
         let (pw, ph) = ((geo::WIDTH * scale).round() as u32, (height_dip * scale).round() as u32);
-        let dark = super::system::dark();
-        let tint = if dark { 0xE0_2C_2C_2C } else { 0xE0_EE_EE_EE };
-        style::bind_with_repaint(hwnd, Part::Notifications, WindowStyle::popup(tint, DWMWA_COLOR_DEFAULT), Some(|hwnd| {
+        // Transparent's tint comes from the plan that picks the card's ink: the dark or the light
+        // one, also after a theme change while the card is up.
+        let window = WindowStyle { native: Native::Themed { dark: 0xE0_2C_2C_2C, light: 0xE0_EE_EE_EE }, ..WindowStyle::popup(0, DWMWA_COLOR_DEFAULT) };
+        style::bind_with_repaint(hwnd, Part::Notifications, window, Some(|hwnd| {
             super::with_card(hwnd, |card| card.paint());
         }));
         // SAFETY: sizes our popup without activation.
