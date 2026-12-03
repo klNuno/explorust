@@ -54,6 +54,27 @@ pub fn header_button(baseline: f32, width: f32) -> Rect {
 pub const ALL_BTN_W: f32 = 48.0;
 pub const BACK_BTN_W: f32 = 64.0;
 
+/// Width of a header pill around a label `text_w` DIPs wide (measured with DirectWrite): the text
+/// with Windows' padding, 10 on the left and the chevron's 18 on the right ("< Back": the chevron's
+/// 24 on the left, 10 on the right), never narrower than Windows' English pill.
+pub fn header_button_width(text_w: f32, back: bool) -> f32 {
+    let text = text_w.max(0.0).ceil();
+    if back { (24.0 + text + 10.0).max(BACK_BTN_W) } else { (10.0 + text + 18.0).max(ALL_BTN_W) }
+}
+
+/// The widths of the "All >" and "< Back" pills for the UI language.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HeaderButtons {
+    pub all: f32,
+    pub back: f32,
+}
+
+impl Default for HeaderButtons {
+    fn default() -> Self {
+        Self { all: ALL_BTN_W, back: BACK_BTN_W }
+    }
+}
+
 pub const COLS: usize = 6;
 pub const ROWS: usize = 3;
 pub const PER_PAGE: usize = COLS * ROWS;
@@ -159,7 +180,7 @@ pub enum Hit {
 }
 
 pub fn hit_main(x: f32, y: f32, pins_on_page: usize, pages: usize, recs: usize) -> Hit {
-    viewport::Geometry::default().hit_main(x, y, pins_on_page, pages, recs)
+    viewport::Geometry::default().hit_main(x, y, pins_on_page, pages, recs, ALL_BTN_W)
 }
 
 pub fn hit_band(x: f32, y: f32) -> Hit {
@@ -191,6 +212,24 @@ mod tests {
     }
 
     #[test]
+    fn header_pills_grow_to_their_measured_label() {
+        // "Tout" and "Retour" at Segoe UI Variable Text 12 measure about 23.4 and 36.5 DIPs.
+        let all = header_button_width(23.4, false);
+        assert!(all - 10.0 - 18.0 >= 23.4, "Tout gets {} DIPs of text room", all - 28.0);
+        let back = header_button_width(36.5, true);
+        assert!(back - 24.0 - 10.0 >= 36.5, "Retour gets {} DIPs of text room", back - 34.0);
+        // English keeps Windows' pill widths, a long label still clears the header text.
+        assert_eq!(header_button_width(15.2, false), ALL_BTN_W);
+        assert_eq!(header_button_width(26.0, true), BACK_BTN_W);
+        let long = header_button(PINNED_BASELINE, header_button_width(125.0, false));
+        assert!(long.x > HEADER_X + 120.0 && long.right() <= W - 65.0);
+        // The hit box is the drawn pill.
+        let wide = header_button_width(60.0, false);
+        let b = header_button(PINNED_BASELINE, wide);
+        assert_eq!(Geometry::default().hit_main(b.x + 1.0, b.y + 1.0, 0, 1, 0, wide), Hit::AllApps);
+    }
+
+    #[test]
     fn results_fit_beside_the_preview() {
         assert!(RESULTS.right() < PREVIEW.x);
         assert!(PREVIEW.right() <= W - 24.0);
@@ -219,7 +258,7 @@ mod tests {
         assert!(action(5).bottom() <= layout.preview().bottom());
         assert!(layout.list().bottom() < layout.band().y);
         assert!(layout.results().bottom() < layout.band().y);
-        assert_eq!(layout.hit_main(POWER.x + 2.0, layout.power().y + 1.0, 0, 1, 0), Hit::Power);
+        assert_eq!(layout.hit_main(POWER.x + 2.0, layout.power().y + 1.0, 0, 1, 0, ALL_BTN_W), Hit::Power);
     }
 
     #[test]

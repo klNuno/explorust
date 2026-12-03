@@ -112,11 +112,12 @@ impl Geometry {
         self.shorten(PREVIEW)
     }
 
-    pub fn hit_main(self, x: f32, y: f32, pins: usize, pages: usize, recs: usize) -> Hit {
+    /// `all_w`: width of the "All" pill, sized to its label.
+    pub fn hit_main(self, x: f32, y: f32, pins: usize, pages: usize, recs: usize, all_w: f32) -> Hit {
         if SEARCH.contains(x, y) {
             return Hit::Search;
         }
-        if header_button(self.pinned_baseline(), ALL_BTN_W).contains(x, y) {
+        if header_button(self.pinned_baseline(), all_w).contains(x, y) {
             return Hit::AllApps;
         }
         if let Some(i) = (0..pins).find(|&i| self.tile(i).contains(x, y)) {

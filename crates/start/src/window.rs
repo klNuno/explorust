@@ -12,7 +12,6 @@ use render::style::{self, Part, WindowStyle};
 use std::cell::{Cell, RefCell};
 use std::time::Instant;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
-use windows::Win32::Globalization::GetUserDefaultUILanguage;
 use windows::Win32::Graphics::Dwm::{
     DWMWA_CLOAK, DwmFlush, DwmSetWindowAttribute,
 };
@@ -138,7 +137,7 @@ fn create() -> windows_core::Result<()> {
             });
         }));
         let scale = position::window_scale(hwnd, 1.0);
-        let s = strings::for_langid(GetUserDefaultUILanguage());
+        let s = strings::for_langid(render::lang::ui_language());
         let mut start = Start::new(hwnd, scale, s, user_name())?;
         if let Some(placement) = position::initial(hwnd, scale) {
             let (x, y, w, h) = placement.pixels;
@@ -146,8 +145,14 @@ fn create() -> windows_core::Result<()> {
             start.scale = placement.scale;
             start.geometry = placement.geometry;
         }
+        let pills = start.buttons;
         ST.with(|c| *c.borrow_mut() = Some(start));
-        log::line(&format!("start: resident window ready, cloaked, scale {scale}, {}", if s.french { "fr" } else { "en" }));
+        log::line(&format!(
+            "start: resident window ready, cloaked, scale {scale}, {}, pills all {} back {}",
+            if s.french { "fr" } else { "en" },
+            pills.all,
+            pills.back
+        ));
         data::initialize();
         search::start(hwnd, (L::LIST_ICON * scale).round() as i32);
     }

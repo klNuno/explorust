@@ -16,7 +16,7 @@ use windows::Win32::Graphics::Direct2D::{
     ID2D1Brush, ID2D1SolidColorBrush,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TRIMMING,
+    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_METRICS, DWRITE_TRIMMING,
     DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_WRAP, IDWriteTextFormat,
 };
 use windows_core::{Interface, Result};
@@ -73,6 +73,8 @@ pub struct Start {
     pub hwnd: HWND,
     pub scale: f32,
     pub geometry: L::Geometry,
+    /// The header pills, sized to their labels in the UI language.
+    pub buttons: L::HeaderButtons,
     surface: Surface,
     text: Text,
     brush: ID2D1SolidColorBrush,
@@ -133,6 +135,18 @@ fn trimmed(text: &Text, f: IDWriteTextFormat) -> Result<IDWriteTextFormat> {
     Ok(f)
 }
 
+/// Width of `s` in `f`, in DIPs, as DirectWrite lays it out on one line.
+fn text_width(text: &Text, f: &IDWriteTextFormat, s: &str) -> f32 {
+    let w: Vec<u16> = s.encode_utf16().collect();
+    // SAFETY: a throwaway layout to measure the string.
+    unsafe {
+        let Ok(l) = text.factory.CreateTextLayout(&w, f, 4096.0, 64.0) else { return 0.0 };
+        let mut m = DWRITE_TEXT_METRICS::default();
+        let _ = l.GetMetrics(&mut m);
+        m.widthIncludingTrailingWhitespace
+    }
+}
+
 fn r(x: &Rect) -> D2D_RECT_F {
     D2D_RECT_F { left: x.x, top: x.y, right: x.right(), bottom: x.bottom() }
 }
@@ -156,10 +170,15 @@ impl Start {
         let title = trimmed(&text, text.format("Segoe UI Variable Display", 20.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, Align::Center)?)?;
         let center = trimmed(&text, text.format(ui, 12.0, DWRITE_FONT_WEIGHT_NORMAL, Align::Center)?)?;
         let glyph_big = text.format("Segoe Fluent Icons", 40.0, DWRITE_FONT_WEIGHT_NORMAL, Align::Center)?;
+        let buttons = L::HeaderButtons {
+            all: L::header_button_width(text_width(&text, &label_left, s.all), false),
+            back: L::header_button_width(text_width(&text, &label_left, s.back), true),
+        };
         Ok(Self {
             hwnd,
             scale,
             geometry: L::Geometry::default(),
+            buttons,
             surface,
             text,
             brush,
@@ -451,8 +470,8 @@ impl Start {
     pub fn box_of(&self, h: Hit) -> Option<Rect> {
         Some(match h {
             Hit::Search => L::SEARCH,
-            Hit::AllApps => L::header_button(self.geometry.pinned_baseline(), L::ALL_BTN_W),
-            Hit::Back => L::header_button(self.geometry.pinned_baseline(), L::BACK_BTN_W),
+            Hit::AllApps => L::header_button(self.geometry.pinned_baseline(), self.buttons.all),
+            Hit::Back => L::header_button(self.geometry.pinned_baseline(), self.buttons.back),
             Hit::Tile(i) => {
                 let t = self.geometry.tile(i);
                 Rect::new(t.x + 2.0, t.y + 2.0, t.w - 4.0, t.h - 4.0)
@@ -514,7 +533,7 @@ impl Start {
     pub fn hit(&self, x: f32, y: f32) -> Hit {
         if self.view == View::Main {
             let on_page = self.pinned().len().saturating_sub(self.page * self.geometry.per_page()).min(self.geometry.per_page());
-            return self.geometry.hit_main(x, y, on_page, self.pages(), self.recs.len());
+            return self.geometry.hit_main(x, y, on_page, self.pages(), self.recs.len(), self.buttons.all);
         }
         if L::SEARCH.contains(x, y) {
             return Hit::Search;
@@ -522,7 +541,7 @@ impl Start {
         if self.view == View::Search {
             return self.hit_results(x, y).unwrap_or_else(|| self.geometry.hit_band(x, y));
         }
-        if L::header_button(self.geometry.pinned_baseline(), L::BACK_BTN_W).contains(x, y) {
+        if L::header_button(self.geometry.pinned_baseline(), self.buttons.back).contains(x, y) {
             return Hit::Back;
         }
         if self.geometry.list().contains(x, y) {
@@ -643,7 +662,7 @@ impl Start {
     fn draw_main(&self) {
         let s = self.s;
         self.txt(&self.header, s.pinned, L::HEADER_X, 400.0, self.geometry.pinned_baseline(), WHITE);
-        self.header_button(self.geometry.pinned_baseline(), L::ALL_BTN_W, s.all, false, self.hot(Hit::AllApps));
+        self.header_button(self.geometry.pinned_baseline(), self.buttons.all, s.all, false, self.hot(Hit::AllApps));
         let pinned = self.pinned();
         let first = self.page * self.geometry.per_page();
         for (slot, &ai) in pinned.iter().skip(first).take(self.geometry.per_page()).enumerate() {
@@ -717,7 +736,7 @@ impl Start {
     fn draw_all_apps(&self) {
         let s = self.s;
         self.txt(&self.header, s.all_apps, L::HEADER_X, 400.0, self.geometry.pinned_baseline(), WHITE);
-        self.header_button(self.geometry.pinned_baseline(), L::BACK_BTN_W, s.back, true, self.hot(Hit::Back));
+        self.header_button(self.geometry.pinned_baseline(), self.buttons.back, s.back, true, self.hot(Hit::Back));
         self.list_clip(|| {
             for (top, h, i) in self.line_boxes() {
                 let y = self.geometry.list().y + top - self.scroll;
