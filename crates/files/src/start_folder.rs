@@ -14,6 +14,12 @@ impl StartFolder {
         }
     }
 
+    /// Resolving it can block: Downloads may be redirected to a slow or unreachable network
+    /// share, so a live window resolves it off its own STA (Home and This PC are namespace roots).
+    pub fn may_block(self) -> bool {
+        self == Self::Downloads
+    }
+
     /// The folder of a new tab (the + button, Ctrl+T): the one a new window opens on.
     pub fn for_new_tab(launch_to: Option<u32>) -> Self {
         Self::from_launch_to(launch_to)
@@ -39,5 +45,12 @@ mod tests {
             assert_eq!(StartFolder::for_new_tab(value), StartFolder::from_launch_to(value), "LaunchTo {value:?}");
         }
         assert_eq!(StartFolder::for_new_tab(Some(1)), StartFolder::ThisPc);
+    }
+
+    #[test]
+    fn only_a_redirectable_folder_resolves_off_the_window_thread() {
+        assert!(StartFolder::Downloads.may_block(), "Downloads resolved on the live window's STA");
+        assert!(!StartFolder::ThisPc.may_block());
+        assert!(!StartFolder::Home.may_block());
     }
 }

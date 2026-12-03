@@ -51,6 +51,32 @@ const MSG_MIDDLE: u32 = 0x8000 + 0x125;
 const MSG_HISTORY: u32 = 0x8000 + 0x12D;
 /// A restyle deferred while the frame was borrowed.
 const MSG_RESTYLE: u32 = 0x8000 + 0x131;
+/// A new tab's folder resolved off this window's STA: lParam owns a `Box<Option<Pidl>>`.
+const MSG_NEW_TAB: u32 = 0x8000 + 0x132;
+
+/// Resolves `folder` on its own STA and posts it to `hwnd` as a new tab, so a slow redirected
+/// folder never freezes a live window. A window closed meanwhile drops the posted folder.
+fn resolve_new_tab(hwnd: HWND, folder: crate::start_folder::StartFolder) {
+    let target = hwnd.0 as isize;
+    let spawned = std::thread::Builder::new().name("files-new-tab".into()).spawn(move || {
+        // SAFETY: an STA for this thread's Shell parsing, released before it ends.
+        let ole = unsafe { windows::Win32::System::Ole::OleInitialize(None) }.is_ok();
+        let t = Instant::now();
+        let start = Box::new(shell::open_start_folder(folder));
+        if ole {
+            unsafe { windows::Win32::System::Ole::OleUninitialize() };
+        }
+        log::line(&format!("new tab {folder:?} resolved in {:.1} ms off the window thread", t.elapsed().as_secs_f64() * 1000.0));
+        let raw = Box::into_raw(start);
+        // SAFETY: on success the window's MSG_NEW_TAB takes the box back; else it is freed here.
+        if unsafe { PostMessageW(Some(HWND(target as _)), MSG_NEW_TAB, WPARAM(0), LPARAM(raw as isize)) }.is_err() {
+            drop(unsafe { Box::from_raw(raw) });
+        }
+    });
+    if let Err(e) = spawned {
+        log::line(&format!("new tab: no resolver thread: {e}"));
+    }
+}
 const TIMER_SEARCH: usize = 2;
 const TIMER_CLIPBOARD_NOTICE: usize = 3;
 const TIMER_ADDRESS_SCROLL: usize = 4;
@@ -1054,12 +1080,19 @@ impl Frame {
     }
 
     fn new_tab(&mut self) {
-        if let Some(start) = shell::open_start_folder(shell::new_tab_folder()) {
-            if let Err(e) = self.add_tab(&start) {
-                log::line(&format!("new tab failed: {e}"));
-            }
-            self.sync_edit();
+        let folder = shell::new_tab_folder();
+        if folder.may_block() {
+            resolve_new_tab(self.hwnd, folder);
+        } else if let Some(start) = shell::open_start_folder(folder) {
+            self.open_new_tab(&start);
         }
+    }
+
+    fn open_new_tab(&mut self, start: &Pidl) {
+        if let Err(e) = self.add_tab(start) {
+            log::line(&format!("new tab failed: {e}"));
+        }
+        self.sync_edit();
     }
 
     fn command(&mut self, c: Cmd, k: f32) {
@@ -2083,6 +2116,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             MSG_MIDDLE => {
                 with(hwnd, |f| f.middle_open());
+                LRESULT(0)
+            }
+            MSG_NEW_TAB => {
+                // SAFETY: posted by `resolve_new_tab` with a leaked box, taken back once here.
+                let start = *Box::from_raw(lp.0 as *mut Option<Pidl>);
+                if let Some(start) = start {
+                    with(hwnd, |f| f.open_new_tab(&start));
+                }
                 LRESULT(0)
             }
             MSG_HISTORY => {
