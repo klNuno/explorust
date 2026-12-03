@@ -18,6 +18,8 @@
 #[cfg(any(test, target_os = "windows"))]
 mod address;
 #[cfg(any(test, target_os = "windows"))]
+mod chrome_look;
+#[cfg(any(test, target_os = "windows"))]
 mod cut;
 pub mod edit;
 #[cfg(any(test, target_os = "windows"))]
@@ -29,9 +31,7 @@ pub mod layout;
 #[cfg(any(test, target_os = "windows"))]
 mod panes;
 #[cfg(any(test, target_os = "windows"))]
-mod pane_alpha;
-#[cfg(any(test, target_os = "windows"))]
-mod pane_backdrop;
+mod restyle;
 mod scope;
 #[cfg(any(test, target_os = "windows"))]
 mod search_delivery;

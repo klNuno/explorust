@@ -106,10 +106,12 @@ fn material_label(material: Material, fr: bool) -> &'static str {
 }
 
 /// What the opacity slider does for a material: an extra tint over Windows' own Acrylic or
-/// Mica (0 leaves the material untouched), the tint over what is behind for Transparent.
-fn tint_label(material: Material, fr: bool) -> &'static str {
-    match material {
-        Material::Transparent => tr(fr, "Tint", "Teinte"),
+/// Mica (0 leaves the material untouched), the tint over what is behind for Transparent. Files
+/// keeps Windows' opaque panes, so its tint covers the bars above them only, as in Windows.
+fn tint_label(part: Part, material: Material, fr: bool) -> &'static str {
+    match (part, material) {
+        (Part::Files, _) => tr(fr, "Toolbar tint", "Teinte des barres"),
+        (_, Material::Transparent) => tr(fr, "Tint", "Teinte"),
         _ => tr(fr, "Extra tint", "Teinte ajoutée"),
     }
 }

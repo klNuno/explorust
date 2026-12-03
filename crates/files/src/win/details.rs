@@ -15,7 +15,7 @@ pub struct Pane {
     pub canvas: Canvas,
     bounds: RECT,
     scale: f32,
-    item: Option<(i32, Option<Pidl>, bool)>,
+    item: Option<(i32, Option<Pidl>)>,
 }
 
 impl Pane {
@@ -44,10 +44,8 @@ impl Pane {
         Ok(())
     }
 
-    /// `see_through`: the pane sits on the window's backdrop like the native panes
-    /// ([`crate::pane_backdrop`]) instead of File Explorer's opaque #1F1F1F.
-    pub fn draw(&mut self, item: Option<&IShellItem>, selected: i32, s: &Strings, see_through: bool) -> Result<()> {
-        let key = (selected, item.and_then(Pidl::of), see_through);
+    pub fn draw(&mut self, item: Option<&IShellItem>, selected: i32, s: &Strings) -> Result<()> {
+        let key = (selected, item.and_then(Pidl::of));
         if self.item.as_ref() == Some(&key) {
             return Ok(());
         }
@@ -57,9 +55,7 @@ impl Pane {
         let text = rgba(240, 240, 240, 1.0);
         let dim = rgba(182, 182, 182, 1.0);
         c.begin();
-        if !see_through {
-            c.fill(rect(0.0, 0.0, w, h), rgba(31, 31, 31, 1.0));
-        }
+        c.fill(rect(0.0, 0.0, w, h), rgba(31, 31, 31, 1.0));
         c.fill(rect(0.0, 0.0, 1.0, h), rgba(53, 53, 53, 1.0));
         let title = match item {
             Some(item) => shell::name(item, SIGDN_NORMALDISPLAY),

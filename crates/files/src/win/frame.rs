@@ -10,13 +10,12 @@ use crate::text::Strings;
 use crate::win::chrome::{self, TabView};
 use crate::win::details::Pane;
 use crate::win::gfx::{Canvas, Shared};
+use crate::restyle::Restyle;
 use crate::win::shell::{self, Pidl};
 use crate::win::tab::{self, Tab};
 use crate::win::input::{self, BrowserInput};
-use crate::win::{address, breadcrumb, clipboard, log, menus, operations, pane_paint, search, share, shellwindows};
-use crate::pane_backdrop::{self, Backdrop, PaneLook};
-use render::style::material::Route;
-use render::style::{self, Material, Native, Part, WindowStyle};
+use crate::win::{address, breadcrumb, clipboard, log, menus, operations, search, share, shellwindows};
+use render::style::{self, Native, Part, WindowStyle};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -50,6 +49,8 @@ const MSG_BROWSE: u32 = 0x8000 + 0x124;
 /// A middle click on the items view selected what it hit: open it in a tab.
 const MSG_MIDDLE: u32 = 0x8000 + 0x125;
 const MSG_HISTORY: u32 = 0x8000 + 0x12D;
+/// A restyle deferred while the frame was borrowed.
+const MSG_RESTYLE: u32 = 0x8000 + 0x131;
 const TIMER_SEARCH: usize = 2;
 const TIMER_CLIPBOARD_NOTICE: usize = 3;
 const TIMER_ADDRESS_SCROLL: usize = 4;
@@ -109,6 +110,8 @@ struct FrameSlot {
     search_wake: Cell<bool>,
     crumb_wake: Cell<bool>,
     operation_wake: Cell<Option<usize>>,
+    /// A style change that arrived while the frame was borrowed (a nested menu or COM loop).
+    restyle: Restyle,
 }
 
 impl FrameSlot {
@@ -127,6 +130,9 @@ impl FrameSlot {
         }
         if let Some(worker) = self.operation_wake.take() {
             unsafe { let _ = PostMessageW(Some(hwnd), operations::MSG_OPERATION, WPARAM(worker), LPARAM(0)); }
+        }
+        if self.restyle.borrow_ended() {
+            unsafe { let _ = PostMessageW(Some(hwnd), MSG_RESTYLE, WPARAM(0), LPARAM(0)); }
         }
         Some(result)
     }
@@ -164,25 +170,17 @@ fn find(hwnd: HWND) -> Option<Rc<FrameSlot>> {
     FRAMES.with(|f| f.borrow().iter().find(|(h, _)| *h == hwnd).map(|(_, r)| r.clone()))
 }
 
-/// The native panes' look for Files' current material and Windows' transparency state.
-fn pane_look() -> PaneLook {
-    let material = style::current(Part::Files).material;
-    let backdrop = match (material, style::plan(Part::Files).route) {
-        (Material::Oled, _) => Backdrop::Oled,
-        (_, Route::Solid) => Backdrop::Solid,
-        (Material::Windows, _) => Backdrop::Windows,
-        _ => Backdrop::SeeThrough,
-    };
-    pane_backdrop::pane_look(backdrop)
-}
-
-/// A style.json or theme change: the frame margins, the native panes and the chrome follow.
+/// A style.json or theme change: the frame margins and the chrome follow. The native panes keep
+/// Windows' own opaque fill. A frame busy further up the stack retries once its borrow ends.
 fn restyle(hwnd: HWND) {
-    with(hwnd, |f| {
+    let Some(slot) = find(hwnd) else { return };
+    let busy = slot.frame.try_borrow_mut().is_err();
+    if !slot.restyle.request(busy) || slot.with(hwnd, |f| {
         f.extend_frame();
-        f.restyle_panes();
         f.draw();
-    });
+    }).is_none() {
+        return;
+    }
     unsafe {
         let _ = RedrawWindow(Some(hwnd), None, None, RDW_ERASE | RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN);
     }
@@ -328,6 +326,7 @@ pub fn create(place: &Pidl, x: i32, y: i32, reload_folder: Arc<Mutex<Option<Stri
             frame: RefCell::new(frame), navigation_wake: Cell::new(false), search_wake: Cell::new(false),
             crumb_wake: Cell::new(false),
             operation_wake: Cell::new(None),
+            restyle: Restyle::default(),
         });
         FRAMES.with(|f| f.borrow_mut().push((hwnd, rc.clone())));
         // The frame becomes the whole window except Windows' resize borders.
@@ -560,14 +559,12 @@ impl Frame {
     }
 
     fn extend_frame(&self) {
-        // See-through materials extend over the panes too: one backdrop across the window.
-        let m = if pane_look().whole_client {
-            MARGINS { cxLeftWidth: -1, cxRightWidth: -1, cyTopHeight: -1, cyBottomHeight: -1 }
-        } else {
-            MARGINS { cxLeftWidth: 0, cxRightWidth: 0, cyTopHeight: self.chrome_px(), cyBottomHeight: 0 }
+        let m = MARGINS {
+            cxLeftWidth: 0, cxRightWidth: 0, cyTopHeight: self.chrome_px(), cyBottomHeight: 0
         };
-        unsafe {
-            let _ = DwmExtendFrameIntoClientArea(self.hwnd, &m);
+        // A refused extension leaves no backdrop under the chrome: it paints the solid colour.
+        if unsafe { DwmExtendFrameIntoClientArea(self.hwnd, &m) }.is_err() {
+            style::report_failure(Part::Files);
         }
     }
 
@@ -749,7 +746,6 @@ impl Frame {
             w,
             material: style::current(Part::Files).material,
             base: style::base_color(Part::Files),
-            tint: render::style::material::tint_alpha(style::current(Part::Files).opacity),
             tabs,
             active: self.active,
             can_back: t.is_some_and(|t| t.history.can_back() || !t.query.is_empty()),
@@ -784,7 +780,7 @@ impl Frame {
                 1 => t.and_then(Tab::shell_view).as_ref().and_then(shell::single_selection),
                 _ => None,
             };
-            if let Err(error) = pane.draw(detail_item.as_ref(), selected, self.s, pane_look().whole_client) {
+            if let Err(error) = pane.draw(detail_item.as_ref(), selected, self.s) {
                 log::line(&format!("details draw failed: {error}"));
             }
         }
@@ -1539,7 +1535,6 @@ impl Frame {
     }
 
     fn navigated(&mut self, id: usize, p: Pidl) {
-        self.watch_panes(id);
         let active_id = self.tab().map(|t| t.id);
         let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) else { return };
         t.navigated(p);
@@ -1634,34 +1629,10 @@ impl Frame {
         Some(place)
     }
 
-    /// Native panes of every tab on the window's backdrop, after a style or theme change.
-    fn restyle_panes(&self) {
-        let look = pane_look();
-        pane_paint::set_on(look.whole_client);
-        for browser in self.tabs.iter().flat_map(Tab::browsers) {
-            if let Some(root) = browser.window() {
-                shell::pane_backdrop(root, browser.shell_view().as_ref(), look);
-                pane_paint::attach(root);
-            }
-        }
-    }
-
-    /// Panes a browser created since the last look (the header of a details view, the tree).
-    fn watch_panes(&self, id: usize) {
-        let Some(browser) = self.tabs.iter().find_map(|tab| tab.source(id)) else { return };
-        if let Some(root) = browser.window() {
-            pane_paint::attach(root);
-        }
-    }
-
     fn view_created(&mut self, id: usize) {
         let Some((tab, browser)) = self.tabs.iter().find_map(|tab| Some((tab, tab.source(id)?))) else { return };
         if let Some(root) = browser.window() {
             shell::dark_children(root);
-            let look = pane_look();
-            pane_paint::set_on(look.whole_client);
-            log::line(&shell::pane_backdrop(root, browser.shell_view().as_ref(), look));
-            log::line(&format!("pane paint: watching {}", pane_paint::attach(root).join(" ")));
             if self.parked && tab.id == self.tabs[self.active].id {
                 self.initial_view_themed = true;
             }
@@ -1999,7 +1970,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             tab::MSG_FOLDER_LAYOUT => {
                 with(hwnd, |f| {
-                    f.watch_panes(wp.0);
                     if let Some(tab) = f.tab().filter(|tab| tab.folder_browser(wp.0)) {
                         tab.layout_results();
                     }
@@ -2111,6 +2081,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             MSG_HISTORY => {
                 with(hwnd, |f| f.act(if wp.0 == 0 { Hit::Back } else { Hit::Forward }));
+                LRESULT(0)
+            }
+            MSG_RESTYLE => {
+                restyle(hwnd);
                 LRESULT(0)
             }
             _ => DefWindowProcW(hwnd, msg, wp, lp),

@@ -90,7 +90,7 @@ impl Scene {
                 let track = rect(control.left - 132.0, y + 8.0, 80.0, 32.0);
                 let middle = y + 29.0;
                 self.text(
-                    tint_label(s.material, m.fr),
+                    tint_label(part, s.material, m.fr),
                     &self.small,
                     rect(track.left, y + 4.0, 132.0, 18.0),
                     MUTED,
