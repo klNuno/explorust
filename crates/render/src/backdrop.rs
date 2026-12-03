@@ -43,17 +43,18 @@ pub fn apply(hwnd: HWND, backdrop: Backdrop) {
             Backdrop::Acrylic { tint_abgr } => (4, tint_abgr),
             Backdrop::Transparent { tint_abgr } => (2, tint_abgr),
         };
-        accent(hwnd, state, tint);
+        let _ = accent(hwnd, state, tint);
     }
 }
 
-pub(crate) fn accent(hwnd: HWND, state: u32, tint: u32) {
+/// Sets the accent policy; false when user32 has no `SetWindowCompositionAttribute` or it fails.
+pub(crate) fn accent(hwnd: HWND, state: u32, tint: u32) -> bool {
     unsafe {
-        let Ok(user32) = GetModuleHandleW(w!("user32.dll")) else { return };
-        let Some(f) = GetProcAddress(user32, s!("SetWindowCompositionAttribute")) else { return };
+        let Ok(user32) = GetModuleHandleW(w!("user32.dll")) else { return false };
+        let Some(f) = GetProcAddress(user32, s!("SetWindowCompositionAttribute")) else { return false };
         let set: unsafe extern "system" fn(HWND, *mut CompositionData) -> BOOL = core::mem::transmute(f);
         let mut policy = AccentPolicy { state, flags: 2, gradient_abgr: tint, animation_id: 0 };
         let mut data = CompositionData { attrib: 19, data: &mut policy as *mut _ as _, size: size_of::<AccentPolicy>() };
-        let _ = set(hwnd, &mut data);
+        set(hwnd, &mut data).as_bool()
     }
 }

@@ -10,6 +10,7 @@ use crate::text::Strings;
 use crate::win::chrome::{self, TabView};
 use crate::win::details::Pane;
 use crate::win::gfx::{Canvas, Shared};
+use crate::restyle::Restyle;
 use crate::win::shell::{self, Pidl};
 use crate::win::tab::{self, Tab};
 use crate::win::input::{self, BrowserInput};
@@ -25,7 +26,7 @@ use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::{
     BLACK_BRUSH, BeginPaint, ClientToScreen, EndPaint, FillRect, GetStockObject, HBRUSH, HDC,
-    RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow, ScreenToClient,
+    RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow, ScreenToClient,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Diagnostics::Debug::MessageBeep;
@@ -48,6 +49,8 @@ const MSG_BROWSE: u32 = 0x8000 + 0x124;
 /// A middle click on the items view selected what it hit: open it in a tab.
 const MSG_MIDDLE: u32 = 0x8000 + 0x125;
 const MSG_HISTORY: u32 = 0x8000 + 0x12D;
+/// A restyle deferred while the frame was borrowed.
+const MSG_RESTYLE: u32 = 0x8000 + 0x131;
 const TIMER_SEARCH: usize = 2;
 const TIMER_CLIPBOARD_NOTICE: usize = 3;
 const TIMER_ADDRESS_SCROLL: usize = 4;
@@ -107,6 +110,8 @@ struct FrameSlot {
     search_wake: Cell<bool>,
     crumb_wake: Cell<bool>,
     operation_wake: Cell<Option<usize>>,
+    /// A style change that arrived while the frame was borrowed (a nested menu or COM loop).
+    restyle: Restyle,
 }
 
 impl FrameSlot {
@@ -125,6 +130,9 @@ impl FrameSlot {
         }
         if let Some(worker) = self.operation_wake.take() {
             unsafe { let _ = PostMessageW(Some(hwnd), operations::MSG_OPERATION, WPARAM(worker), LPARAM(0)); }
+        }
+        if self.restyle.borrow_ended() {
+            unsafe { let _ = PostMessageW(Some(hwnd), MSG_RESTYLE, WPARAM(0), LPARAM(0)); }
         }
         Some(result)
     }
@@ -160,6 +168,22 @@ pub fn init(sh: Rc<Shared>, s: &'static Strings, cmd: HWND) {
 
 fn find(hwnd: HWND) -> Option<Rc<FrameSlot>> {
     FRAMES.with(|f| f.borrow().iter().find(|(h, _)| *h == hwnd).map(|(_, r)| r.clone()))
+}
+
+/// A style.json or theme change: the frame margins and the chrome follow. The native panes keep
+/// Windows' own opaque fill. A frame busy further up the stack retries once its borrow ends.
+fn restyle(hwnd: HWND) {
+    let Some(slot) = find(hwnd) else { return };
+    let busy = slot.frame.try_borrow_mut().is_err();
+    if !slot.restyle.request(busy) || slot.with(hwnd, |f| {
+        f.extend_frame();
+        f.draw();
+    }).is_none() {
+        return;
+    }
+    unsafe {
+        let _ = RedrawWindow(Some(hwnd), None, None, RDW_ERASE | RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN);
+    }
 }
 
 /// Runs `f` on the frame of `hwnd` unless it is already in use further up the stack.
@@ -244,9 +268,9 @@ pub fn create(place: &Pidl, x: i32, y: i32, reload_folder: Arc<Mutex<Option<Stri
         let k = scale(hwnd);
         let on: i32 = 1;
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &on as *const _ as _, 4);
-        style::bind(hwnd, Part::Files, WindowStyle {
+        style::bind_with_repaint(hwnd, Part::Files, WindowStyle {
             native: Native::Mica, border: DWMWA_COLOR_DEFAULT, corner: DWMWCP_DEFAULT, popup: false,
-        });
+        }, Some(restyle));
         shell::allow_dark(hwnd);
         let rc = client(hwnd);
         let chrome_height = (L::CHROME_H * k).ceil() as u32;
@@ -302,6 +326,7 @@ pub fn create(place: &Pidl, x: i32, y: i32, reload_folder: Arc<Mutex<Option<Stri
             frame: RefCell::new(frame), navigation_wake: Cell::new(false), search_wake: Cell::new(false),
             crumb_wake: Cell::new(false),
             operation_wake: Cell::new(None),
+            restyle: Restyle::default(),
         });
         FRAMES.with(|f| f.borrow_mut().push((hwnd, rc.clone())));
         // The frame becomes the whole window except Windows' resize borders.
@@ -537,9 +562,10 @@ impl Frame {
         let m = MARGINS {
             cxLeftWidth: 0, cxRightWidth: 0, cyTopHeight: self.chrome_px(), cyBottomHeight: 0
         };
-        unsafe {
-            let _ = DwmExtendFrameIntoClientArea(self.hwnd, &m);
-        }
+        // A refused extension leaves no backdrop under the chrome: this window paints its solid
+        // colour until a later extension succeeds. The callers draw next.
+        let ok = unsafe { DwmExtendFrameIntoClientArea(self.hwnd, &m) }.is_ok();
+        let _ = style::report_margins(self.hwnd, ok);
     }
 
     fn view_rect(&self) -> RECT {
@@ -716,9 +742,16 @@ impl Frame {
         let ready = folder_view.is_some();
         let selected = folder_view.as_ref().map_or(0, |view| unsafe { view.ItemCount(SVGIO_SELECTION).unwrap_or(0) });
         let create = t.is_some_and(|t| t.path.is_some() && t.query.is_empty());
+        // This window's own plan, as DWM took its backdrop and its latest frame extension.
+        let (applied, plan) = style::settled(self.hwnd, Part::Files);
+        let roles = render::style::roles::Roles::of(&plan);
+        self.canvas.set_roles(roles);
         let view = chrome::View {
             w,
-            material: style::current(Part::Files).material,
+            bottom: L::chrome_bottom(k),
+            material: applied.material,
+            base: style::plan_base(&plan),
+            contrast: plan.contrast.is_some(),
             tabs,
             active: self.active,
             can_back: t.is_some_and(|t| t.history.can_back() || !t.query.is_empty()),
@@ -753,7 +786,7 @@ impl Frame {
                 1 => t.and_then(Tab::shell_view).as_ref().and_then(shell::single_selection),
                 _ => None,
             };
-            if let Err(error) = pane.draw(detail_item.as_ref(), selected, self.s) {
+            if let Err(error) = pane.draw(detail_item.as_ref(), selected, roles, self.s) {
                 log::line(&format!("details draw failed: {error}"));
             }
         }
@@ -2054,6 +2087,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             MSG_HISTORY => {
                 with(hwnd, |f| f.act(if wp.0 == 0 { Hit::Back } else { Hit::Forward }));
+                LRESULT(0)
+            }
+            MSG_RESTYLE => {
+                restyle(hwnd);
                 LRESULT(0)
             }
             _ => DefWindowProcW(hwnd, msg, wp, lp),

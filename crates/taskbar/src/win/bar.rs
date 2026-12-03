@@ -25,7 +25,7 @@ use crate::model::{Action, Group, Model};
 use crate::pins::{self, Pin};
 use crate::theme::Theme;
 use crate::tray::Event as TrayEvent;
-use render::style::{self, Material, Native, Part, WindowStyle};
+use render::style::{self, Native, Part, WindowStyle};
 use shelldata::{items, pin_identity::TASKBAR_PINS};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -285,10 +285,11 @@ fn current_theme() -> Theme {
     Theme::new(light, ((accent & 0xff) as u8, (accent >> 8 & 0xff) as u8, (accent >> 16 & 0xff) as u8))
 }
 
-fn style_bar(hwnd: HWND, theme: &Theme) {
+fn style_bar(hwnd: HWND) {
     use windows::Win32::Graphics::Dwm::{DWMWA_COLOR_NONE, DWMWCP_DONOTROUND};
     style::bind(hwnd, Part::Taskbar, WindowStyle {
-        native: Native::Acrylic(theme.tint_abgr),
+        // Transparent's tint follows the plan that picks the ink, in either theme.
+        native: Native::Themed { dark: Theme::new(false, (0, 0, 0)).tint_abgr, light: Theme::new(true, (0, 0, 0)).tint_abgr },
         border: DWMWA_COLOR_NONE,
         corner: DWMWCP_DONOTROUND,
         popup: true,
@@ -330,7 +331,7 @@ fn create(class: &HSTRING) -> windows_core::Result<()> {
         bus::listen(cmd);
         BAR_HWND.with(|h| h.set(hwnd.0 as isize));
         let theme = current_theme();
-        style_bar(hwnd, &theme);
+        style_bar(hwnd);
         let settings = settings::read();
         let (h_px, scene) = place(hwnd, monitor, &theme)?;
         if settings.autohide {
@@ -970,11 +971,10 @@ impl Bar {
         let focus = self.tray_focus.and_then(|i| self.tray_hits().get(i).copied());
         let right = RightView { layout: &self.side.layout, icons: &hicons, glyphs: &glyphs, hover: self.side.hover, pressed: self.side.pressed, focus, drag: self.tray_visual() };
         let indeterminate = slots.iter().any(|s| s.progress.is_some_and(|(p, _)| p.state == crate::taskband::ProgressState::Indeterminate));
-        let material = style::current(Part::Taskbar).material;
-        let dark_theme = (self.theme.light && matches!(material, Material::Oled | Material::Mica)).then(|| {
-            let (r, g, b, _) = self.theme.active_ind;
-            Theme::new(false, (r, g, b))
-        });
+        // The foreground's recipe comes from this bar's own settled plan, the one `Scene::draw`
+        // clears its fill with, never from the desired material a pending apply has not reached.
+        let plan = style::settled(self.hwnd, Part::Taskbar).1;
+        let dark_theme = self.theme.for_plan(plan.dark);
         let theme = dark_theme.as_ref().unwrap_or(&self.theme);
         match scene.draw(theme, &slots, &self.clock, &right, row) {
             Err(e) => log::line(&format!("draw failed: {e}")),
@@ -2294,7 +2294,7 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             with_bar(|b| {
                 if name == "ImmersiveColorSet" {
                     b.theme = current_theme();
-                    style_bar(b.hwnd, &b.theme);
+                    style_bar(b.hwnd);
                     b.effects.push(Effect::Reposition);
                 } else if wp.0 as u32 == SPI_SETWORKAREA.0 {
                     b.effects.push(Effect::WorkArea);

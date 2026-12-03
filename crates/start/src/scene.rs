@@ -555,6 +555,8 @@ impl Start {
     // Drawing.
 
     fn color(&self, c: Color) -> &ID2D1Brush {
+        // High Contrast's colours while it is on ([`render::style::ink`]).
+        let c = self.surface.ink(c);
         // SAFETY: recolours our own brush.
         unsafe { self.brush.SetColor(&c) };
         &self.base
@@ -600,7 +602,7 @@ impl Start {
 
     pub fn draw(&mut self) -> Result<()> {
         self.surface.begin();
-        render::style::paint_base(&self.surface.ctx, render::style::Part::Start);
+        self.surface.paint_base(render::style::Part::Start);
         // SAFETY: inside BeginDraw.
         unsafe { self.surface.ctx.SetTransform(&Matrix3x2::scale(self.scale, self.scale)) };
         self.draw_search();

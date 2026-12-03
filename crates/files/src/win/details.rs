@@ -1,9 +1,10 @@
 //! Details for the focused selection, from the native shell item's cached properties.
 
 use crate::text::Strings;
-use crate::win::gfx::{Canvas, rect};
+use crate::win::gfx::{Canvas, Ink, rect};
 use crate::win::shell::{self, Pidl};
-use render::rgba;
+use crate::details_look::{self, Key};
+use render::style::roles::Roles;
 use windows::Win32::Foundation::{PROPERTYKEY, RECT};
 use windows::Win32::Storage::EnhancedStorage::{PKEY_DateModified, PKEY_ItemTypeText, PKEY_Size};
 use windows::Win32::System::Com::CoTaskMemFree;
@@ -15,7 +16,8 @@ pub struct Pane {
     pub canvas: Canvas,
     bounds: RECT,
     scale: f32,
-    item: Option<(i32, Option<Pidl>)>,
+    /// What the pane last drew: selection, item and the frame's palette.
+    last: Option<Key<Option<Pidl>>>,
 }
 
 impl Pane {
@@ -26,7 +28,7 @@ impl Pane {
             let _ = parent.remove_layer(&canvas);
             return Err(error);
         }
-        Ok(Self { canvas, bounds, scale, item: None })
+        Ok(Self { canvas, bounds, scale, last: None })
     }
 
     pub fn place(&mut self, bounds: RECT, scale: f32) -> Result<()> {
@@ -36,7 +38,7 @@ impl Pane {
         let (w, h) = dimensions(bounds);
         if dimensions(self.bounds) != (w, h) || scale != self.scale {
             self.canvas.resize(w, h, 96.0 * scale)?;
-            self.item = None;
+            self.last = None;
         }
         self.canvas.set_origin(bounds.left, bounds.top)?;
         self.bounds = bounds;
@@ -44,19 +46,23 @@ impl Pane {
         Ok(())
     }
 
-    pub fn draw(&mut self, item: Option<&IShellItem>, selected: i32, s: &Strings) -> Result<()> {
-        let key = (selected, item.and_then(Pidl::of));
-        if self.item.as_ref() == Some(&key) {
+    /// Draws the details of `item` with the frame's `roles` (its settled plan), when the
+    /// selection, the item or the palette changed.
+    pub fn draw(&mut self, item: Option<&IShellItem>, selected: i32, roles: Roles, s: &Strings) -> Result<()> {
+        let key = Key { selected, item: item.and_then(Pidl::of), roles };
+        if !details_look::redraw(self.last.as_ref(), &key) {
             return Ok(());
         }
         let c = &self.canvas;
+        // Resolved colours: the pane's own palette or High Contrast's pair, opaque.
+        c.set_roles(roles);
+        let look = details_look::look(&roles);
         let w = dimensions(self.bounds).0 as f32 / self.scale;
         let h = dimensions(self.bounds).1 as f32 / self.scale;
-        let text = rgba(240, 240, 240, 1.0);
-        let dim = rgba(182, 182, 182, 1.0);
+        let (text, dim) = (Ink::Resolved(look.text), Ink::Resolved(look.dim));
         c.begin();
-        c.fill(rect(0.0, 0.0, w, h), rgba(31, 31, 31, 1.0));
-        c.fill(rect(0.0, 0.0, 1.0, h), rgba(53, 53, 53, 1.0));
+        c.fill(rect(0.0, 0.0, w, h), Ink::Resolved(look.fill));
+        c.fill(rect(0.0, 0.0, 1.0, h), Ink::Resolved(look.line));
         let title = match item {
             Some(item) => shell::name(item, SIGDN_NORMALDISPLAY),
             None if selected > 1 => format!("{selected} {}", s.items_selected),
@@ -77,7 +83,7 @@ impl Pane {
             }
         }
         c.end()?;
-        self.item = Some(key);
+        self.last = Some(key);
         Ok(())
     }
 }

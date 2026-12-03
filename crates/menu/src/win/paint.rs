@@ -3,7 +3,8 @@
 
 use crate::model::{Entry, Hit, Kind, Layout, metrics::*, top_glyph};
 use render::text::{Align, Text};
-use render::style::{self, Material, Part};
+use render::style::roles::Role;
+use render::style::{self, Part};
 use render::{Surface, rgba};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::*;
@@ -95,13 +96,18 @@ pub fn draw(s: &Surface, f: &Fonts, v: &View, scale: f32) -> Result<()> {
     let white = s.brush(rgba(255, 255, 255, 1.0))?;
     let grey = s.brush(rgba(255, 255, 255, 0.36))?;
     let shortcut = s.brush(rgba(255, 255, 255, 0.6))?;
-    let hover = s.brush(rgba(255, 255, 255, if v.pressed { 0.04 } else { 0.065 }))?;
-    let line = s.brush(rgba(255, 255, 255, 0.084))?;
-    let fill = match style::current(Part::Menus).material {
-        Material::Windows => Some(s.brush(rgba(44, 44, 44, 1.0))?),
-        Material::Oled => Some(s.brush(rgba(0, 0, 0, 1.0))?),
-        _ => None,
-    };
+    // The menu's own settled plan: the tint over its acrylic or Mica, its solid colour without
+    // transparency or when DWM refused it, OLED black, High Contrast's window colour.
+    let plan = style::settled(s.hwnd, Part::Menus).1;
+    let fill = style::plan_base(&plan).map(|c| s.brush(c)).transpose()?;
+    // The hot row is the selection pair and separators the text, resolved from the menu's roles
+    // and drawn as they are: the system pair in High Contrast, the menu's own colours otherwise.
+    let roles = s.roles();
+    let hover_fill = [1.0, 1.0, 1.0, if v.pressed { 0.04 } else { 0.065 }];
+    let (hot_fill, hot_ink) = roles.selection(hover_fill, [1.0, 1.0, 1.0, 1.0]);
+    let hover = s.resolved_brush(hot_fill)?;
+    let hot_text = roles.contrast.then(|| s.resolved_brush(hot_ink)).transpose()?;
+    let line = s.resolved_brush(roles.role_or(Role::Text, [1.0, 1.0, 1.0, 0.084]))?;
     s.begin();
     // SAFETY: drawing calls between begin and end on this thread's device context.
     unsafe {
@@ -116,10 +122,12 @@ pub fn draw(s: &Surface, f: &Fonts, v: &View, scale: f32) -> Result<()> {
             ctx.FillRoundedRectangle(&bounds, fill);
         }
         for (i, ((verb, _), &(x, y, w, h))) in v.top.iter().zip(&l.top).enumerate() {
-            if v.hover == Some(Hit::Top(i)) {
+            let hot = v.hover == Some(Hit::Top(i));
+            if hot {
                 ctx.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: rect(x, y, w, h), radiusX: RADIUS, radiusY: RADIUS }, &hover);
             }
-            text(ctx, &top_glyph(verb).to_string(), &f.glyph, rect(x, y, w, h), &white);
+            let glyph = hot_text.as_ref().filter(|_| hot).unwrap_or(&white);
+            text(ctx, &top_glyph(verb).to_string(), &f.glyph, rect(x, y, w, h), glyph);
         }
         if !l.top.is_empty() {
             let y = l.rows.first().map(|r| r.0).unwrap_or(l.height) - (SEP_H - 4.0) / 2.0 - 0.5;
@@ -131,11 +139,13 @@ pub fn draw(s: &Surface, f: &Fonts, v: &View, scale: f32) -> Result<()> {
                 ctx.DrawLine(Vector2 { X: 0.0, Y: ly }, Vector2 { X: l.width, Y: ly }, &line, 1.0, None);
                 continue;
             }
-            if e.enabled && (v.hover == Some(Hit::Row(i)) || v.open == Some(i)) {
+            let hot = e.enabled && (v.hover == Some(Hit::Row(i)) || v.open == Some(i));
+            if hot {
                 let r = rect(INSET, y + 2.0, l.width - 2.0 * INSET, h - 4.0);
                 ctx.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: RADIUS, radiusY: RADIUS }, &hover);
             }
-            let brush = if e.enabled { &white } else { &grey };
+            let hot_text = hot_text.as_ref().filter(|_| hot);
+            let brush = hot_text.unwrap_or(if e.enabled { &white } else { &grey });
             let icon = rect(ICON_X, y + (h - ICON) / 2.0, ICON, ICON);
             if e.checked {
                 let g = if e.radio { '\u{E915}' } else { '\u{E73E}' };
@@ -149,7 +159,7 @@ pub fn draw(s: &Surface, f: &Fonts, v: &View, scale: f32) -> Result<()> {
             let right = l.width - RIGHT - if e.kind == Kind::Submenu { CHEVRON_W } else { 0.0 };
             text(ctx, &e.label, &f.label, rect(TEXT_X, y, (right - TEXT_X).max(0.0), h - 1.0), brush);
             if !e.shortcut.is_empty() {
-                text(ctx, &e.shortcut, &f.shortcut, rect(TEXT_X, y, right - TEXT_X, h - 1.0), &shortcut);
+                text(ctx, &e.shortcut, &f.shortcut, rect(TEXT_X, y, right - TEXT_X, h - 1.0), hot_text.unwrap_or(&shortcut));
             }
             if e.kind == Kind::Submenu {
                 text(ctx, "\u{E76C}", &f.chevron, rect(l.width - RIGHT - 16.0, y, 16.0, h), brush);

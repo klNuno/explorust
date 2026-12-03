@@ -81,4 +81,36 @@ impl Theme {
             }
         }
     }
+
+    /// The theme the bar's foreground draws in, decided by the same settled plan (this HWND's
+    /// own, as DWM took it) that clears its fill: its dark recipe (`Plan::dark` in render)
+    /// draws the dark theme's light ink in the light system theme too (Mica, OLED). `None`: the
+    /// bar's own theme. Never the desired material, which a queued paint before the posted apply
+    /// would draw over the old fill.
+    pub fn for_plan(&self, plan_dark: bool) -> Option<Theme> {
+        (self.light && plan_dark).then(|| {
+            let (r, g, b, _) = self.active_ind;
+            Theme::new(false, (r, g, b))
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_foreground_follows_the_settled_plan_not_the_desired_material() {
+        let light = Theme::new(true, (0, 95, 184));
+        // Light system, Mica at 100 still applied (dark recipe), Transparent pending: white ink
+        // over the dark fill the bar still clears.
+        let drawn = light.for_plan(true).expect("the dark recipe of the applied plan");
+        assert!(!drawn.light);
+        assert_eq!(drawn.text, Theme::new(false, (0, 95, 184)).text);
+        // Once Transparent is applied (light recipe): the bar's own light theme.
+        assert!(light.for_plan(false).is_none());
+        // A dark system bar never switches.
+        assert!(Theme::new(false, (0, 95, 184)).for_plan(true).is_none());
+        assert!(Theme::new(false, (0, 95, 184)).for_plan(false).is_none());
+    }
 }
