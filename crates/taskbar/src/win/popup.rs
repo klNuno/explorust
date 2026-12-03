@@ -51,7 +51,7 @@ pub struct Popup {
     surface: Surface,
     text: Text,
     format: IDWriteTextFormat,
-    scale: f32,
+    pub scale: f32,
     w: f32,
     h: f32,
 }
@@ -142,6 +142,8 @@ pub struct Flyout {
     /// Tray indexes shown, in cell order.
     pub icons: Vec<usize>,
     pub hover: Option<usize>,
+    /// The cells last drawn by a drag preview (whether one is shown, the icons in cell order).
+    pub preview: (bool, Vec<usize>),
     bitmaps: HashMap<isize, Option<ID2D1Bitmap1>>,
 }
 
@@ -173,7 +175,7 @@ impl Flyout {
         // SAFETY: the backdrop squares the corners; the flyout keeps Windows' rounded ones.
         let _ = unsafe { DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &round as *const _ as _, 4) };
         let popup = Popup::new(hwnd, w, h, scale).ok()?;
-        Some(Flyout { popup, icons, hover: None, bitmaps: HashMap::new() })
+        Some(Flyout { popup, icons, hover: None, preview: (false, Vec::new()), bitmaps: HashMap::new() })
     }
 
     pub fn set_bitmap(&mut self, hicon: isize, img: Option<shelldata::Image>) {

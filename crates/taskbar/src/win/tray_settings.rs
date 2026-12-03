@@ -50,7 +50,9 @@ struct Identity {
 pub struct Settings {
     entries: Vec<Entry>,
     live: HashMap<Registration, Identity>,
+    /// Stable ids of the icons beside the clock, then of those behind the chevron, in order.
     order: Vec<String>,
+    overflow_order: Vec<String>,
 }
 
 impl Settings {
@@ -58,7 +60,8 @@ impl Settings {
         Self {
             entries: entries(),
             live: HashMap::new(),
-            order: read_order(),
+            order: read_order(w!("Order")),
+            overflow_order: read_order(w!("OverflowOrder")),
         }
     }
 
@@ -108,20 +111,23 @@ impl Settings {
         self.live.get(&Registration::icon(icon))
     }
 
-    pub fn order(&self, icon: &Icon) -> usize {
+    /// The stored place of an icon on the bar (`promoted`) or in the flyout, `usize::MAX` when
+    /// it has none.
+    pub fn order(&self, icon: &Icon, promoted: bool) -> usize {
+        let list = if promoted { &self.order } else { &self.overflow_order };
         self.identity(icon)
-            .and_then(|id| self.order.iter().position(|key| key == &id.stable))
+            .and_then(|id| list.iter().position(|key| key == &id.stable))
             .unwrap_or(usize::MAX)
     }
 
-    pub fn save_order(&mut self, icons: &[Icon], visible: &[usize]) {
-        let active: Vec<_> = visible
-            .iter()
-            .filter_map(|&slot| self.identity(&icons[slot]).map(|id| id.stable.clone()))
-            .collect();
-        self.order.retain(|id| !active.contains(id));
-        self.order.extend(active);
-        if !write_order(&self.order) {
+    /// Stores the bar order (`visible`) and the flyout order (`overflow`) of the shown icons.
+    pub fn save_order(&mut self, icons: &[Icon], visible: &[usize], overflow: &[usize]) {
+        let ids = |slots: &[usize]| -> Vec<String> {
+            slots.iter().filter_map(|&i| self.identity(&icons[i]).map(|id| id.stable.clone())).collect()
+        };
+        let (bar, flyout) = (ids(visible), ids(overflow));
+        crate::tray_drop::merge(&mut self.order, &mut self.overflow_order, bar, flyout);
+        if !write_order(w!("Order"), &self.order) || !write_order(w!("OverflowOrder"), &self.overflow_order) {
             super::log::line("tray: could not save notification icon order");
         }
     }
@@ -296,12 +302,12 @@ fn set_value(key: PCWSTR, name: PCWSTR, kind: u32, data: &[u8], create: bool) ->
     }
 }
 
-fn read_order() -> Vec<String> {
-    string(HKEY_CURRENT_USER, PRIVATE, w!("Order"))
+fn read_order(name: PCWSTR) -> Vec<String> {
+    string(HKEY_CURRENT_USER, PRIVATE, name)
         .map_or_else(Vec::new, |s| s.lines().map(str::to_owned).collect())
 }
 
-fn write_order(order: &[String]) -> bool {
+fn write_order(name: PCWSTR, order: &[String]) -> bool {
     let bytes: Vec<u8> = order
         .join("\n")
         .encode_utf16()
@@ -310,7 +316,7 @@ fn write_order(order: &[String]) -> bool {
         .collect();
     set_value(
         PRIVATE,
-        w!("Order"),
+        name,
         windows::Win32::System::Registry::REG_SZ.0,
         &bytes,
         true,

@@ -33,6 +33,7 @@ pub mod theme;
 pub mod thumbbar;
 pub mod thumbs;
 pub mod tray;
+pub mod tray_drop;
 pub mod tray_rect;
 #[cfg(any(windows, test))]
 mod volume;

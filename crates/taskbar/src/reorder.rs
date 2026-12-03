@@ -23,10 +23,6 @@ pub fn shifted_slot(index: usize, from: usize, to: usize) -> usize {
     }
 }
 
-pub fn insert_at<T: PartialEq>(items: &mut Vec<T>, item: T, slot: usize) {
-    items.retain(|existing| *existing != item);
-    items.insert(slot.min(items.len()), item);
-}
 
 #[cfg(test)]
 mod tests {
@@ -51,16 +47,5 @@ mod tests {
             (0..4).map(|i| shifted_slot(i, 0, 2)).collect::<Vec<_>>(),
             [2, 0, 1, 3]
         );
-    }
-
-    #[test]
-    fn tray_inserts_into_the_requested_slot_without_duplicates() {
-        let mut items = vec!["a", "b", "c"];
-        insert_at(&mut items, "a", 2);
-        assert_eq!(items, ["b", "c", "a"]);
-        insert_at(&mut items, "d", 1);
-        assert_eq!(items, ["b", "d", "c", "a"]);
-        insert_at(&mut items, "c", usize::MAX);
-        assert_eq!(items, ["b", "d", "a", "c"]);
     }
 }

@@ -2,6 +2,7 @@ use super::{Bar, Ctx, Effect, LPARAM, drag};
 use crate::geom::BAR_H;
 use crate::right::{Hit, TRAY_SLOT};
 use crate::tray::{self, Event};
+use crate::tray_drop::{self, Area, BarHit, Drop};
 use crate::win::{context, scene::TrayDragView, tray_settings::Registration};
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
@@ -19,15 +20,9 @@ pub(super) struct TrayDrag {
     start: POINT,
     active: bool,
     temporary_flyout: bool,
-    target: Option<Target>,
+    target: Option<Drop>,
     last: POINT,
     x: f32,
-}
-
-#[derive(Clone, Copy)]
-enum Target {
-    Row(usize),
-    Overflow,
 }
 
 impl Bar {
@@ -94,12 +89,15 @@ impl Bar {
         movement.last = point;
         movement.active = true;
         let is_visible = self.side.tray.tray.icons[i].promoted;
+        let from = if is_visible { Area::Bar } else { Area::Overflow };
         let rect = self.window_rect();
         let scale = self.scale();
         let x = (point.x - rect.left) as f32 / scale;
         let y = (point.y - rect.top) as f32 / scale;
         let l = &self.side.layout;
         let hit = (0.0..BAR_H).contains(&y).then(|| l.hit(x, y)).flatten();
+        // Windows opens the flyout when a bar icon is dragged over the chevron or just above the
+        // notification area, so it can be dropped among the hidden icons.
         if is_visible
             && self.side.flyout.is_none()
             && (hit == Some(Hit::Chevron)
@@ -117,17 +115,23 @@ impl Bar {
             );
             movement.temporary_flyout |= self.side.flyout.is_some();
         }
-        let in_flyout = self.side.flyout.as_ref().is_some_and(|f| {
-            let mut rect = RECT::default();
-            unsafe { GetWindowRect(f.popup.hwnd, &mut rect) }.is_ok() && in_rect(point, rect)
+        let in_flyout = self.side.flyout.as_ref().and_then(|f| {
+            let mut r = RECT::default();
+            if unsafe { GetWindowRect(f.popup.hwnd, &mut r) }.is_err() || !in_rect(point, r) {
+                return None;
+            }
+            let k = f.popup.scale;
+            let slots = f.icons.len() + usize::from(from == Area::Bar);
+            Some(tray_drop::flyout_slot(slots, (point.x - r.left) as f32 / k, (point.y - r.top) as f32 / k))
         });
-        movement.target = match hit {
-            Some(Hit::Icon(slot)) => Some(Target::Row(slot)),
-            Some(Hit::Chevron) if !is_visible => Some(Target::Row(0)),
-            _ if is_visible && (in_flyout || hit == Some(Hit::Chevron)) => Some(Target::Overflow),
+        let bar_hit = match hit {
+            Some(Hit::Icon(slot)) => Some(BarHit::Icon(slot)),
+            Some(Hit::Chevron) => Some(BarHit::Chevron),
             _ => None,
         };
-        if let Some(Target::Row(slot)) = movement.target {
+        let overflow_len = self.side.flyout.as_ref().map_or(self.side.tray.overflow().len(), |f| f.icons.len());
+        movement.target = tray_drop::target(from, bar_hit, in_flyout, overflow_len);
+        if let Some(Drop { area: Area::Bar, slot }) = movement.target {
             let (left, right) = self.side.layout.icons.get(slot).copied().unwrap_or((
                 self.side.layout.quick.0 - TRAY_SLOT,
                 self.side.layout.quick.0,
@@ -138,6 +142,11 @@ impl Bar {
                 x
             };
         }
+        let cells = match movement.target {
+            Some(Drop { area: Area::Overflow, slot }) => Some((i, slot)),
+            _ => None,
+        };
+        self.side.preview_flyout(cells, &self.theme);
         self.side.pressed = None;
         self.side.on_leave();
         self.tray_drag = Some(movement);
@@ -162,14 +171,18 @@ impl Bar {
         };
         if movement.active {
             if let Some(i) = self.tray_registration(movement.from)
-                && let Some(target) = movement.target
+                && let Some(to) = movement.target
             {
-                let to = match target {
-                    Target::Row(slot) => Some(slot),
-                    Target::Overflow => None,
-                };
+                let from = if self.side.tray.tray.icons[i].promoted { Area::Bar } else { Area::Overflow };
                 self.side.tray.relocate(i, to);
-                self.side.close_flyout();
+                // A reorder inside the flyout leaves it open with the new order, like Windows;
+                // an icon leaving or joining it closes it.
+                if from == Area::Overflow && to.area == Area::Overflow && !movement.temporary_flyout {
+                    let (hwnd, monitor, scale) = self.ctx();
+                    self.side.refresh_flyout(&Ctx { hwnd, monitor, scale, theme: &self.theme });
+                } else {
+                    self.side.close_flyout();
+                }
             }
         } else {
             self.tray_click(&movement, point);
@@ -222,6 +235,7 @@ impl Bar {
 
     fn end_tray_drag(&mut self, press: TrayDrag) {
         self.side.pressed = None;
+        self.side.preview_flyout(None, &self.theme);
         if press.temporary_flyout {
             self.side.close_flyout();
         }
@@ -296,7 +310,7 @@ impl Bar {
 
     pub(super) fn tray_visual(&self) -> Option<TrayDragView> {
         let drag = self.tray_drag.as_ref().filter(|d| d.active)?;
-        let Some(Target::Row(to)) = drag.target else {
+        let Some(Drop { area: Area::Bar, slot: to }) = drag.target else {
             return None;
         };
         let i = self.tray_registration(drag.from)?;
