@@ -3,7 +3,7 @@
 
 use crate::model::{Entry, Hit, Kind, Layout, metrics::*, top_glyph};
 use render::text::{Align, Text};
-use render::style::{self, Material, Part};
+use render::style::{self, Part};
 use render::{Surface, rgba};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::*;
@@ -97,11 +97,8 @@ pub fn draw(s: &Surface, f: &Fonts, v: &View, scale: f32) -> Result<()> {
     let shortcut = s.brush(rgba(255, 255, 255, 0.6))?;
     let hover = s.brush(rgba(255, 255, 255, if v.pressed { 0.04 } else { 0.065 }))?;
     let line = s.brush(rgba(255, 255, 255, 0.084))?;
-    let fill = match style::current(Part::Menus).material {
-        Material::Windows => Some(s.brush(rgba(44, 44, 44, 1.0))?),
-        Material::Oled => Some(s.brush(rgba(0, 0, 0, 1.0))?),
-        _ => None,
-    };
+    // The tint over the menu's acrylic or Mica, its solid colour without transparency, OLED black.
+    let fill = style::base_color(Part::Menus).map(|c| s.brush(c)).transpose()?;
     s.begin();
     // SAFETY: drawing calls between begin and end on this thread's device context.
     unsafe {

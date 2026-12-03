@@ -38,6 +38,9 @@ pub struct TabView<'a> {
 pub struct View<'a> {
     pub w: f32,
     pub material: Material,
+    /// The style's base layer ([`render::style::base_color`]) and the opacity as an alpha.
+    pub base: Option<Color>,
+    pub tint: f32,
     pub tabs: Vec<TabView<'a>>,
     pub active: usize,
     pub can_back: bool,
@@ -62,11 +65,16 @@ pub struct View<'a> {
 }
 
 impl View<'_> {
+    /// A chrome row over the window's backdrop. Windows keeps File Explorer's layers; Acrylic and
+    /// Mica scale them by the opacity slider so the chrome stays one material with a bit more
+    /// tint than the backdrop; the solid fallback and OLED are opaque.
     fn layer(&self, color: Color) -> Color {
-        match self.material {
-            Material::Oled => rgba(0, 0, 0, 1.0),
-            Material::Transparent | Material::Acrylic => rgba(0, 0, 0, 0.0),
-            Material::Windows | Material::Mica => color,
+        match (self.material, self.base) {
+            (Material::Oled, _) => rgba(0, 0, 0, 1.0),
+            (_, Some(base)) if base.a >= 1.0 => Color { a: 1.0, ..color },
+            (Material::Transparent, _) => rgba(0, 0, 0, 0.0),
+            (Material::Acrylic | Material::Mica, _) => Color { a: color.a * self.tint, ..color },
+            (Material::Windows, _) => color,
         }
     }
 

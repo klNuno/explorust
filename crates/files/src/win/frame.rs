@@ -719,6 +719,8 @@ impl Frame {
         let view = chrome::View {
             w,
             material: style::current(Part::Files).material,
+            base: style::base_color(Part::Files),
+            tint: render::style::material::tint_alpha(style::current(Part::Files).opacity),
             tabs,
             active: self.active,
             can_back: t.is_some_and(|t| t.history.can_back() || !t.query.is_empty()),
