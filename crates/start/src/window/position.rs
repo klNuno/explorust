@@ -127,6 +127,7 @@ pub(super) fn rescale(hwnd: HWND) {
         let scale_changed = next.scale != s.scale;
         s.scale = next.scale;
         s.geometry = next.geometry;
+        s.reconcile_pages();
         s.scroll = s.scroll.min(s.max_scroll());
         s.dirty = true;
         Some(scale_changed)

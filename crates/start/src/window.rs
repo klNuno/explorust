@@ -247,6 +247,7 @@ fn open(search: bool, msg_time: i32) {
         }
         s.scale = bounds.scale;
         s.geometry = bounds.geometry;
+        s.reconcile_pages();
         if search {
             s.focus_search();
         }

@@ -414,27 +414,9 @@ impl Start {
         }
         let tiles = self.tiles_on_page() as isize;
         let recs = self.recs.len() as isize;
-        let cols = L::COLS as isize;
         self.focus = match (self.view, self.focus) {
-            (View::Main, Hit::Tile(i)) => {
-                let i = i as isize;
-                let j = i + dx + dy * cols;
-                if dy > 0 && j >= tiles && recs > 0 {
-                    Hit::Rec(0)
-                } else if dy < 0 && j < 0 {
-                    Hit::Search
-                } else {
-                    Hit::Tile(j.clamp(0, tiles - 1) as usize)
-                }
-            }
-            (View::Main, Hit::Rec(i)) => {
-                let j = i as isize + dx + dy * 2;
-                if j < 0 && tiles > 0 {
-                    Hit::Tile((tiles - 1) as usize)
-                } else {
-                    Hit::Rec(j.clamp(0, recs - 1) as usize)
-                }
-            }
+            (View::Main, Hit::Tile(i)) => crate::paging::tile_arrow(i, dx, dy, L::COLS, tiles as usize, recs as usize),
+            (View::Main, Hit::Rec(i)) => crate::paging::rec_arrow(i, dx, dy, tiles as usize, recs as usize),
             (View::Main, Hit::Search | Hit::None | Hit::AllApps) if dy > 0 && tiles > 0 => Hit::Tile(0),
             (View::AllApps, Hit::Row(i)) => {
                 let next = if dy > 0 { i.checked_add(1).and_then(|k| self.next_app_line(k, 1)) } else { i.checked_sub(1).and_then(|k| self.next_app_line(k, -1)) };
@@ -489,6 +471,14 @@ impl Start {
             Hit::Power => self.geometry.power(),
             Hit::PageDot(_) | Hit::None => return None,
         })
+    }
+
+    /// Page, focus and hover follow a new geometry (its pins per page) before the next frame.
+    pub fn reconcile_pages(&mut self) {
+        let (page, focus, hover) = crate::paging::reconcile(self.pinned().len(), self.geometry.per_page(), self.page, self.focus, self.hover);
+        self.page = page;
+        self.focus = focus;
+        self.hover = hover;
     }
 
     pub fn pages(&self) -> usize {

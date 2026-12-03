@@ -12,6 +12,7 @@ pub mod model;
 pub mod search;
 pub mod settings;
 pub mod strings;
+pub mod paging;
 
 #[cfg(any(target_os = "windows", test))]
 mod edit;
