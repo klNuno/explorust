@@ -11,6 +11,7 @@
 //! A part calls [`hook`] with each shell view it creates: right-click, the menu key and
 //! Shift+F10 on that view then show this menu instead of the classic one.
 
+pub mod keys;
 pub mod model;
 pub use model::CommandItem;
 
@@ -18,7 +19,7 @@ pub use model::CommandItem;
 mod win;
 
 #[cfg(target_os = "windows")]
-pub use win::{ClipboardRoute, TrackingTip, hook, hook_with_clipboard, new_item, prewarm, show, track_commands};
+pub use win::{ClipboardRoute, TrackingTip, hook, hook_with_clipboard, new_item, prewarm, show, track_commands, track_commands_from_keyboard};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClipboardVerb {

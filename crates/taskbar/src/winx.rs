@@ -166,6 +166,42 @@ mod tests {
         assert_eq!(shut, [Act::ShutDown]);
     }
 
+    fn rows(labels: impl Iterator<Item = (&'static str, bool)>) -> Vec<menu::model::Entry> {
+        use menu::model::{Entry as Row, Kind};
+        labels.map(|(raw, sub)| {
+            if raw.is_empty() {
+                return Row { kind: Kind::Separator, ..Default::default() };
+            }
+            let (label, mnemonic, shortcut) = menu::model::parse_label(raw);
+            Row { id: 1, label, mnemonic, shortcut, enabled: true, kind: if sub { Kind::Submenu } else { Kind::Command }, ..Default::default() }
+        }).collect()
+    }
+
+    #[test]
+    fn keys_d_then_a_shut_down_and_arrows_reach_the_power_submenu() {
+        use menu::keys::{Action, Key, on_key};
+        use menu::model::Hit;
+        for french in [true, false] {
+            let root = rows(entries().iter().map(|e| match e {
+                Entry::Item(i) => (i.label(french), false),
+                Entry::Power { en, fr } => (if french { *fr } else { *en }, true),
+                Entry::Separator => ("", false),
+            }));
+            let sub = rows(POWER.iter().map(|i| (i.label(french), false)));
+            let power = entries().iter().position(|e| matches!(e, Entry::Power { .. })).unwrap();
+            let (open, shut) = if french { ('d', 'a') } else { ('u', 'u') };
+            assert_eq!(on_key(&root, 0, None, 0, Key::Char(open)), Action::Activate(Hit::Row(power)), "french {french}");
+            let Action::Activate(Hit::Row(i)) = on_key(&sub, 0, Some(Hit::Row(0)), 1, Key::Char(shut)) else { panic!("french {french}") };
+            assert_eq!(POWER[i].act, Act::ShutDown);
+            // End then Up twice: Desktop, then the power submenu, Right opens it.
+            let Action::Select(Some(Hit::Row(last))) = on_key(&root, 0, None, 0, Key::End) else { panic!() };
+            let Action::Select(Some(Hit::Row(up))) = on_key(&root, 0, Some(Hit::Row(last)), 0, Key::Up) else { panic!() };
+            assert_eq!(up, power);
+            assert_eq!(on_key(&root, 0, Some(Hit::Row(up)), 0, Key::Right), Action::Open(power));
+            assert_eq!(on_key(&root, 0, Some(Hit::Row(last)), 0, Key::Down), Action::Select(Some(Hit::Row(0))));
+        }
+    }
+
     /// twinui.pcshell.dll.mui and ShutdownUX.dll.mui (fr-FR, en-US), Windows 11 24H2.
     #[test]
     fn labels_are_windows_own_strings() {

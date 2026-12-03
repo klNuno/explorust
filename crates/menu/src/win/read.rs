@@ -1,6 +1,6 @@
 //! Reads an HMENU a context menu handler filled: text, verb, state, bitmap and submenus.
 
-use crate::model::{Entry, Kind, parse_label};
+use crate::model::{Entry, Kind, mnemonic_at, parse_label};
 use crate::ClipboardVerb;
 use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -84,6 +84,7 @@ pub fn entries(cm: &IContextMenu, menu: HMENU, first: u32) -> Vec<Entry> {
                 id,
                 label,
                 mnemonic,
+                mnemonic_at: mnemonic_at(&raw),
                 shortcut,
                 verb,
                 glyph: None,

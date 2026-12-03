@@ -30,8 +30,8 @@ pub fn set_dry_power(dry: bool) {
 }
 
 /// Shows the menu with its bottom-left corner at screen (x, y); the bus command to post when the
-/// item belongs to another part.
-pub fn show(owner: HWND, x: i32, y: i32) -> Option<bus::Command> {
+/// item belongs to another part. `keyboard`: Win+X or the menu key asked for it.
+pub fn show(owner: HWND, x: i32, y: i32, keyboard: bool) -> Option<bus::Command> {
     let fr = menu::french();
     let nodes: Vec<Node> = X::entries()
         .iter()
@@ -45,7 +45,7 @@ pub fn show(owner: HWND, x: i32, y: i32) -> Option<bus::Command> {
             ),
         })
         .collect();
-    let id = menu::track(owner, x, y, &nodes, false);
+    let id = if keyboard { menu::track_from_keyboard(owner, x, y, &nodes, false) } else { menu::track(owner, x, y, &nodes, false) };
     let item = X::by_id(id)?;
     log::line(&format!("win+x picked {id} {:?}", item.act));
     match item.act {

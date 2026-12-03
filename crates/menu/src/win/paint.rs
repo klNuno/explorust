@@ -79,6 +79,23 @@ fn text(ctx: &ID2D1DeviceContext, s: &str, f: &IDWriteTextFormat, r: D2D_RECT_F,
     unsafe { ctx.DrawText(&w, f, &r, b, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL) };
 }
 
+/// A label with its access key underlined (`at`, UTF-16 units), as Windows draws keyboard cues.
+fn underlined(ctx: &ID2D1DeviceContext, f: &Fonts, s: &str, at: u32, r: D2D_RECT_F, b: &ID2D1SolidColorBrush) {
+    let w: Vec<u16> = s.encode_utf16().collect();
+    let len = if char::decode_utf16(w.iter().copied().skip(at as usize)).next().and_then(|r| r.ok()).is_some_and(|c| c.len_utf16() == 2) { 2 } else { 1 };
+    // SAFETY: a layout for this draw call, inside BeginDraw/EndDraw.
+    unsafe {
+        let layout = f.text.factory.CreateTextLayout(&w, &f.label, (r.right - r.left).max(0.0), (r.bottom - r.top).max(0.0));
+        match layout {
+            Ok(l) => {
+                let _ = l.SetUnderline(true, DWRITE_TEXT_RANGE { startPosition: at, length: len });
+                ctx.DrawTextLayout(Vector2 { X: r.left, Y: r.top }, &l, b, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            }
+            Err(_) => text(ctx, s, &f.label, r, b),
+        }
+    }
+}
+
 /// What one level shows.
 pub struct View<'a> {
     pub entries: &'a [Entry],
@@ -89,6 +106,8 @@ pub struct View<'a> {
     pub open: Option<usize>,
     pub pressed: bool,
     pub bitmaps: &'a [Option<ID2D1Bitmap1>],
+    /// Access keys underlined.
+    pub cues: bool,
 }
 
 pub fn draw(s: &Surface, f: &Fonts, v: &View, scale: f32) -> Result<()> {
@@ -157,7 +176,11 @@ pub fn draw(s: &Surface, f: &Fonts, v: &View, scale: f32) -> Result<()> {
                 text(ctx, &g.to_string(), &f.glyph, icon, brush);
             }
             let right = l.width - RIGHT - if e.kind == Kind::Submenu { CHEVRON_W } else { 0.0 };
-            text(ctx, &e.label, &f.label, rect(TEXT_X, y, (right - TEXT_X).max(0.0), h - 1.0), brush);
+            let label = rect(TEXT_X, y, (right - TEXT_X).max(0.0), h - 1.0);
+            match e.mnemonic_at.filter(|_| v.cues) {
+                Some(at) => underlined(ctx, f, &e.label, at, label, brush),
+                None => text(ctx, &e.label, &f.label, label, brush),
+            }
             if !e.shortcut.is_empty() {
                 text(ctx, &e.shortcut, &f.shortcut, rect(TEXT_X, y, right - TEXT_X, h - 1.0), hot_text.unwrap_or(&shortcut));
             }

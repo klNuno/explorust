@@ -3,6 +3,7 @@
 
 use super::paint::{self, Fonts, View};
 use super::{log, read, tip::Tip, worker};
+use crate::keys::{self, Action, Key};
 use crate::model::{self, CommandItem, Entry, Hit, Kind, Layout, Recent};
 use render::Surface;
 use render::style::{self, Native, Part, WindowStyle};
@@ -138,6 +139,8 @@ struct Ui {
     pressed: bool,
     tracking: Vec<bool>,
     tip: Option<Tip>,
+    /// Access keys underlined: the keyboard opened the menu or moved in it.
+    cues: bool,
 }
 
 thread_local! {
@@ -218,6 +221,7 @@ pub fn prewarm() {
                 done: false,
                 pressed: false,
                 tracking: vec![false],
+                cues: false,
             })
         });
         match ui {
@@ -309,6 +313,7 @@ impl Ui {
             open: l.open,
             pressed: self.pressed && depth + 1 == self.levels.len(),
             bitmaps: &l.bitmaps,
+            cues: self.cues,
         };
         if let Err(e) = paint::draw(&self.pool[l.win].surface, &self.fonts, &v, self.scale) {
             log::line(&format!("draw level {depth}: {e}"));
@@ -558,84 +563,48 @@ impl Ui {
     }
 
     fn key(&mut self, vk: u16) {
-        let Some(depth) = self.levels.len().checked_sub(1) else { return };
-        let l = &self.levels[depth];
-        let cur = l.hover;
-        let row = match cur {
-            Some(Hit::Row(r)) => Some(r),
-            _ => None,
-        };
-        let n_top = l.top.len();
-        let set = |ui: &mut Ui, h: Option<Hit>| {
-            ui.levels[depth].hover = h;
-            ui.draw(depth);
-        };
-        match VIRTUAL_KEY(vk) {
-            VK_DOWN => match cur {
-                Some(Hit::Top(_)) => set(self, model::next_row(&l.entries, None, 1).map(Hit::Row)),
-                _ => {
-                    let next = model::next_row(&l.entries, row, 1);
-                    let wrapped = matches!((row, next), (Some(a), Some(b)) if b <= a);
-                    let h = if (wrapped || row.is_none() && next.is_none()) && n_top > 0 { Some(Hit::Top(0)) } else { next.map(Hit::Row) };
-                    set(self, if row.is_none() && n_top > 0 { Some(Hit::Top(0)) } else { h });
-                }
-            },
-            VK_UP => {
-                let prev = model::next_row(&l.entries, row, -1);
-                let wrapped = matches!((row, prev), (Some(a), Some(b)) if b >= a);
-                match cur {
-                    Some(Hit::Top(_)) => set(self, model::next_row(&l.entries, None, -1).map(Hit::Row)),
-                    _ if wrapped && n_top > 0 => set(self, Some(Hit::Top(0))),
-                    _ => set(self, prev.map(Hit::Row)),
-                }
-            }
-            VK_HOME => set(self, if n_top > 0 { Some(Hit::Top(0)) } else { model::next_row(&l.entries, None, 1).map(Hit::Row) }),
-            VK_END => set(self, model::next_row(&l.entries, None, -1).map(Hit::Row)),
-            VK_RIGHT => match cur {
-                Some(Hit::Top(i)) => set(self, Some(Hit::Top((i + 1) % n_top))),
-                Some(Hit::Row(r)) if l.entries[r].kind == Kind::Submenu => self.open_sub(depth, r, true),
-                _ => {}
-            },
-            VK_LEFT => match cur {
-                Some(Hit::Top(i)) => set(self, Some(Hit::Top((i + n_top - 1) % n_top))),
-                _ if depth > 0 => self.close_from(depth),
-                _ => {}
-            },
-            VK_RETURN | VK_SPACE => {
-                if let Some(h) = cur {
-                    self.activate(depth, h, true);
-                }
-            }
-            VK_ESCAPE => {
-                if depth > 0 {
-                    self.close_from(depth);
-                } else {
-                    self.finish(None);
-                }
-            }
+        let key = match VIRTUAL_KEY(vk) {
+            VK_DOWN => Key::Down,
+            VK_UP => Key::Up,
+            VK_HOME => Key::Home,
+            VK_END => Key::End,
+            VK_RIGHT => Key::Right,
+            VK_LEFT => Key::Left,
+            VK_RETURN | VK_SPACE => Key::Enter,
+            VK_ESCAPE => Key::Escape,
             VK_F10 if !matches!(self.src, Some(Src::Commands(_))) && unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0 => {
-                self.finish(Some(Pick::More));
+                return self.finish(Some(Pick::More));
             }
-            VK_APPS => self.finish(None),
-            _ => {}
-        }
+            VK_APPS => return self.finish(None),
+            _ => return,
+        };
+        self.apply(key);
     }
 
     fn char(&mut self, c: char) {
+        self.apply(Key::Char(c));
+    }
+
+    /// Runs `keys::on_key` on the deepest level. The keyboard in use shows the access keys.
+    fn apply(&mut self, key: Key) {
         let Some(depth) = self.levels.len().checked_sub(1) else { return };
-        let hits = model::by_mnemonic(&self.levels[depth].entries, c);
-        match hits.as_slice() {
-            [] => {}
-            [one] => self.activate(depth, Hit::Row(*one), true),
-            many => {
-                let cur = match self.levels[depth].hover {
-                    Some(Hit::Row(r)) => Some(r),
-                    _ => None,
-                };
-                let next = many.iter().find(|&&i| Some(i) > cur).or(many.first()).copied();
-                self.levels[depth].hover = next.map(Hit::Row);
+        if !self.cues {
+            self.cues = true;
+            for d in 0..self.levels.len() {
+                self.draw(d);
+            }
+        }
+        let l = &self.levels[depth];
+        match keys::on_key(&l.entries, l.top.len(), l.hover, depth, key) {
+            Action::None => {}
+            Action::Select(h) => {
+                self.levels[depth].hover = h;
                 self.draw(depth);
             }
+            Action::Open(row) => self.open_sub(depth, row, true),
+            Action::Activate(h) => self.activate(depth, h, true),
+            Action::Back => self.close_from(depth),
+            Action::Close => self.finish(None),
         }
     }
 
@@ -829,6 +798,28 @@ pub struct Request<'a> {
 }
 
 thread_local! {
+    /// The next menu of this thread opens from the keyboard (Win+X, the menu key, Shift+F10).
+    static KEYBOARD_NEXT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The next menu shown on this thread was asked from the keyboard: its access keys show at once,
+/// as Windows underlines them then.
+pub fn opened_by_keyboard() {
+    KEYBOARD_NEXT.with(|k| k.set(true));
+}
+
+/// Drops a keyboard mark no popup took (the classic menu showed instead).
+pub(super) fn take_keyboard() -> bool {
+    KEYBOARD_NEXT.with(|k| k.replace(false))
+}
+
+/// `track_commands` for a menu the keyboard asked for.
+pub fn track_commands_from_keyboard(owner: HWND, at: POINT, items: &[CommandItem], centered: bool) -> Option<u32> {
+    opened_by_keyboard();
+    track_commands(owner, at, items, centered)
+}
+
+thread_local! {
     /// Worker replies that came while the UI state was borrowed (a handler pumping messages).
     static LATE: RefCell<Vec<worker::Reply>> = const { RefCell::new(Vec::new()) };
 }
@@ -879,6 +870,7 @@ pub fn run(req: Request) -> Option<Pick> {
     }
     drain_late();
     let Request { src, key, items, more, owner, at, t0, mut fill } = req;
+    let cues = take_keyboard();
     // Worker selections are passed as IDs, so only the previous family's static rows apply.
     let lookup = if matches!(src, Src::Worker(_)) { "items" } else { &key };
     let cached = with(|ui| ui.recent.get(lookup)).flatten();
@@ -896,6 +888,7 @@ pub fn run(req: Request) -> Option<Pick> {
             ui.scale = 1.0;
         }
         ui.src = Some(src);
+        ui.cues = cues;
         ui.key = key.clone();
         ui.items = items;
         ui.more = more;
