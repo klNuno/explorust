@@ -118,7 +118,9 @@ pub fn draw(s: &Surface, f: &Fonts, v: &View, scale: f32) -> Result<()> {
     // The menu's own settled plan: the tint over its acrylic or Mica, its solid colour without
     // transparency or when DWM refused it, OLED black, High Contrast's window colour.
     let plan = style::settled(s.hwnd, Part::Menus).1;
-    let fill = style::plan_base(&plan).map(|c| s.brush(c)).transpose()?;
+    // Already the role's colour (High Contrast's window colour): never recoloured as a recipe
+    // colour, which would paint a light palette's window in its text colour.
+    let fill = style::plan_base(&plan).map(|c| s.resolved_brush([c.r, c.g, c.b, c.a])).transpose()?;
     // The hot row is the selection pair and separators the text, resolved from the menu's roles
     // and drawn as they are: the system pair in High Contrast, the menu's own colours otherwise.
     let roles = s.roles();

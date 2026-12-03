@@ -71,8 +71,8 @@ pub struct View<'a> {
 impl View<'_> {
     /// A chrome row over the window's backdrop ([`crate::chrome_look`]): Explorer's own row
     /// layer over the style's extra tint, the native panes below keep Windows' opaque fill.
-    fn layer(&self, color: Color) -> Color {
-        use crate::chrome_look::{self as look, Rgba};
+    fn layer(&self, color: Color) -> Ink {
+        use crate::chrome_look::{self as look, Paint, Rgba};
         let material = match self.material {
             Material::Windows => look::Material::Windows,
             Material::Acrylic => look::Material::Acrylic,
@@ -81,8 +81,11 @@ impl View<'_> {
             Material::Oled => look::Material::Oled,
         };
         let rgba = |c: Color| Rgba { r: c.r, g: c.g, b: c.b, a: c.a };
-        let out = look::layer(material, self.base.map(rgba), rgba(color), self.contrast);
-        Color { r: out.r, g: out.g, b: out.b, a: out.a }
+        // High Contrast's window colour is drawn as it is, never recoloured as a recipe colour.
+        match look::row(material, self.base.map(rgba), rgba(color), self.contrast) {
+            Paint::Resolved(c) => Ink::Resolved([c.r, c.g, c.b, c.a]),
+            Paint::Recipe(c) => Ink::Recipe(Color { r: c.r, g: c.g, b: c.b, a: c.a }),
+        }
     }
 
     fn state(&self, h: Hit) -> Option<Color> {
