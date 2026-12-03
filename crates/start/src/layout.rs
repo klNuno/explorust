@@ -4,7 +4,7 @@
 
 mod viewport;
 #[cfg(any(windows, test))]
-pub(crate) use viewport::{Geometry, fit_work_area};
+pub(crate) use viewport::{Geometry, fit_work_area, start_bottom};
 #[cfg(windows)]
 pub(crate) use viewport::Placement;
 
@@ -226,6 +226,16 @@ mod tests {
         let layout = fit.geometry;
         assert!(layout.tile(PER_PAGE - 1).bottom() < layout.rec_baseline() - 14.0);
         assert!(layout.rec(REC_COLS * REC_ROWS - 1).bottom() <= layout.band().y);
+    }
+
+    #[test]
+    fn start_stays_above_an_auto_hidden_taskbar() {
+        // Auto-hide: the work area reaches the monitor's bottom, the bar slides in with Start.
+        assert_eq!(start_bottom(1080, 1080, Some(72)), 1008);
+        // A reserved bar already left its height out of the work area.
+        assert_eq!(start_bottom(1008, 1080, Some(72)), 1008);
+        // No taskbar on that monitor.
+        assert_eq!(start_bottom(1080, 1080, None), 1080);
     }
 
     #[test]

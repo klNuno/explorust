@@ -133,6 +133,15 @@ pub(crate) struct Placement {
     pub geometry: Geometry,
 }
 
+/// The bottom Start sits on. An auto-hidden taskbar of `bar_height` pixels takes no work area, but
+/// slides in with Start, so Start stays above it as on Windows 11.
+pub(crate) fn start_bottom(work_bottom: i32, monitor_bottom: i32, bar_height: Option<i32>) -> i32 {
+    match bar_height {
+        Some(h) => work_bottom.min(monitor_bottom - h),
+        None => work_bottom,
+    }
+}
+
 pub(crate) fn fit_work_area(
     left: i32,
     top: i32,
