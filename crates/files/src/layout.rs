@@ -6,6 +6,15 @@ pub const CMDBAR_BOTTOM: f32 = 139.0;
 /// Height of the chrome, the command bar's bottom line included.
 pub const CHROME_H: f32 = CMDBAR_BOTTOM + 1.0;
 
+/// The bottom of the chrome canvas in DIPs at `scale`: its pixel height is rounded up, so the
+/// command bar's fill reaches its last row (under the divider) at a fractional scale too.
+pub fn chrome_bottom(scale: f32) -> f32 {
+    if scale <= 0.0 {
+        return CHROME_H;
+    }
+    (CHROME_H * scale).ceil() / scale
+}
+
 pub const TAB_X: f32 = 12.0;
 pub const TAB_Y: f32 = 8.0;
 pub const TAB_W: f32 = 212.0;
@@ -290,6 +299,17 @@ pub fn first_fitting(widths: &[f32], gap: f32, room: f32) -> usize {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_command_bar_fill_covers_the_last_canvas_row_under_its_divider() {
+        for scale in [1.0f32, 1.25, 1.5, 1.75, 2.0, 2.25, 3.5] {
+            let px = (CHROME_H * scale).ceil();
+            let bottom = chrome_bottom(scale);
+            assert!((bottom * scale - px).abs() < 1e-3, "{scale}: fill ends at {} of {px} px", bottom * scale);
+            // The divider row sits inside the fill.
+            assert!(bottom >= CMDBAR_BOTTOM + 1.0);
+        }
+    }
+
     use super::*;
 
     const W: f32 = 1240.0;

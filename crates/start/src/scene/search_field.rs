@@ -91,6 +91,10 @@ impl Start {
         let ctx = &self.surface.ctx;
         // SAFETY: within BeginDraw; the clip applies to text, selection and caret only.
         unsafe { ctx.PushAxisAlignedClip(&r(&Rect::new(LEFT, b.y, RIGHT - LEFT, b.h)), D2D1_ANTIALIAS_MODE_ALIASED) };
+        // The selection pair, resolved from Start's roles: selected text over the selection fill,
+        // the rest in the text colour ([`render::style::roles::Roles::selection`]).
+        let (fill, selected) = self.surface.roles().selection(channels(self.selection_color), channels(WHITE));
+        let mut bands = Vec::new();
         if self.search_focus && !selection.is_empty() {
             let start = utf16_at(selection.start);
             let length = utf16_at(selection.end) - start;
@@ -100,17 +104,29 @@ impl Start {
                 let _ = layout.HitTestTextRange(start, length, left, 0.0, None, &mut count);
                 let mut boxes = vec![DWRITE_HIT_TEST_METRICS::default(); count as usize];
                 if layout.HitTestTextRange(start, length, left, 0.0, Some(&mut boxes), &mut count).is_ok() {
-                    for part in boxes {
-                        self.fill(&Rect::new(part.left, TOP, part.width, HEIGHT), 0.0, self.selection_color);
-                    }
+                    bands = boxes.iter().map(|part| r(&Rect::new(part.left, TOP, part.width, HEIGHT))).collect();
                 }
             }
         }
+        let resolved = |c| self.surface.resolved_brush(c).ok();
+        if let (false, Some(brush)) = (bands.is_empty(), resolved(fill)) {
+            for band in &bands {
+                // SAFETY: within BeginDraw.
+                unsafe { ctx.FillRectangle(band, &brush) };
+            }
+        }
+        let origin = Vector2 { X: left, Y: base - lines[0].baseline };
         // SAFETY: lifetime of layout and brush cover this draw.
-        unsafe {
-            ctx.DrawTextLayout(
-                Vector2 { X: left, Y: base - lines[0].baseline }, &layout, self.color(WHITE), D2D1_DRAW_TEXT_OPTIONS_NONE,
-            );
+        unsafe { ctx.DrawTextLayout(origin, &layout, self.color(WHITE), D2D1_DRAW_TEXT_OPTIONS_NONE) };
+        if let (false, Some(brush)) = (bands.is_empty(), resolved(selected)) {
+            for band in &bands {
+                // SAFETY: the selected glyphs again, clipped to their band, in the selected text colour.
+                unsafe {
+                    ctx.PushAxisAlignedClip(band, D2D1_ANTIALIAS_MODE_ALIASED);
+                    ctx.DrawTextLayout(origin, &layout, &brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
+                    ctx.PopAxisAlignedClip();
+                }
+            }
         }
         if self.search_focus && selection.is_empty() {
             self.fill(&Rect::new((left + caret_x).floor(), TOP, 1.0, HEIGHT), 0.0, WHITE);
@@ -118,4 +134,8 @@ impl Start {
         // SAFETY: balances the clip above.
         unsafe { ctx.PopAxisAlignedClip() };
     }
+}
+
+fn channels(c: Color) -> [f32; 4] {
+    [c.r, c.g, c.b, c.a]
 }

@@ -1,6 +1,8 @@
 //! Files composition layers and the drawing helpers used by its chrome.
 
 use render::{Color, Device, SwapChain};
+use render::style::roles::Roles;
+use std::cell::Cell;
 use std::rc::Rc;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::*;
@@ -86,6 +88,9 @@ pub struct Canvas {
     _target: Option<IDCompositionTarget>,
     visual: IDCompositionVisual,
     pub dpi: f32,
+    /// The window's colour roles, from its settled plan: in High Contrast, every recipe brush
+    /// takes its role's system colour ([`Roles::ink`]).
+    roles: Cell<Option<Roles>>,
 }
 
 impl Canvas {
@@ -129,7 +134,7 @@ impl Canvas {
             ctx.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             let visual = sh.device.check(sh.dcomp.CreateVisual())?;
             swap.attach(&visual)?;
-            let c = Canvas { sh, ctx, swap, _target: None, visual, dpi };
+            let c = Canvas { sh, ctx, swap, _target: None, visual, dpi, roles: Cell::new(None) };
             c.bind()?;
             Ok(c)
         }
@@ -170,17 +175,31 @@ impl Canvas {
         }
     }
 
-    fn brush(&self, c: Color) -> Option<ID2D1SolidColorBrush> {
+    /// The roles the next paint draws with, resolved once from the window's settled plan.
+    pub fn set_roles(&self, roles: Roles) {
+        self.roles.set(Some(roles));
+    }
+
+    /// The roles of the last [`Canvas::set_roles`]; the dark recipe's before any.
+    pub fn roles(&self) -> Roles {
+        self.roles.get().unwrap_or(Roles::recipe(true))
+    }
+
+    fn brush(&self, c: impl Into<Ink>) -> Option<ID2D1SolidColorBrush> {
+        let c = match c.into() {
+            Ink::Recipe(c) => render::style::roles_ink(&self.roles(), c),
+            Ink::Resolved(c) => render::style::color(c),
+        };
         unsafe { self.ctx.CreateSolidColorBrush(&c, None).ok() }
     }
 
-    pub fn fill(&self, r: D2D_RECT_F, c: Color) {
+    pub fn fill(&self, r: D2D_RECT_F, c: impl Into<Ink>) {
         if let Some(b) = self.brush(c) {
             unsafe { self.ctx.FillRectangle(&r, &b) };
         }
     }
 
-    pub fn round(&self, r: D2D_RECT_F, radius: f32, c: Color) {
+    pub fn round(&self, r: D2D_RECT_F, radius: f32, c: impl Into<Ink>) {
         if let Some(b) = self.brush(c) {
             let rr = D2D1_ROUNDED_RECT { rect: r, radiusX: radius, radiusY: radius };
             unsafe { self.ctx.FillRoundedRectangle(&rr, &b) };
@@ -193,7 +212,7 @@ impl Canvas {
     }
 
     /// Text with its baseline at `baseline`, laid out in [x0, x1], trimmed with an ellipsis.
-    pub fn text(&self, f: &Format, s: &str, x0: f32, x1: f32, baseline: f32, c: Color) {
+    pub fn text(&self, f: &Format, s: &str, x0: f32, x1: f32, baseline: f32, c: impl Into<Ink>) {
         let (Some(l), Some(b)) = (self.layout(f, s, x1 - x0), self.brush(c)) else { return };
         unsafe {
             self.ctx.DrawTextLayout(Vector2 { X: x0, Y: baseline - f.baseline }, &l, &b, D2D1_DRAW_TEXT_OPTIONS_CLIP)
@@ -250,4 +269,18 @@ impl Canvas {
 
 pub fn rect(x: f32, y: f32, w: f32, h: f32) -> D2D_RECT_F {
     D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h }
+}
+
+/// What a brush draws: a colour written in the recipe, recoloured by the roles in High Contrast,
+/// or a colour already resolved from them ([`Roles::role_or`]), drawn as it is.
+#[derive(Clone, Copy)]
+pub enum Ink {
+    Recipe(Color),
+    Resolved([f32; 4]),
+}
+
+impl From<Color> for Ink {
+    fn from(c: Color) -> Ink {
+        Ink::Recipe(c)
+    }
 }

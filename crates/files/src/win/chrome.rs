@@ -1,11 +1,12 @@
 //! The chrome above Windows' view, drawn like his File Explorer (dark, MicaBar): tab strip with
 //! the caption buttons, navigation bar with the breadcrumb (or its edit box) and the search box,
-//! command bar. Mica shows through everything not drawn here.
+//! command bar. The window's material shows through under Explorer's own row layers; the native
+//! panes below keep Windows' opaque fill, as in Windows 11's File Explorer.
 
 use crate::edit::LineEdit;
 use crate::layout::{self as L, Cmd, Hit};
 use crate::text::{self, Strings};
-use crate::win::gfx::{Canvas, rect};
+use crate::win::gfx::{Canvas, Ink, rect};
 use render::{Color, rgba};
 use render::style::Material;
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
@@ -37,7 +38,13 @@ pub struct TabView<'a> {
 
 pub struct View<'a> {
     pub w: f32,
+    /// The canvas bottom in DIPs ([`L::chrome_bottom`]), under the command bar's divider.
+    pub bottom: f32,
     pub material: Material,
+    /// The window's base layer ([`render::style::plan_base`]), `None` when nothing is added.
+    pub base: Option<Color>,
+    /// High Contrast: every row is the window colour, the brushes take the system colours.
+    pub contrast: bool,
     pub tabs: Vec<TabView<'a>>,
     pub active: usize,
     pub can_back: bool,
@@ -62,12 +69,20 @@ pub struct View<'a> {
 }
 
 impl View<'_> {
+    /// A chrome row over the window's backdrop ([`crate::chrome_look`]): Explorer's own row
+    /// layer over the style's extra tint, the native panes below keep Windows' opaque fill.
     fn layer(&self, color: Color) -> Color {
-        match self.material {
-            Material::Oled => rgba(0, 0, 0, 1.0),
-            Material::Transparent | Material::Acrylic => rgba(0, 0, 0, 0.0),
-            Material::Windows | Material::Mica => color,
-        }
+        use crate::chrome_look::{self as look, Rgba};
+        let material = match self.material {
+            Material::Windows => look::Material::Windows,
+            Material::Acrylic => look::Material::Acrylic,
+            Material::Mica => look::Material::Mica,
+            Material::Transparent => look::Material::Transparent,
+            Material::Oled => look::Material::Oled,
+        };
+        let rgba = |c: Color| Rgba { r: c.r, g: c.g, b: c.b, a: c.a };
+        let out = look::layer(material, self.base.map(rgba), rgba(color), self.contrast);
+        Color { r: out.r, g: out.g, b: out.b, a: out.a }
     }
 
     fn state(&self, h: Hit) -> Option<Color> {
@@ -216,16 +231,29 @@ fn editor(c: &Canvas, e: &LineEdit, x0: f32, x1: f32, baseline: f32, hint: &str,
     let origin = left - scroll.unwrap_or_else(|| scroll_for_caret(caret, right - left));
     c.with_clip(rect(left, L::BOX_TOP, right - left, L::BOX_H), || {
         let selection = e.selection_utf16();
-        if !selection.is_empty() {
+        // The selection pair, resolved: selected text over the selection fill, the rest of the
+        // text in the text colour ([`render::style::roles::Roles::selection`]).
+        let (fill, selected) = c.roles().selection(rgba_of(SELECTION), rgba_of(TEXT));
+        let band = (!selection.is_empty()).then(|| {
             let a = c.caret_x(f, &s, selection.start);
             let b = c.caret_x(f, &s, selection.end);
-            c.fill(rect(origin + a.min(b), L::BOX_TOP + 7.0, (a - b).abs(), L::BOX_H - 14.0), SELECTION);
+            rect(origin + a.min(b), L::BOX_TOP + 7.0, (a - b).abs(), L::BOX_H - 14.0)
+        });
+        if let Some(band) = band {
+            c.fill(band, Ink::Resolved(fill));
         }
         c.text(f, &s, origin, origin + 1_000_000.0, baseline, TEXT);
+        if let Some(band) = band {
+            c.with_clip(band, || c.text(f, &s, origin, origin + 1_000_000.0, baseline, Ink::Resolved(selected)));
+        }
         if selection.is_empty() {
             c.fill(rect((origin + caret).round(), L::BOX_TOP + 8.0, 1.0, L::BOX_H - 16.0), TEXT);
         }
     });
+}
+
+fn rgba_of(c: Color) -> [f32; 4] {
+    [c.r, c.g, c.b, c.a]
 }
 
 fn scroll_for_caret(caret: f32, width: f32) -> f32 {
@@ -257,7 +285,9 @@ pub fn address_hit(c: &Canvas, e: &LineEdit, width: f32, scroll: Option<f32>, x:
 
 fn command_bar(c: &Canvas, v: &View) {
     let w = v.w;
-    c.fill(rect(0.0, L::NAVBAR_BOTTOM, w, L::CMDBAR_BOTTOM - L::NAVBAR_BOTTOM), v.layer(LAYER));
+    // The fill reaches the canvas bottom, so the divider is drawn over it, never over the bare
+    // backdrop, at 100 and in the solid fallback too.
+    c.fill(rect(0.0, L::NAVBAR_BOTTOM, w, v.bottom - L::NAVBAR_BOTTOM), v.layer(LAYER));
     c.fill(rect(0.0, L::CMDBAR_BOTTOM, w, 1.0), CMDBAR_LINE);
     let cy = L::CMD_CY;
     let b = L::baseline(cy, 12.0);

@@ -88,7 +88,13 @@ impl Scene {
             if let Some(s) = style.filter(|s| s.material.can_tint()) {
                 let part = part.unwrap();
                 let track = rect(control.left - 132.0, y + 8.0, 80.0, 32.0);
-                let middle = y + 24.0;
+                let middle = y + 29.0;
+                self.text(
+                    tint_label(part, s.material, m.fr),
+                    &self.small,
+                    rect(track.left, y + 4.0, 132.0, 18.0),
+                    MUTED,
+                );
                 self.box_(
                     rect(track.left, middle - 2.0, 80.0, 4.0),
                     2.0,
@@ -106,7 +112,7 @@ impl Scene {
                 self.text(
                     &format!("{}%", s.opacity),
                     &self.small,
-                    rect(track.right + 9.0, y + 15.0, 43.0, 23.0),
+                    rect(track.right + 9.0, y + 20.0, 43.0, 23.0),
                     MUTED,
                 );
                 hits.push(Hit {
