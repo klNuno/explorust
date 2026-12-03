@@ -186,7 +186,8 @@ pub fn this_pc() -> Option<Pidl> {
     Pidl::parse("shell:MyComputerFolder")
 }
 
-pub fn start_folder() -> StartFolder {
+/// `HKCU\...\Explorer\Advanced\LaunchTo`, Folder Options' "Open File Explorer to".
+fn launch_to() -> Option<u32> {
     let mut value = 0u32;
     let mut size = size_of::<u32>() as u32;
     let result = unsafe {
@@ -200,7 +201,15 @@ pub fn start_folder() -> StartFolder {
             Some(&mut size),
         )
     };
-    StartFolder::from_launch_to(result.is_ok().then_some(value))
+    result.is_ok().then_some(value)
+}
+
+pub fn start_folder() -> StartFolder {
+    StartFolder::from_launch_to(launch_to())
+}
+
+pub fn new_tab_folder() -> StartFolder {
+    StartFolder::for_new_tab(launch_to())
 }
 
 const FILES_SETTINGS: PCWSTR = w!("Software\\explorust\\Files");

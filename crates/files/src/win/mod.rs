@@ -14,6 +14,7 @@ mod log;
 mod menus;
 mod move_progress;
 mod operations;
+mod place;
 mod search;
 mod share;
 mod shell;

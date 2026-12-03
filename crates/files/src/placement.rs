@@ -1,0 +1,59 @@
+//! Where a new Files window opens: centered on the work area of its monitor, at the default
+//! size, never larger than that work area.
+
+/// A screen rectangle in physical pixels, right and bottom exclusive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+impl Rect {
+    pub fn width(&self) -> i32 {
+        self.right - self.left
+    }
+
+    pub fn height(&self) -> i32 {
+        self.bottom - self.top
+    }
+}
+
+/// The rectangle of a new window of `size` on the monitor whose work area is `work`.
+pub fn centered(work: Rect, size: (i32, i32)) -> Rect {
+    let width = size.0.clamp(1, work.width().max(1));
+    let height = size.1.clamp(1, work.height().max(1));
+    let left = work.left + (work.width() - width) / 2;
+    let top = work.top + (work.height() - height) / 2;
+    Rect { left, top, right: left + width, bottom: top + height }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PRIMARY: Rect = Rect { left: 0, top: 0, right: 1920, bottom: 1032 };
+
+    #[test]
+    fn new_window_is_centered_on_the_work_area() {
+        let r = centered(PRIMARY, (1100, 680));
+        assert_eq!(r, Rect { left: 410, top: 176, right: 1510, bottom: 856 });
+    }
+
+    #[test]
+    fn new_window_is_centered_on_a_secondary_monitor_left_of_the_primary() {
+        let work = Rect { left: -2560, top: -200, right: 0, bottom: 1192 };
+        let r = centered(work, (1100, 680));
+        assert_eq!(r, Rect { left: -1830, top: 156, right: -730, bottom: 836 });
+    }
+
+    #[test]
+    fn a_work_area_smaller_than_the_default_size_clamps_the_window() {
+        let work = Rect { left: 0, top: 48, right: 1024, bottom: 768 };
+        let r = centered(work, (1100, 680));
+        assert_eq!(r, Rect { left: 0, top: 68, right: 1024, bottom: 748 });
+        let tiny = Rect { left: 100, top: 0, right: 900, bottom: 500 };
+        assert_eq!(centered(tiny, (1100, 680)), tiny);
+    }
+}

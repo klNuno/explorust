@@ -1054,8 +1054,8 @@ impl Frame {
     }
 
     fn new_tab(&mut self) {
-        if let Some(home) = shell::home() {
-            if let Err(e) = self.add_tab(&home) {
+        if let Some(start) = shell::open_start_folder(shell::new_tab_folder()) {
+            if let Err(e) = self.add_tab(&start) {
                 log::line(&format!("new tab failed: {e}"));
             }
             self.sync_edit();

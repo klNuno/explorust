@@ -1,6 +1,6 @@
 //! Each Files window has its own STA for native view calls. The bus thread dispatches jobs.
 
-use super::{frame, gfx, inbox::Inbox, log, shell, ui_language};
+use super::{frame, gfx, inbox::Inbox, log, place, shell, ui_language};
 use crate::start_folder::StartFolder;
 use shell::Pidl;
 use std::cell::RefCell;
@@ -286,8 +286,12 @@ fn resolve(destination: &Destination) -> Option<(Pidl, Option<Pidl>, String)> {
     }
 }
 
-fn show(hwnd: HWND, place: &Pidl, label: &str, request: &Open, prepared: bool) {
-    frame::show(hwnd, place);
+fn show(hwnd: HWND, folder: &Pidl, label: &str, request: &Open, prepared: bool) {
+    // A tab torn off keeps the point it was dropped at.
+    if request.position.is_none() && let Some(at) = place::center(hwnd) {
+        log::line(&format!("open {label}: placed at {},{} {}x{}", at.left, at.top, at.width(), at.height()));
+    }
+    frame::show(hwnd, folder);
     let revealed = request.requested.elapsed().as_secs_f64() * 1000.0;
     let origin = if prepared { "prepared window" } else { "new window" };
     log::line(&format!(
