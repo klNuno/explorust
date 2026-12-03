@@ -519,13 +519,16 @@ impl Side {
     /// Draws an open flyout as a drag would leave it: icon `item` dropped at cell `slot`, the
     /// others making room for it (`tray_drop::preview`, the order the drop commits), or as it is
     /// with `None`. An icon from the bar takes a cell only when the flyout has room for it.
-    pub fn preview_flyout(&mut self, drag: Option<(usize, usize)>, theme: &Theme) {
+    pub fn preview_flyout(&mut self, drag: Option<(usize, crate::tray_drop::Drop)>, theme: &Theme) {
+        use crate::tray_drop::{Area, flyout_preview};
         let Some(f) = self.flyout.as_mut() else { return };
         let cells = match drag {
-            Some((item, slot)) if f.icons.contains(&item) || f.room > 0 => crate::tray_drop::preview(&f.icons, item, slot),
-            _ => f.icons.clone(),
+            // A bar icon needs a free cell to show in the flyout.
+            Some((item, to)) if to.area == Area::Overflow && !f.icons.contains(&item) && f.room == 0 => f.icons.clone(),
+            Some((item, to)) => flyout_preview(&f.icons, item, to),
+            None => f.icons.clone(),
         };
-        let hover = drag.map(|(_, slot)| slot).filter(|&slot| slot < cells.len());
+        let hover = drag.filter(|(_, to)| to.area == Area::Overflow).map(|(_, to)| to.slot).filter(|&slot| slot < cells.len());
         if f.preview == (drag.is_some(), cells.clone()) && f.hover == hover {
             return;
         }

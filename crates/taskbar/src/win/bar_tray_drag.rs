@@ -136,11 +136,9 @@ impl Bar {
         // Along the bar the dragged icon follows the pointer; from the flyout it shows in the
         // slot the incumbents open for it (`tray_visual`).
         movement.x = if from == Area::Bar && matches!(hit, Some(Hit::Icon(_))) { Some(x) } else { None };
-        let cells = match movement.target {
-            Some(Drop { area: Area::Overflow, slot }) => Some((i, slot)),
-            _ => None,
-        };
-        self.side().preview_flyout(cells, &self.theme);
+        // The flyout previews the drop either way: a place opened for the icon, or its cell
+        // closed up while the bar shows it.
+        self.side().preview_flyout(movement.target.map(|to| (i, to)), &self.theme);
         self.side().pressed = None;
         self.side().on_leave();
         self.tray_drag = Some(movement);
@@ -339,34 +337,39 @@ impl Bar {
         Some(self.side().tray.tray.icons[i].hicon)
     }
 
-    /// The bar during a drag onto it, from the drop's own orders (`tray_drop::bar_preview`): the
-    /// incumbents in the slots the drop leaves them, a gap at the drop slot.
+    /// The bar during a drag, from the drop's own orders (`tray_drop::bar_preview`): the
+    /// incumbents in the slots the drop leaves them, the dragged icon in the gap at the drop slot
+    /// or, when it goes into the flyout, nowhere on the bar.
     pub(super) fn tray_visual(&self) -> Option<TrayDragView> {
         let drag = self.tray_drag.as_ref()?;
         let (i, p, l) = self.tray_preview()?;
-        let gap = l.icons.get(p.dragged).copied().unwrap_or((l.quick.0 - TRAY_SLOT, l.quick.0));
+        let dragged = p.dragged.map(|slot| {
+            let gap = l.icons.get(slot).copied().unwrap_or((l.quick.0 - TRAY_SLOT, l.quick.0));
+            (drag.x.unwrap_or((gap.0 + gap.1) / 2.0), self.side().tray.tray.icons[i].hicon)
+        });
         Some(TrayDragView {
             slots: p.slots.iter().map(|s| s.and_then(|k| l.icons.get(k).copied())).collect(),
             chevron: l.chevron,
-            x: drag.x.unwrap_or((gap.0 + gap.1) / 2.0),
-            icon: self.side().tray.tray.icons[i].hicon,
+            dragged,
         })
     }
 }
 
 impl Bar {
-    /// The bar a drag onto it would leave: the dragged icon, the drop's orders
-    /// (`tray_drop::bar_preview`) and the right side laid out for them.
+    /// The bar a drag would leave: the dragged icon, the drop's orders (`tray_drop::bar_preview`)
+    /// and the right side laid out for them. None when the bar does not change (no target, or a
+    /// reorder inside the flyout).
     fn tray_preview(&self) -> Option<(usize, BarPreview, Layout)> {
         let drag = self.tray_drag.as_ref().filter(|d| d.active)?;
-        let Some(Drop { area: Area::Bar, slot: to }) = drag.target else {
-            return None;
-        };
+        let to = drag.target?;
         let i = self.tray_registration(drag.from)?;
         let (visible, overflow) = {
             let side = self.side();
             (side.tray.visible(), side.tray.overflow())
         };
+        if to.area == Area::Overflow && !visible.contains(&i) {
+            return None;
+        }
         let p = tray_drop::bar_preview(&visible, &overflow, i, to);
         let l = self.side().layout_for(p.icons, p.chevron);
         Some((i, p, l))

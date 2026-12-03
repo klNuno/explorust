@@ -53,8 +53,8 @@ pub struct RightView<'a> {
 pub struct TrayDragView {
     pub slots: Vec<Option<(f32, f32)>>,
     pub chevron: Option<(f32, f32)>,
-    pub x: f32,
-    pub icon: isize,
+    /// The dragged icon's center and handle; None while it is over the flyout.
+    pub dragged: Option<(f32, isize)>,
 }
 
 pub struct Scene {
@@ -212,9 +212,9 @@ impl Scene {
                 let x = ((a + b) / 2.0 - s / 2.0).round();
                 ctx.DrawBitmap(bmp, Some(&rect(x, right::GLYPH_TOP, s, s)), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None);
             }
-            if let Some(drag) = &v.drag && let Some(Some(bmp)) = self.tray.get(&drag.icon) {
+            if let Some((x, icon)) = v.drag.as_ref().and_then(|d| d.dragged) && let Some(Some(bmp)) = self.tray.get(&icon) {
                 let s = right::TRAY_ICON;
-                ctx.DrawBitmap(bmp, Some(&rect(drag.x - s / 2.0, right::GLYPH_TOP, s, s)), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None);
+                ctx.DrawBitmap(bmp, Some(&rect(x - s / 2.0, right::GLYPH_TOP, s, s)), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None);
             }
             for (g, x) in v.glyphs.iter().zip(&l.glyphs) {
                 text::draw(ctx, &self.text, &self.glyph_fmt, &g.to_string(), *x, x + right::GLYPH, G::GLYPH_BASELINE, &ink, false);

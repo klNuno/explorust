@@ -137,16 +137,24 @@ pub fn preview<K: Copy + PartialEq>(overflow: &[K], item: K, slot: usize) -> Vec
     apply(&[], overflow, item, Drop { area: Area::Overflow, slot }).1
 }
 
-/// The bar during a drag that would drop `item` at bar `slot`, from the drop's own orders
-/// (`apply`): how many icons the bar shows after it, whether the chevron stays, and for each icon
-/// shown now (left to right) its slot after the drop (`None` for the dragged one).
-pub fn bar_preview<K: Copy + PartialEq>(bar: &[K], overflow: &[K], item: K, slot: usize) -> BarPreview {
-    let (after, rest, _) = apply(bar, overflow, item, Drop { area: Area::Bar, slot });
+/// The flyout's cells during a drag that would drop `item` at `to`, from the drop's own orders
+/// (`apply`): into the flyout the incumbents open a place for it; onto the bar it is lifted out
+/// of its cell and the cells after it close up, like Windows.
+pub fn flyout_preview<K: Copy + PartialEq>(cells: &[K], item: K, to: Drop) -> Vec<K> {
+    apply(&[], cells, item, to).1
+}
+
+/// The bar during a drag that would drop `item` at `to`, from the drop's own orders (`apply`):
+/// how many icons the bar shows after it, whether the chevron stays, and for each icon shown now
+/// (left to right) its slot after the drop (`None` for the dragged one). A bar icon dropped into
+/// the flyout is lifted out of the bar, which closes up (`dragged` None).
+pub fn bar_preview<K: Copy + PartialEq>(bar: &[K], overflow: &[K], item: K, to: Drop) -> BarPreview {
+    let (after, rest, _) = apply(bar, overflow, item, to);
     BarPreview {
         icons: after.len(),
         chevron: !rest.is_empty(),
         slots: bar.iter().map(|k| (*k != item).then(|| after.iter().position(|a| a == k)).flatten()).collect(),
-        dragged: after.iter().position(|a| *a == item).unwrap_or(0),
+        dragged: after.iter().position(|a| *a == item),
     }
 }
 
@@ -157,8 +165,8 @@ pub struct BarPreview {
     pub chevron: bool,
     /// Per icon shown now: its slot after the drop.
     pub slots: Vec<Option<usize>>,
-    /// The dragged icon's slot after the drop.
-    pub dragged: usize,
+    /// The dragged icon's slot after the drop, None when it leaves the bar.
+    pub dragged: Option<usize>,
 }
 
 #[cfg(test)]
@@ -255,18 +263,42 @@ mod tests {
     }
 
     #[test]
+    fn an_icon_dragged_from_the_flyout_onto_the_bar_leaves_its_cell_and_the_flyout_closes_up() {
+        // Flyout 1, 2, 3; 2 previewed at bar slot 0: the flyout shows 1, 3 while the bar shows 2.
+        let to = Drop { area: B, slot: 0 };
+        assert_eq!(flyout_preview(&[1, 2, 3], 2, to), vec![1, 3]);
+        // The cells the drop commits.
+        assert_eq!(flyout_preview(&[1, 2, 3], 2, to), apply(&[7, 8], &[1, 2, 3], 2, to).1);
+        // Into the flyout it is the same preview as before.
+        assert_eq!(flyout_preview(&[1, 2, 3], 3, Drop { area: O, slot: 0 }), preview(&[1, 2, 3], 3, 0));
+    }
+
+    #[test]
+    fn a_bar_icon_dragged_into_the_flyout_leaves_the_bar_which_closes_up() {
+        // Bar a, b, c; b previewed in the flyout: a and c close up in a bar one icon shorter.
+        let to = Drop { area: O, slot: 1 };
+        let p = bar_preview(&['a', 'b', 'c'], &['x'], 'b', to);
+        assert_eq!(p, BarPreview { icons: 2, chevron: true, slots: vec![Some(0), None, Some(1)], dragged: None });
+        // The bar the drop commits.
+        assert_eq!(apply(&['a', 'b', 'c'], &['x'], 'b', to).0, vec!['a', 'c']);
+        // The last bar icon into an empty flyout: no icon left, the chevron appears.
+        let p = bar_preview(&['a'], &[], 'a', Drop { area: O, slot: 0 });
+        assert_eq!(p, BarPreview { icons: 0, chevron: true, slots: vec![None], dragged: None });
+    }
+
+    #[test]
     fn an_icon_dragged_onto_the_bar_opens_a_slot_among_the_incumbents() {
         // Bar a, b, c; 'x' comes from the flyout to slot 1: a stays, b and c move one slot right
         // in a bar one icon longer; the chevron stays for 'y'.
-        let p = bar_preview(&['a', 'b', 'c'], &['x', 'y'], 'x', 1);
-        assert_eq!(p, BarPreview { icons: 4, chevron: true, slots: vec![Some(0), Some(2), Some(3)], dragged: 1 });
+        let p = bar_preview(&['a', 'b', 'c'], &['x', 'y'], 'x', Drop { area: B, slot: 1 });
+        assert_eq!(p, BarPreview { icons: 4, chevron: true, slots: vec![Some(0), Some(2), Some(3)], dragged: Some(1) });
         // Appended after the last icon; the last hidden icon leaves no chevron.
-        let p = bar_preview(&['a', 'b'], &['x'], 'x', 2);
-        assert_eq!(p, BarPreview { icons: 3, chevron: false, slots: vec![Some(0), Some(1)], dragged: 2 });
+        let p = bar_preview(&['a', 'b'], &['x'], 'x', Drop { area: B, slot: 2 });
+        assert_eq!(p, BarPreview { icons: 3, chevron: false, slots: vec![Some(0), Some(1)], dragged: Some(2) });
         // A bar icon moved along the bar: the same slots the bar drag shifts, the dragged one
         // not drawn in place.
-        let p = bar_preview(&['a', 'b', 'c'], &['x'], 'a', 2);
-        assert_eq!(p, BarPreview { icons: 3, chevron: true, slots: vec![None, Some(0), Some(1)], dragged: 2 });
+        let p = bar_preview(&['a', 'b', 'c'], &['x'], 'a', Drop { area: B, slot: 2 });
+        assert_eq!(p, BarPreview { icons: 3, chevron: true, slots: vec![None, Some(0), Some(1)], dragged: Some(2) });
         // The preview is the bar the drop commits.
         let (after, _, _) = apply(&['a', 'b', 'c'], &['x', 'y'], 'x', Drop { area: B, slot: 1 });
         assert_eq!(after, vec!['a', 'x', 'b', 'c']);
