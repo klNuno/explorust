@@ -86,9 +86,10 @@ impl Card {
 
     fn draw(&self) -> Result<()> {
         let ctx = &self.surface.ctx;
-        // One appearance for the backdrop and the text, read at each paint: a theme change
-        // while the card is up repaints both ([`render::style::material::surface_dark`]).
-        let plan = style::plan(Part::Notifications);
+        // One appearance for the backdrop and the text: the plan last applied to this card, as
+        // DWM took it, so a repaint before a pending apply reaches the card keeps the text in
+        // step with what DWM draws ([`render::style::settled`]).
+        let plan = style::settled(self.hwnd, Part::Notifications).1;
         let dark = plan.dark;
         let (primary, secondary) = if dark {
             (rgba(255, 255, 255, 1.0), rgba(255, 255, 255, 0.79))

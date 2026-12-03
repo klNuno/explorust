@@ -23,11 +23,13 @@ pub struct Rgba {
     pub a: f32,
 }
 
-/// `row` (Explorer's layer for that row) over the window's backdrop. `base`: the style's tint
-/// layer ([`render::style::base_color`]): the theme colour at the opacity slider's alpha, opaque
-/// in the solid fallback, `None` when nothing is added.
-pub fn layer(material: Material, base: Option<Rgba>, row: Rgba) -> Rgba {
+/// `row` (Explorer's layer for that row) over the window's backdrop. `base`: the window's own
+/// base layer ([`render::style::base_color`]): the theme colour at the opacity slider's alpha,
+/// opaque in the solid fallback, `None` when nothing is added. `contrast`: High Contrast is on
+/// and `base` is its window colour, which every row is, with no tint, row layer or OLED black.
+pub fn layer(material: Material, base: Option<Rgba>, row: Rgba, contrast: bool) -> Rgba {
     match (material, base) {
+        (_, Some(base)) if contrast => base,
         (Material::Oled, _) => Rgba { r: 0.0, g: 0.0, b: 0.0, a: 1.0 },
         (_, Some(base)) => over(row, base),
         // The accent policy paints the tint itself.
@@ -60,17 +62,17 @@ mod tests {
     #[test]
     fn acrylic_and_mica_at_zero_show_explorers_own_chrome_layers() {
         for m in [Material::Acrylic, Material::Mica, Material::Windows] {
-            assert_eq!(layer(m, None, ROW), ROW, "{m:?}");
+            assert_eq!(layer(m, None, ROW, false), ROW, "{m:?}");
         }
     }
 
     #[test]
     fn the_extra_tint_goes_under_the_row_and_is_opaque_at_100() {
-        let full = layer(Material::Mica, Some(BASE), ROW);
+        let full = layer(Material::Mica, Some(BASE), ROW, false);
         assert!((full.a - 1.0).abs() < 1e-6);
         // ROW over #202020: 25*0.7 + 32*0.3 = 27.1.
         assert!((full.r * 255.0 - 27.1).abs() < 0.01, "{full:?}");
-        let half = layer(Material::Acrylic, Some(Rgba { a: 0.58, ..BASE }), ROW);
+        let half = layer(Material::Acrylic, Some(Rgba { a: 0.58, ..BASE }), ROW, false);
         assert!((half.a - (0.70 + 0.58 * 0.30)).abs() < 1e-6, "{half:?}");
         // More tint never makes the row more see-through.
         assert!(half.a > ROW.a && half.a < full.a);
@@ -78,10 +80,19 @@ mod tests {
 
     #[test]
     fn the_solid_fallback_is_the_row_over_the_theme_colour_and_oled_is_black() {
-        let solid = layer(Material::Acrylic, Some(BASE), ROW);
-        assert!(close(solid, layer(Material::Windows, Some(BASE), ROW)));
+        let solid = layer(Material::Acrylic, Some(BASE), ROW, false);
+        assert!(close(solid, layer(Material::Windows, Some(BASE), ROW, false)));
         assert_eq!(solid.a, 1.0);
-        assert_eq!(layer(Material::Oled, None, ROW), Rgba { r: 0.0, g: 0.0, b: 0.0, a: 1.0 });
-        assert_eq!(layer(Material::Transparent, None, ROW).a, 0.0);
+        assert_eq!(layer(Material::Oled, None, ROW, false), Rgba { r: 0.0, g: 0.0, b: 0.0, a: 1.0 });
+        assert_eq!(layer(Material::Transparent, None, ROW, false).a, 0.0);
+    }
+
+    #[test]
+    fn high_contrast_rows_are_the_system_window_colour_with_no_tint_row_or_oled() {
+        // High Contrast Desert's window colour, opaque, as the window's base layer.
+        let window = Rgba { r: 1.0, g: 250.0 / 255.0, b: 239.0 / 255.0, a: 1.0 };
+        for m in [Material::Windows, Material::Acrylic, Material::Mica, Material::Transparent, Material::Oled] {
+            assert_eq!(layer(m, Some(window), ROW, true), window, "{m:?}");
+        }
     }
 }

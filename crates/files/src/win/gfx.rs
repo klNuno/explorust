@@ -1,6 +1,8 @@
 //! Files composition layers and the drawing helpers used by its chrome.
 
 use render::{Color, Device, SwapChain};
+use render::style::material::Plan;
+use std::cell::Cell;
 use std::rc::Rc;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::*;
@@ -86,6 +88,8 @@ pub struct Canvas {
     _target: Option<IDCompositionTarget>,
     visual: IDCompositionVisual,
     pub dpi: f32,
+    /// The window's settled plan: in High Contrast, every brush takes the system colours.
+    plan: Cell<Option<Plan>>,
 }
 
 impl Canvas {
@@ -129,7 +133,7 @@ impl Canvas {
             ctx.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             let visual = sh.device.check(sh.dcomp.CreateVisual())?;
             swap.attach(&visual)?;
-            let c = Canvas { sh, ctx, swap, _target: None, visual, dpi };
+            let c = Canvas { sh, ctx, swap, _target: None, visual, dpi, plan: Cell::new(None) };
             c.bind()?;
             Ok(c)
         }
@@ -170,7 +174,13 @@ impl Canvas {
         }
     }
 
+    /// The plan the next paint follows ([`render::style::plan_ink`]).
+    pub fn set_plan(&self, plan: Plan) {
+        self.plan.set(Some(plan));
+    }
+
     fn brush(&self, c: Color) -> Option<ID2D1SolidColorBrush> {
+        let c = render::style::plan_ink(self.plan.get().as_ref(), c);
         unsafe { self.ctx.CreateSolidColorBrush(&c, None).ok() }
     }
 

@@ -38,9 +38,13 @@ pub struct TabView<'a> {
 
 pub struct View<'a> {
     pub w: f32,
+    /// The canvas bottom in DIPs ([`L::chrome_bottom`]), under the command bar's divider.
+    pub bottom: f32,
     pub material: Material,
-    /// The style's tint layer ([`render::style::base_color`]), `None` when nothing is added.
+    /// The window's base layer ([`render::style::plan_base`]), `None` when nothing is added.
     pub base: Option<Color>,
+    /// High Contrast: every row is the window colour, the brushes take the system colours.
+    pub contrast: bool,
     pub tabs: Vec<TabView<'a>>,
     pub active: usize,
     pub can_back: bool,
@@ -77,7 +81,7 @@ impl View<'_> {
             Material::Oled => look::Material::Oled,
         };
         let rgba = |c: Color| Rgba { r: c.r, g: c.g, b: c.b, a: c.a };
-        let out = look::layer(material, self.base.map(rgba), rgba(color));
+        let out = look::layer(material, self.base.map(rgba), rgba(color), self.contrast);
         Color { r: out.r, g: out.g, b: out.b, a: out.a }
     }
 
@@ -268,7 +272,9 @@ pub fn address_hit(c: &Canvas, e: &LineEdit, width: f32, scroll: Option<f32>, x:
 
 fn command_bar(c: &Canvas, v: &View) {
     let w = v.w;
-    c.fill(rect(0.0, L::NAVBAR_BOTTOM, w, L::CMDBAR_BOTTOM - L::NAVBAR_BOTTOM), v.layer(LAYER));
+    // The fill reaches the canvas bottom, so the divider is drawn over it, never over the bare
+    // backdrop, at 100 and in the solid fallback too.
+    c.fill(rect(0.0, L::NAVBAR_BOTTOM, w, v.bottom - L::NAVBAR_BOTTOM), v.layer(LAYER));
     c.fill(rect(0.0, L::CMDBAR_BOTTOM, w, 1.0), CMDBAR_LINE);
     let cy = L::CMD_CY;
     let b = L::baseline(cy, 12.0);

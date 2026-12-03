@@ -265,7 +265,7 @@ impl Scene {
         let s = &self.surface;
         let ctx = &s.ctx;
         s.begin();
-        render::style::paint_base(ctx, render::style::Part::Taskbar);
+        s.paint_base(render::style::Part::Taskbar);
         // SAFETY: drawing calls between BeginDraw and EndDraw on this thread's context.
         unsafe {
             let k = self.scale;

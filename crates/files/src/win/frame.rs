@@ -562,10 +562,10 @@ impl Frame {
         let m = MARGINS {
             cxLeftWidth: 0, cxRightWidth: 0, cyTopHeight: self.chrome_px(), cyBottomHeight: 0
         };
-        // A refused extension leaves no backdrop under the chrome: it paints the solid colour.
-        if unsafe { DwmExtendFrameIntoClientArea(self.hwnd, &m) }.is_err() {
-            style::report_failure(Part::Files);
-        }
+        // A refused extension leaves no backdrop under the chrome: this window paints its solid
+        // colour until a later extension succeeds. The callers draw next.
+        let ok = unsafe { DwmExtendFrameIntoClientArea(self.hwnd, &m) }.is_ok();
+        let _ = style::report_margins(self.hwnd, ok);
     }
 
     fn view_rect(&self) -> RECT {
@@ -742,10 +742,15 @@ impl Frame {
         let ready = folder_view.is_some();
         let selected = folder_view.as_ref().map_or(0, |view| unsafe { view.ItemCount(SVGIO_SELECTION).unwrap_or(0) });
         let create = t.is_some_and(|t| t.path.is_some() && t.query.is_empty());
+        // This window's own plan, as DWM took its backdrop and its latest frame extension.
+        let (applied, plan) = style::settled(self.hwnd, Part::Files);
+        self.canvas.set_plan(plan);
         let view = chrome::View {
             w,
-            material: style::current(Part::Files).material,
-            base: style::base_color(Part::Files),
+            bottom: L::chrome_bottom(k),
+            material: applied.material,
+            base: style::plan_base(&plan),
+            contrast: plan.contrast.is_some(),
             tabs,
             active: self.active,
             can_back: t.is_some_and(|t| t.history.can_back() || !t.query.is_empty()),
