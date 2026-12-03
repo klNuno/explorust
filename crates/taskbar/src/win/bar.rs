@@ -9,6 +9,7 @@ use super::pin_changes::{self, Request as PinRequest};
 use super::pin_worker::{self, PinData, Update};
 use super::scene::{RightView, Scene, Slot};
 use super::side::{self, Asks, Ctx, Place, Side};
+use super::proto::Proto;
 use super::sources::Sources;
 use crate::deferred;
 use crate::lent::{self, Dropped, Kept, Later, Lent, Refused, Shared};
@@ -110,6 +111,9 @@ thread_local! {
     static BAR: Lent<Bar> = const { Lent::new() };
     /// The bar's right side, which tray and AppBar calls reach while the bar is lent (`lent`).
     static SIDE: Lent<Shared<Side>> = const { Lent::new() };
+    /// The tray and AppBar protocol state the side keeps in its own cell: tray and AppBar calls
+    /// are answered from it, also while the side is held by a popup operation (`proto`).
+    static PROTO: Lent<Shared<Proto>> = const { Lent::new() };
     /// Where the bar was at the end of its last call, for those calls.
     static PLACE: Cell<Option<Place>> = const { Cell::new(None) };
     static LATER: Later<Asks> = const { Later::new() };
@@ -250,6 +254,7 @@ pub fn run() {
 fn teardown() {
     let bar = BAR.with(|b| b.set(None));
     SIDE.with(|s| s.set(None));
+    PROTO.with(|s| s.set(None));
     PLACE.with(|p| p.set(None));
     PIN_CHANGES.with(|p| p.borrow_mut().take());
     LATER.with(|l| l.take());
@@ -422,6 +427,7 @@ fn create(class: &HSTRING) -> windows_core::Result<()> {
         let sources = Sources::new(hwnd, WM_APP_STATUS, WM_APP_AUDIO_OUTPUT);
         let side = Shared::new(Side::new(hwnd, sources.read()));
         SIDE.with(|s| s.set(Some(side.clone())));
+        PROTO.with(|s| s.set(Some(side.get().proto.clone())));
         CMD_HWND.with(|c| c.set(cmd.0 as isize));
         SHELLHOOK.with(|c| c.set(shellhook));
         let pin_changes = pin_changes::start(hwnd);
@@ -609,10 +615,10 @@ fn when_busy(on_bar: bool, msg: u32, wp: WPARAM) -> WhenBusy {
 fn tray_call(hwnd: HWND, lp: LPARAM) -> LRESULT {
     // SAFETY: for WM_COPYDATA, lParam points to a COPYDATASTRUCT valid for this message.
     let cds = unsafe { &*(lp.0 as *const windows::Win32::System::DataExchange::COPYDATASTRUCT) };
-    let side = SIDE.with(|s| s.read(Shared::clone));
+    let proto = PROTO.with(|s| s.read(Shared::clone));
     let place = PLACE.with(|p| p.get());
-    let answered = match (side, place) {
-        (Ok(side), Some(place)) => LATER.with(|later| lent::answer(&side, later, |s| s.on_copydata(cds, &place))),
+    let answered = match (proto, place) {
+        (Ok(proto), Some(place)) => LATER.with(|later| lent::answer(&proto, later, |p| p.on_copydata(cds, &place))),
         (Err(e), _) => Err(e),
         (_, None) => Err(Refused::Empty),
     };
@@ -625,7 +631,7 @@ fn tray_call(hwnd: HWND, lp: LPARAM) -> LRESULT {
             LRESULT(r)
         }
         Err(e) => {
-            log::line(&format!("WM_COPYDATA dwData {}, {} bytes: refused, right side {e:?}", cds.dwData, cds.cbData));
+            log::line(&format!("WM_COPYDATA dwData {}, {} bytes: refused, tray state {e:?}", cds.dwData, cds.cbData));
             LRESULT(0)
         }
     }
@@ -1222,7 +1228,7 @@ impl Bar {
         let cx = Ctx { hwnd, monitor, scale, theme: &self.theme };
         let asks = self.side().on_foreground(foreground, &cx);
         self.asks(asks);
-        if self.side().appbars.fullscreen {
+        if self.side().proto.get().appbars.fullscreen {
             self.slide_to(false);
         }
     }
@@ -1240,7 +1246,7 @@ impl Bar {
         }
         // The foreground can enter or leave borderless mode without changing windows.
         self.fullscreen_changed(unsafe { GetForegroundWindow() });
-        if !self.side().appbars.fullscreen {
+        if !self.side().proto.get().appbars.fullscreen {
             self.effects.push(Effect::Topmost(true));
             self.slide_to(true);
         }
@@ -1254,7 +1260,7 @@ impl Bar {
     fn surface_reveal(&mut self, event: Option<HWND>) {
         // SAFETY: a plain query.
         let current = unsafe { GetForegroundWindow() };
-        let (autohide, shown, cached) = (self.settings.autohide, self.want_shown, self.side().appbars.fullscreen);
+        let (autohide, shown, cached) = (self.settings.autohide, self.want_shown, self.side().proto.get().appbars.fullscreen);
         if !autohide || shown {
             return;
         }
@@ -1272,7 +1278,7 @@ impl Bar {
         // Start over a fullscreen app: the cached state is the app's, so read the surface's own.
         let refresh = || {
             self.fullscreen_changed(fg);
-            self.side().appbars.fullscreen
+            self.side().proto.get().appbars.fullscreen
         };
         if !crate::surfaces::reveal(autohide, shown, holds, cached, refresh) {
             return;
@@ -1452,7 +1458,7 @@ impl Bar {
                 self.place_slide();
                 // SAFETY: refresh coverage against the new display layout.
                 self.fullscreen_changed(unsafe { GetForegroundWindow() });
-                if self.side().appbars.fullscreen {
+                if self.side().proto.get().appbars.fullscreen {
                     self.effects.push(Effect::Topmost(false));
                 }
                 if let Some(scene) = self.scene.as_mut() {
@@ -2286,7 +2292,7 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
             // SAFETY: tracks the pointer leaving our own window.
             let _ = unsafe { TrackMouseEvent(&mut tme) };
-            if b.settings.autohide && !b.side().appbars.fullscreen {
+            if b.settings.autohide && !b.side().proto.get().appbars.fullscreen {
                 // SAFETY: a timer on our own window.
                 let _ = unsafe { KillTimer(Some(hwnd), TIMER_HIDE) };
                 b.slide_to(true);

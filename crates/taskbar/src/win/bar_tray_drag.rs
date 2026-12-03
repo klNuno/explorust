@@ -43,7 +43,7 @@ impl Bar {
         self.close_thumbs();
         let hit = (hwnd == self.hwnd).then(|| self.right_hit(lp)).flatten();
         self.side().hold_icon(hit);
-        let from = Registration::icon(&self.side().tray.tray.icons[i]);
+        let from = Registration::icon(&self.side().proto.get().tray.tray.icons[i]);
         self.tray_drag = Some(TrayDrag {
             from,
             owner: hwnd,
@@ -94,7 +94,7 @@ impl Bar {
         }
         movement.last = point;
         movement.active = true;
-        let is_visible = self.side().tray.tray.icons[i].promoted;
+        let is_visible = self.side().proto.get().tray.tray.icons[i].promoted;
         let from = if is_visible { Area::Bar } else { Area::Overflow };
         let rect = self.window_rect();
         let scale = self.scale();
@@ -130,7 +130,7 @@ impl Bar {
         let bar_hit = if on_bar { tray_drop::bar_hit(from, exact, x, &l.icons, (zone_left, l.quick.0)) } else { exact };
         let overflow_len = {
             let side = self.side();
-            side.flyout.as_ref().map_or(side.tray.overflow().len(), |f| f.icons.len())
+            side.flyout.as_ref().map_or_else(|| side.proto.get().tray.overflow().len(), |f| f.icons.len())
         };
         movement.target = tray_drop::target(from, bar_hit, in_flyout, overflow_len);
         // Along the bar the dragged icon follows the pointer; from the flyout it shows in the
@@ -170,8 +170,8 @@ impl Bar {
             if let Some(i) = self.tray_registration(movement.from)
                 && let Some(to) = movement.target
             {
-                let from = if self.side().tray.tray.icons[i].promoted { Area::Bar } else { Area::Overflow };
-                if let Err(e) = self.side().tray.relocate(i, to) {
+                let from = if self.side().proto.get().tray.tray.icons[i].promoted { Area::Bar } else { Area::Overflow };
+                if let Err(e) = self.side().proto.get().tray.relocate(i, to) {
                     super::log::line(&format!("tray drop not saved: {e}"));
                 }
                 // A reorder inside the flyout leaves it open with the new order, like Windows;
@@ -200,7 +200,7 @@ impl Bar {
         let Some(i) = self.tray_at(press.owner, lp) else {
             return;
         };
-        if Registration::icon(&self.side().tray.tray.icons[i]) != press.from {
+        if Registration::icon(&self.side().proto.get().tray.tray.icons[i]) != press.from {
             return;
         }
         self.last_tray_click = Some((press.owner, press.from));
@@ -319,11 +319,13 @@ impl Bar {
         let (x, y) = drag::point(lp);
         let side = self.side();
         let f = side.flyout.as_ref().filter(|f| f.popup.hwnd == hwnd)?;
-        f.icons.get(&side.tray.tray.icons, f.hit(x, y)?)
+        f.icons.get(&side.proto.get().tray.tray.icons, f.hit(x, y)?)
     }
 
     fn tray_registration(&self, key: Registration) -> Option<usize> {
         self.side()
+            .proto
+            .get()
             .tray
             .tray
             .icons
@@ -334,7 +336,7 @@ impl Bar {
     pub(super) fn tray_drag_handle(&self) -> Option<isize> {
         let drag = self.tray_drag.as_ref().filter(|d| d.active)?;
         let i = self.tray_registration(drag.from)?;
-        Some(self.side().tray.tray.icons[i].hicon)
+        Some(self.side().proto.get().tray.tray.icons[i].hicon)
     }
 
     /// The bar during a drag, from the drop's own orders (`tray_drop::bar_preview`): the
@@ -345,7 +347,7 @@ impl Bar {
         let (i, p, l) = self.tray_preview()?;
         let dragged = p.dragged.map(|slot| {
             let gap = l.icons.get(slot).copied().unwrap_or((l.quick.0 - TRAY_SLOT, l.quick.0));
-            (drag.x.unwrap_or((gap.0 + gap.1) / 2.0), self.side().tray.tray.icons[i].hicon)
+            (drag.x.unwrap_or((gap.0 + gap.1) / 2.0), self.side().proto.get().tray.tray.icons[i].hicon)
         });
         Some(TrayDragView {
             slots: p.slots.iter().map(|s| s.and_then(|k| l.icons.get(k).copied())).collect(),
@@ -365,7 +367,10 @@ impl Bar {
         let i = self.tray_registration(drag.from)?;
         let (visible, overflow) = {
             let side = self.side();
-            (side.tray.visible(), side.tray.overflow())
+            {
+                let p = side.proto.get();
+                (p.tray.visible(), p.tray.overflow())
+            }
         };
         if to.area == Area::Overflow && !visible.contains(&i) {
             return None;

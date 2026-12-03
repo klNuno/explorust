@@ -2,7 +2,8 @@
 //! lent: Windows dispatches incoming sent messages inside the holder's own sent-message waits
 //! (window icon and title lookups) and COM modal loops. Such a message must not be lost:
 //! - tray and AppBar calls (`Shell_NotifyIcon`, `SHAppBarMessage`) are answered at once from the
-//!   right side's own cell (`answer`), and the bar work they ask for waits in `Later`;
+//!   tray and AppBar state's own cell (`answer`, `win::proto`), which no popup, status or audio
+//!   operation holds across a wait, and the bar work they ask for waits in `Later`;
 //! - posted messages that carry only values wait in `Kept` and are replayed once the holder returns;
 //! - what can be neither answered nor kept is counted for the log (`Dropped`).
 
@@ -120,9 +121,9 @@ impl<A: Merge> Later<A> {
     }
 }
 
-/// Answers a tray or AppBar call from the right side's own cell, whether or not the bar is lent:
+/// Answers a tray or AppBar call from the protocol cell, whether or not the bar or side is lent:
 /// `(result, post)`, `post` true when the caller must post the message that does the bar work.
-/// Busy only when the side itself is lent (logged by the caller).
+/// Busy only when that cell itself is held (logged by the caller).
 pub fn answer<S, A: Merge, R>(side: &Shared<S>, later: &Later<A>, f: impl FnOnce(&mut S) -> (R, A)) -> Result<(R, bool), Refused> {
     let (r, asks) = {
         let mut s = side.try_get()?;
@@ -339,6 +340,66 @@ mod tests {
         assert_eq!(nested, Some(Ok((1, true))), "the nested NIM_ADD is answered TRUE");
         assert!(changed);
         assert_eq!(side.get().icons, [100, 7]);
+    }
+
+    /// The protocol cell (`win::proto::Proto`): icons, and the flyout cells GetRect answers from.
+    #[derive(Default)]
+    struct Tray {
+        icons: Vec<u32>,
+        flyout: Option<Vec<u32>>,
+    }
+
+    /// The side as `win::side::Side` holds it: popup state, and the protocol cell beside it.
+    struct PopupSide {
+        tray: Shared<Tray>,
+        flyout: Option<Vec<u32>>,
+    }
+
+    /// The cell `win::bar::tray_call` answers from (`PROTO`).
+    fn tray_cell(side: &Shared<PopupSide>) -> Shared<Tray> {
+        side.get().tray.clone()
+    }
+
+    /// GetRect: the flyout cell of `uid`, 1-based, from the published cells; else 0.
+    fn get_rect(tray: &Shared<Tray>, later: &Later<Asks>, uid: u32) -> Result<(isize, bool), Refused> {
+        answer(tray, later, |t| {
+            let cell = t.flyout.as_ref().and_then(|f| f.iter().position(|&i| i == uid)).map_or(0, |c| c as isize + 1);
+            (cell, Asks::default())
+        })
+    }
+
+    /// `win::side::Side::open_flyout`: the cells are read in one statement, the window is made
+    /// with the side held (`create`, which dispatches sent messages), then the cells are published.
+    fn open_flyout(side: &Shared<PopupSide>, create: impl FnOnce()) {
+        let mut s = side.get();
+        let cells = s.tray.get().icons.clone();
+        create();
+        s.flyout = Some(cells.clone());
+        s.tray.get().flyout = Some(cells);
+    }
+
+    #[test]
+    fn a_tray_add_and_a_getrect_nested_in_a_popup_operation_are_answered() {
+        // Opening the flyout, a tooltip or a drag preview holds the side across window creation or a
+        // draw, which dispatches incoming sent messages: here a NIM_ADD, then a GetRect.
+        let side = Shared::new(PopupSide { tray: Shared::new(Tray { icons: vec![1, 2], flyout: Some(vec![1, 2]) }), flyout: None });
+        let cell = tray_cell(&side);
+        let later = Later::new();
+        let mut nested = None;
+        open_flyout(&side, || nested = Some((add_to(&cell, &later, 3), get_rect(&cell, &later, 2))));
+        let (added, rect) = nested.unwrap();
+        assert_eq!(added, Ok((1, true)), "the nested NIM_ADD is answered TRUE, its redraw posted once");
+        assert_eq!(rect, Ok((2, false)), "the nested GetRect answers the survivor's cell");
+        assert_eq!(cell.get().icons, [1, 2, 3]);
+        assert_eq!(later.take(), Some(Asks { redraw: true, work_area: false }));
+        assert_eq!(get_rect(&cell, &later, 2), Ok((2, true)), "the published cells answer after the open");
+    }
+
+    fn add_to(tray: &Shared<Tray>, later: &Later<Asks>, uid: u32) -> Result<(isize, bool), Refused> {
+        answer(tray, later, |t| {
+            t.icons.push(uid);
+            (1, Asks { redraw: true, ..Default::default() })
+        })
     }
 
     /// The bar's replay: each kept message runs through `with_bar`, which drains again after it.
