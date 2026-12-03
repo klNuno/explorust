@@ -195,6 +195,18 @@ impl Flyout {
         right::flyout_hit(self.icons.len(), x_px as f32 / k, y_px as f32 / k)
     }
 
+    /// Screen rect of cell `i`, what Shell_NotifyIconGetRect answers for an icon shown here.
+    pub fn cell_rect(&self, i: usize) -> crate::appbar::Rect {
+        let mut r = RECT::default();
+        // SAFETY: reads our own window's rect.
+        let _ = unsafe { GetWindowRect(self.popup.hwnd, &mut r) };
+        let (cx, cy) = right::flyout_cell(i);
+        let k = self.popup.scale;
+        let (l, t) = (r.left + (cx * k).round() as i32, r.top + (cy * k).round() as i32);
+        let side = (right::FLYOUT_CELL * k).round() as i32;
+        crate::appbar::Rect::new(l, t, l + side, t + side)
+    }
+
     /// Screen center of cell `i`, the point given to version 4 icons.
     pub fn cell_center(&self, i: usize) -> (i32, i32) {
         let mut r = RECT::default();

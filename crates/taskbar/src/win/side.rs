@@ -9,8 +9,9 @@ use super::popup::{self, Flyout, Popup};
 use super::status::{Status, Watch};
 use super::trayhost::{self, TrayHost};
 use crate::appbar::Rect;
-use crate::right::{Hit, Layout, Tip};
+use crate::right::{Hit, Layout, Quick, Tip};
 use crate::theme::Theme;
+use crate::tray_rect;
 use crate::tray::Event;
 use std::time::Instant;
 use windows::Win32::Foundation::{HWND, RECT};
@@ -41,6 +42,8 @@ pub struct Side {
     wheel: crate::volume::Wheel,
     pub status: Status,
     pub layout: Layout,
+    /// Bar width, clock right edge and clock width of the last layout, in DIPs.
+    metrics: (f32, f32, f32),
     pub hover: Option<Hit>,
     pub pressed: Option<Hit>,
     pub flyout: Option<Flyout>,
@@ -100,6 +103,7 @@ impl Side {
             wheel: Default::default(),
             status,
             layout: Layout::new(1280.0, 1261.0, 60.0, 0, false, 2),
+            metrics: (1280.0, 1261.0, 60.0),
             hover: None,
             pressed: None,
             flyout: None,
@@ -155,9 +159,8 @@ impl Side {
 
     /// Recomputes the layout for the clock's width and the promoted icons.
     pub fn relayout(&mut self, width: f32, clock_right: f32, clock_w: f32) {
-        let icons = self.tray.visible().len();
-        let chevron = !self.tray.tray.overflow().is_empty();
-        let l = Layout::new(width, clock_right, clock_w, icons, chevron, self.glyphs().len());
+        self.metrics = (width, clock_right, clock_w);
+        let l = self.fresh_layout();
         if l != self.layout {
             log::line(&format!(
                 "right side: chevron {:?} icons {:?} quick {:?} glyphs {:?} clock {:?}",
@@ -165,6 +168,13 @@ impl Side {
             ));
             self.layout = l;
         }
+    }
+
+    /// The layout of the current icons and glyphs on the last laid out bar width and clock.
+    fn fresh_layout(&self) -> Layout {
+        let (width, clock_right, clock_w) = self.metrics;
+        let chevron = !self.tray.tray.overflow().is_empty();
+        Layout::new(width, clock_right, clock_w, self.tray.visible().len(), chevron, self.glyphs().len())
     }
 
     /// Icon handles of the promoted icons, left to right.
@@ -200,6 +210,7 @@ impl Side {
                 asks.work_area = out.work_area;
                 (out.result, asks)
             }
+            3 => (self.icon_rect(data, cx), asks),
             n => {
                 log::line(&format!("WM_COPYDATA dwData {n}, {} bytes: ignored", data.len()));
                 (0, asks)
@@ -207,15 +218,51 @@ impl Side {
         }
     }
 
+    /// Shell_NotifyIconGetRect: one corner of the icon's screen rect as MAKELONG(x, y), 0 when
+    /// the icon is unknown.
+    fn icon_rect(&mut self, data: &[u8], cx: &Ctx) -> isize {
+        let hex: String = data.iter().take(64).map(|b| format!("{b:02x}")).collect();
+        let Some(q) = tray_rect::parse(data) else {
+            log::line(&format!("icon rect: unreadable payload of {} bytes: {hex}", data.len()));
+            return 0;
+        };
+        let Some(i) = tray_rect::find(&self.tray.tray.icons, &q) else {
+            log::line(&format!("icon rect {:?}: no icon for {} bytes {hex}", q.corner, data.len()));
+            return 0;
+        };
+        let bar = to_rect(cx.bar_rect());
+        let on_bar = |span| tray_rect::on_bar(bar, cx.monitor.bottom, cx.scale, span);
+        // The icons may have changed since the last paint: lay them out now, without painting.
+        let layout = self.fresh_layout();
+        let promoted = self.tray.visible().iter().position(|&v| v == i).and_then(|slot| layout.icons.get(slot).copied()).map(on_bar);
+        let cell = self.flyout.as_ref().and_then(|f| f.icons.iter().position(|&v| v == i).map(|c| f.cell_rect(c)));
+        let chevron = layout.chevron.map(on_bar);
+        let Some(r) = tray_rect::anchor(promoted, cell, chevron) else {
+            log::line(&format!("icon rect {:?} {:#x}/{}: not shown", q.corner, self.tray.tray.icons[i].hwnd, self.tray.tray.icons[i].uid));
+            return 0;
+        };
+        let icon = &self.tray.tray.icons[i];
+        log::line(&format!(
+            "icon rect {:?} {:#x}/{} ({} bytes): {},{},{},{} from {}",
+            q.corner, icon.hwnd, icon.uid, data.len(), r.left, r.top, r.right, r.bottom,
+            if promoted.is_some() { "bar" } else if cell.is_some() { "flyout" } else { "chevron" }
+        ));
+        tray_rect::answer(r, q.corner)
+    }
+
     /// The work area the taskbar and the AppBars leave.
     pub fn work_area(&self, monitor: RECT, reserved: Rect) -> Rect {
         self.appbars.bars.work_area(to_rect(monitor), reserved)
     }
 
-    /// Drops dead icons and bars.
-    pub fn prune(&mut self) -> Asks {
+    /// Drops dead icons and bars. An open overflow flyout follows the compacted icon list, so
+    /// its cells never name a removed icon's index.
+    pub fn prune(&mut self, cx: &Ctx) -> Asks {
         let mut a = Asks::default();
         a.redraw = self.tray.prune();
+        if a.redraw {
+            self.refresh_flyout(cx);
+        }
         a.work_area = self.appbars.prune();
         a
     }
@@ -355,7 +402,14 @@ impl Side {
         if right_button {
             let kind = match hit {
                 Some(Hit::Clock) => context::Kind::Clock,
-                Some(Hit::QuickSettings) => context::Kind::QuickSettings,
+                Some(Hit::QuickSettings) => {
+                    let x = (Self::cursor().0 - cx.bar_rect().left) as f32 / cx.scale;
+                    match self.layout.quick_at(x) {
+                        Quick::Network => context::Kind::Network,
+                        Quick::Volume => context::Kind::Volume,
+                        Quick::Battery => context::Kind::Battery,
+                    }
+                }
                 Some(Hit::ShowDesktop) => context::Kind::ShowDesktop,
                 _ => context::Kind::Taskbar,
             };

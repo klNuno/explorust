@@ -16,7 +16,9 @@ const LOGO: &[u8] = include_bytes!("../../../settings/res/explorust.ico");
 pub enum Kind {
     Taskbar,
     Clock,
-    QuickSettings,
+    Network,
+    Volume,
+    Battery,
     ShowDesktop,
     Explorust,
 }
@@ -27,6 +29,7 @@ enum Action {
     Guard(&'static str),
     Settings,
     Desktop,
+    Separator,
 }
 
 use Action::*;
@@ -40,10 +43,25 @@ const CLOCK: &[Entry] = &[
     ("Adjust date and time", "Ajuster la date et l’heure", Open("ms-settings:dateandtime"), '\u{E823}'),
     ("Notification settings", "Paramètres des notifications", Open("ms-settings:notifications"), '\u{E7ED}'),
 ];
-const QUICK_SETTINGS: &[Entry] = &[
-    ("Open volume mixer", "Ouvrir le mélangeur de volume", Open("ms-settings:apps-volume"), '\u{E767}'),
+// The quick settings icons' menus, with Windows' wording and the pages it opens.
+const NETWORK: &[Entry] = &[
+    ("Diagnose network problems", "Diagnostiquer les problèmes de réseau", Open(NETWORK_TROUBLESHOOTER), '\u{E90F}'),
+    ("Perform speed test", "Effectuer un test de vitesse", Open(SPEED_TEST), '\u{EC4A}'),
+    ("Network and Internet settings", "Paramètres réseau et Internet", Open("ms-settings:network"), '\u{E713}'),
+];
+const VOLUME: &[Entry] = &[
+    ("Troubleshoot sound problems", "Résoudre les problèmes de son", Open(SOUND_TROUBLESHOOTER), ' '),
+    ("", "", Separator, ' '),
+    ("Open volume mixer", "Ouvrir le mélangeur de volume", Open("ms-settings:apps-volume"), '\u{E713}'),
     ("Sound settings", "Paramètres audio", Open("ms-settings:sound"), '\u{E713}'),
 ];
+const BATTERY: &[Entry] = &[
+    ("Power and sleep settings", "Paramètres d’alimentation et de mise en veille", Open("ms-settings:powersleep"), '\u{E713}'),
+];
+// The Get Help entry points Windows 11's own tray icons open (SystemTray.dll of build 26300).
+const NETWORK_TROUBLESHOOTER: &str = "ms-contact-support://?ActivationType=NetworkDiagnostics&invoker=SystemTrayIcon";
+const SOUND_TROUBLESHOOTER: &str = "ms-contact-support://windows-speaker-icon";
+const SPEED_TEST: &str = "https://www.bing.com/search?q=speed+test";
 const DESKTOP: &[Entry] = &[("Show desktop", "Afficher le bureau", Desktop, '\u{E7F4}')];
 const EXPLORUST: &[Entry] = &[
     ("Return to Windows Explorer", "Revenir à l’explorateur Windows", Guard("--fallback"), '\u{E8DA}'),
@@ -55,13 +73,18 @@ pub fn show(owner: HWND, x: i32, y: i32, kind: Kind) {
     let entries = match kind {
         Kind::Taskbar => TASKBAR,
         Kind::Clock => CLOCK,
-        Kind::QuickSettings => QUICK_SETTINGS,
+        Kind::Network => NETWORK,
+        Kind::Volume => VOLUME,
+        Kind::Battery => BATTERY,
         Kind::ShowDesktop => DESKTOP,
         Kind::Explorust => EXPLORUST,
     };
     let french = menu::french();
     let nodes: Vec<_> = entries.iter().enumerate()
-        .map(|(i, &(en, fr, _, glyph))| Node::Item(i as u32 + 1, if french { fr } else { en }.into(), glyph))
+        .map(|(i, &(en, fr, action, glyph))| match action {
+            Separator => Node::Separator,
+            _ => Node::Item(i as u32 + 1, if french { fr } else { en }.into(), glyph),
+        })
         .collect();
     let id = menu::track(owner, x, y, &nodes, false);
     log::line(&format!("context menu {kind:?}: picked {id}"));
@@ -80,6 +103,7 @@ pub fn show(owner: HWND, x: i32, y: i32, kind: Kind) {
                 None => actions::launch(Launch::Path("ms-settings:taskbar".into())),
             }
         }
+        Separator => {}
         Desktop => {
             let ok = bus::post(bus::Command::ShowDesktop, 0);
             log::line(&format!("context show desktop: posted {ok}"));

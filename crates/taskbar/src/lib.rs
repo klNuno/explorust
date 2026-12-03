@@ -12,6 +12,7 @@ pub mod anchor;
 pub mod appbar;
 pub mod appcommand;
 pub mod geom;
+pub mod icon_order;
 pub mod jump;
 pub mod media_queue;
 pub mod model;
@@ -32,6 +33,7 @@ pub mod theme;
 pub mod thumbbar;
 pub mod thumbs;
 pub mod tray;
+pub mod tray_rect;
 #[cfg(any(windows, test))]
 mod volume;
 pub mod winx;

@@ -22,6 +22,14 @@ pub enum Tip {
     Status,
 }
 
+/// One icon of the quick settings button, left to right; each has its own context menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Quick {
+    Network,
+    Volume,
+    Battery,
+}
+
 pub fn tip(hit: Option<Hit>, slot: Option<usize>, closed_pin: bool) -> Option<Tip> {
     match (hit, slot, closed_pin) {
         (Some(Hit::Icon(i)), _, _) => Some(Tip::Tray(i)),
@@ -118,6 +126,20 @@ impl Layout {
         })
     }
 
+    /// The quick settings icon nearest to x: network, volume, then battery when there is one.
+    pub fn quick_at(&self, x: f32) -> Quick {
+        let i = self
+            .glyphs
+            .iter()
+            .enumerate()
+            .min_by(|a, b| {
+                let d = |l: f32| (x - (l + GLYPH / 2.0)).abs();
+                d(*a.1).total_cmp(&d(*b.1))
+            })
+            .map_or(0, |(i, _)| i);
+        [Quick::Network, Quick::Volume, Quick::Battery][i.min(2)]
+    }
+
     /// The (left, right) of a hit's button.
     pub fn span(&self, h: Hit) -> Option<(f32, f32)> {
         match h {
@@ -212,6 +234,20 @@ mod tests {
                 assert!(!l.speaker_at(l.glyphs[2] + GLYPH / 2.0, 24.0));
             }
         }
+    }
+
+    #[test]
+    fn each_quick_settings_icon_has_its_own_menu() {
+        let l = Layout::new(1280.0, 1261.0, 61.0, 1, true, 2);
+        // Network glyph 1138..1154, volume 1168..1184, the button 1130..1192.
+        assert_eq!(l.quick_at(1131.0), Quick::Network);
+        assert_eq!(l.quick_at(1150.0), Quick::Network);
+        assert_eq!(l.quick_at(1175.0), Quick::Volume);
+        assert_eq!(l.quick_at(1191.0), Quick::Volume);
+        let l = Layout::new(1280.0, 1261.0, 61.0, 0, false, 3);
+        assert_eq!(l.quick_at(l.glyphs[0] + 8.0), Quick::Network);
+        assert_eq!(l.quick_at(l.glyphs[1] + 8.0), Quick::Volume);
+        assert_eq!(l.quick_at(l.glyphs[2] + 8.0), Quick::Battery);
     }
 
     #[test]
