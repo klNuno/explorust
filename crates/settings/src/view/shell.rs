@@ -78,11 +78,12 @@ impl Scene {
                 self.box_(r, 6.0, CARD, Some(BORDER));
                 let coming = item.status == Status::Coming;
                 let raw = m.values.get(id as usize).copied().flatten();
-                let control_w = match item.kind {
-                    Kind::Toggle => 130.0,
+                let (control_w, list_w) = match item.kind {
+                    Kind::Toggle => (130.0, 0.0),
                     Kind::Choices(list) => {
                         let widest = list.iter().map(|c| self.width(if m.fr { c.2 } else { c.1 })).fold(0.0, f32::max);
-                        layout::dropdown_width(widest, layout::CHOICE_PAD, layout::CHOICE_W.min(width * 0.42), width * 0.55)
+                        let shown = self.width(value_label(item, raw, m.fr));
+                        layout::choice_widths(shown, widest, layout::CHOICE_W.min(width * 0.42), width * 0.55)
                     }
                 };
                 let control = rect(r.right - 16.0 - control_w, y - GAP - ITEM + 15.0, control_w, 32.0);
@@ -128,7 +129,7 @@ impl Scene {
                         self.text(value_label(item, raw, m.fr), &self.ui, rect(control.left + 10.0, control.top + 7.0, control_w - layout::CHOICE_PAD, 22.0), dim(TEXT));
                         self.icon("\u{E70D}", control.right - 26.0, control.top + 8.0, dim(MUTED));
                         if m.menu == Some(id) {
-                            anchor = Some((control, id, item, raw));
+                            anchor = Some((control, list_w, id, item, raw));
                         }
                     }
                 }
@@ -136,8 +137,8 @@ impl Scene {
             y += SECTION_GAP;
         }
         unsafe { self.surface.ctx.PopAxisAlignedClip() };
-        if let Some((r, id, item, raw)) = anchor {
-            self.choices(m, r, id, item, raw, h, hits);
+        if let Some((r, w, id, item, raw)) = anchor {
+            self.choices(m, r, w, id, item, raw, h, hits);
         }
         if let Some(r) = tip {
             let text = tr(m.fr, "Coming to explorust", "Bientôt dans explorust");
@@ -159,11 +160,10 @@ impl Scene {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn choices(&self, m: &Model, anchor: D2D_RECT_F, id: u8, item: &Item, raw: Option<u32>, h: f32, hits: &mut Vec<Hit>) {
+    fn choices(&self, m: &Model, anchor: D2D_RECT_F, w: f32, id: u8, item: &Item, raw: Option<u32>, h: f32, hits: &mut Vec<Hit>) {
         let Kind::Choices(list) = item.kind else { return };
         let selected = options::choice_index(list, raw, item.default);
         let height = list.len() as f32 * PICK + 12.0;
-        let w = (anchor.right - anchor.left).max(200.0);
         let y = if anchor.bottom + height + FOOTER > h { anchor.top - height - 3.0 } else { anchor.bottom + 3.0 };
         let x = anchor.right - w;
         self.box_(rect(x, y, w, height), 8.0, rgba(32, 39, 60, 1.0), Some(BORDER));
@@ -182,7 +182,7 @@ impl Scene {
             if i == selected {
                 self.box_(rect(x + 6.0, top + 10.0, 3.0, 14.0), 1.5, ACCENT, None);
             }
-            self.text(if m.fr { c.2 } else { c.1 }, &self.ui, rect(x + 16.0, top + 7.0, w - 28.0, 22.0), TEXT);
+            self.text(if m.fr { c.2 } else { c.1 }, &self.ui, rect(x + 16.0, top + 7.0, w - layout::LIST_PAD, 22.0), TEXT);
             hits.push(Hit { action, rect: r, scrolls: false });
         }
     }
