@@ -53,6 +53,9 @@ pub struct Side {
     /// The tray icon told NIN_POPUPOPEN, to tell it NIN_POPUPCLOSE.
     popup_open: Option<usize>,
     logo: Option<context::Logo>,
+    /// Throttles the Shell_NotifyIconGetRect lines apps cause by polling.
+    rect_log: tray_rect::AnswerLog,
+    started: Instant,
 }
 
 /// Where the bar is, for the side's coordinates.
@@ -112,6 +115,8 @@ impl Side {
             tip_hover: None,
             popup_open: None,
             logo,
+            rect_log: Default::default(),
+            started: Instant::now(),
         }
     }
 
@@ -173,7 +178,7 @@ impl Side {
     /// The layout of the current icons and glyphs on the last laid out bar width and clock.
     fn fresh_layout(&self) -> Layout {
         let (width, clock_right, clock_w) = self.metrics;
-        let chevron = !self.tray.tray.overflow().is_empty();
+        let chevron = !self.tray.overflow().is_empty();
         Layout::new(width, clock_right, clock_w, self.tray.visible().len(), chevron, self.glyphs().len())
     }
 
@@ -221,13 +226,18 @@ impl Side {
     /// Shell_NotifyIconGetRect: one corner of the icon's screen rect as MAKELONG(x, y), 0 when
     /// the icon is unknown.
     fn icon_rect(&mut self, data: &[u8], cx: &Ctx) -> isize {
+        let now = self.started.elapsed().as_millis() as u64;
         let hex: String = data.iter().take(64).map(|b| format!("{b:02x}")).collect();
         let Some(q) = tray_rect::parse(data) else {
-            log::line(&format!("icon rect: unreadable payload of {} bytes: {hex}", data.len()));
+            if let Some(skipped) = self.rect_log.admit(&hex, "unreadable", now) {
+                log::line(&format!("icon rect: unreadable payload of {} bytes: {hex}{}", data.len(), repeats(skipped)));
+            }
             return 0;
         };
         let Some(i) = tray_rect::find(&self.tray.tray.icons, &q) else {
-            log::line(&format!("icon rect {:?}: no icon for {} bytes {hex}", q.corner, data.len()));
+            if let Some(skipped) = self.rect_log.admit(&hex, "no icon", now) {
+                log::line(&format!("icon rect {:?}: no icon for {} bytes {hex}{}", q.corner, data.len(), repeats(skipped)));
+            }
             return 0;
         };
         let bar = to_rect(cx.bar_rect());
@@ -237,16 +247,19 @@ impl Side {
         let promoted = self.tray.visible().iter().position(|&v| v == i).and_then(|slot| layout.icons.get(slot).copied()).map(on_bar);
         let cell = self.flyout.as_ref().and_then(|f| f.icons.iter().position(|&v| v == i).map(|c| f.cell_rect(c)));
         let chevron = layout.chevron.map(on_bar);
+        let icon = &self.tray.tray.icons[i];
+        let key = format!("{:?} {:#x}/{}", q.corner, icon.hwnd, icon.uid);
         let Some(r) = tray_rect::anchor(promoted, cell, chevron) else {
-            log::line(&format!("icon rect {:?} {:#x}/{}: not shown", q.corner, self.tray.tray.icons[i].hwnd, self.tray.tray.icons[i].uid));
+            if let Some(skipped) = self.rect_log.admit(&key, "not shown", now) {
+                log::line(&format!("icon rect {key}: not shown{}", repeats(skipped)));
+            }
             return 0;
         };
-        let icon = &self.tray.tray.icons[i];
-        log::line(&format!(
-            "icon rect {:?} {:#x}/{} ({} bytes): {},{},{},{} from {}",
-            q.corner, icon.hwnd, icon.uid, data.len(), r.left, r.top, r.right, r.bottom,
-            if promoted.is_some() { "bar" } else if cell.is_some() { "flyout" } else { "chevron" }
-        ));
+        let from = if promoted.is_some() { "bar" } else if cell.is_some() { "flyout" } else { "chevron" };
+        let value = format!("{},{},{},{} from {from}", r.left, r.top, r.right, r.bottom);
+        if let Some(skipped) = self.rect_log.admit(&key, &value, now) {
+            log::line(&format!("icon rect {key} ({} bytes): {value}{}", data.len(), repeats(skipped)));
+        }
         tray_rect::answer(r, q.corner)
     }
 
@@ -442,7 +455,7 @@ impl Side {
         if self.flyout.is_some() {
             return None;
         }
-        let icons = self.tray.tray.overflow();
+        let icons = self.tray.overflow();
         let x = self.layout.chevron.map_or(self.layout.left() - crate::right::TRAY_SLOT / 2.0, |(a, b)| (a + b) / 2.0);
         let anchor = cx.screen_x(x);
         self.flyout = Flyout::open(icons.clone(), anchor, cx.popup_top(), cx.scale, cx.theme);
@@ -466,10 +479,28 @@ impl Side {
         }
     }
 
-    /// Redraws an open flyout after the icons changed.
-    fn refresh_flyout(&mut self, cx: &Ctx) {
+    /// Draws an open flyout as a drag would leave it: icon `item` in cell `slot` (or the cell
+    /// highlighted when the icon comes from the bar), or as it is with `None`.
+    pub fn preview_flyout(&mut self, drag: Option<(usize, usize)>, theme: &Theme) {
         let Some(f) = self.flyout.as_mut() else { return };
-        let icons = self.tray.tray.overflow();
+        let cells = match drag {
+            Some((item, slot)) => crate::tray_drop::preview(&f.icons, item, slot),
+            None => f.icons.clone(),
+        };
+        let hover = drag.map(|(_, slot)| slot).filter(|&slot| slot < cells.len());
+        if f.preview == (drag.is_some(), cells.clone()) && f.hover == hover {
+            return;
+        }
+        f.preview = (drag.is_some(), cells.clone());
+        f.hover = hover;
+        let hicons: Vec<isize> = cells.iter().map(|&i| self.tray.tray.icons[i].hicon).collect();
+        f.draw(theme, &hicons);
+    }
+
+    /// Redraws an open flyout after the icons changed.
+    pub fn refresh_flyout(&mut self, cx: &Ctx) {
+        let Some(f) = self.flyout.as_mut() else { return };
+        let icons = self.tray.overflow();
         if icons.len() != f.icons.len() {
             self.flyout = None;
             return;
@@ -545,6 +576,11 @@ impl Side {
         }
         a
     }
+}
+
+/// The suffix of a throttled line: how many identical answers it stands for.
+fn repeats(skipped: u32) -> String {
+    if skipped == 0 { String::new() } else { format!(" ({skipped} identical answers not logged)") }
 }
 
 /// Opens Windows' quick settings like a click on Windows 11's network, volume or battery icons:

@@ -94,6 +94,47 @@ pub fn answer(r: Rect, corner: Corner) -> isize {
     ((x as u16 as u32) | ((y as u16 as u32) << 16)) as i32 as isize
 }
 
+/// Which `Shell_NotifyIconGetRect` answers reach the log. Apps poll them in a loop (two queries a
+/// second filled a log with 117 MB in a day), so an answer is logged when it changes for that icon
+/// and corner, else once a minute with the count of the identical answers skipped, like the
+/// NIM_MODIFY throttle.
+#[derive(Default)]
+pub struct AnswerLog {
+    /// Per query key: the last logged answer, when, and the identical answers since.
+    last: std::collections::HashMap<String, (String, u64, u32)>,
+}
+
+impl AnswerLog {
+    pub const QUIET_MS: u64 = 60_000;
+    /// Keys kept before the table starts over (dead windows never come back to clear theirs).
+    const MAX_KEYS: usize = 256;
+
+    /// `Some(skipped)` when the answer `value` to query `key` should be logged now, `skipped`
+    /// counting the answers not logged since the last line of that key.
+    pub fn admit(&mut self, key: &str, value: &str, now_ms: u64) -> Option<u32> {
+        if !self.last.contains_key(key) && self.last.len() >= Self::MAX_KEYS {
+            self.last.clear();
+        }
+        match self.last.get_mut(key) {
+            Some((last, at, skipped)) if last == value && now_ms.saturating_sub(*at) < Self::QUIET_MS => {
+                *skipped += 1;
+                None
+            }
+            Some((last, at, skipped)) => {
+                if last != value {
+                    *last = value.to_owned();
+                }
+                *at = now_ms;
+                Some(std::mem::take(skipped))
+            }
+            None => {
+                self.last.insert(key.to_owned(), (value.to_owned(), now_ms, 0));
+                Some(0)
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -171,5 +212,22 @@ mod tests {
         assert_eq!(answer(button, Corner::Size), (40 << 16 | 32) as isize);
         // Negative coordinates on a monitor left of the primary stay in their 16 bits.
         assert_eq!(answer(Rect::new(-100, 10, 0, 20), Corner::TopLeft) & 0xffff, 0xff9c);
+    }
+
+    #[test]
+    fn a_polled_answer_is_logged_when_it_changes_or_once_a_minute() {
+        let mut log = AnswerLog::default();
+        let (tl, size) = ("TopLeft 0x10010/1", "Size 0x10010/1");
+        assert_eq!(log.admit(tl, "1072,756 bar", 0), Some(0));
+        assert_eq!(log.admit(size, "32,40 bar", 10), Some(0));
+        // Two queries a second for a minute with the same answers: nothing more.
+        let logged = (1..120u64).filter(|i| log.admit(tl, "1072,756 bar", i * 500).is_some() | log.admit(size, "32,40 bar", i * 500 + 1).is_some()).count();
+        assert_eq!(logged, 0);
+        // The icon moved: logged at once, with the repeats of the old answer.
+        assert_eq!(log.admit(tl, "1040,756 bar", 59_900), Some(119));
+        assert_eq!(log.admit(tl, "1040,756 bar", 60_000), None);
+        // A minute after the last line of that key, the repeat count goes out.
+        assert_eq!(log.admit(size, "32,40 bar", 60_010), Some(119));
+        assert_eq!(log.admit(tl, "1040,756 bar", 119_900), Some(1));
     }
 }
