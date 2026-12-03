@@ -117,7 +117,7 @@ impl Window {
         }
         self.model.dropdown = None;
         self.model.menu = None;
-        self.model.scroll = (self.model.scroll + delta).clamp(0.0, view::max_scroll(self.model.page, self.height()));
+        self.model.scroll = (self.model.scroll + delta).clamp(0.0, self.scene.max_scroll(self.model.page, self.height()));
         self.redraw();
     }
 

@@ -272,7 +272,7 @@ impl Window {
         }
         self.scale = scale;
         unsafe { self.scene.surface.ctx.SetDpi(96.0 * scale, 96.0 * scale) };
-        self.model.scroll = self.model.scroll.min(view::max_scroll(self.model.page, self.height()));
+        self.model.scroll = self.model.scroll.min(self.scene.max_scroll(self.model.page, self.height()));
         self.model.dropdown = None;
         self.model.menu = None;
         self.redraw();

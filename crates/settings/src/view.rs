@@ -146,6 +146,10 @@ pub struct Scene {
     text: Text,
     /// Measured widths of dropdown values in the `ui` format, by label.
     widths: std::cell::RefCell<std::collections::HashMap<&'static str, f32>>,
+    /// Wrapped heights in the `wrap` format, by label and width.
+    heights: std::cell::RefCell<std::collections::HashMap<(&'static str, u32), f32>>,
+    /// Content height of the option page drawn last, rows grown for long labels included.
+    content: std::cell::Cell<Option<(Page, f32)>>,
 }
 
 const TEXT: Color = rgba(245, 246, 253, 1.0);
@@ -210,6 +214,8 @@ impl Scene {
             logo_small: load_logo(16),
             surface,
             widths: Default::default(),
+            heights: Default::default(),
+            content: Default::default(),
             text,
         })
     }
@@ -263,6 +269,33 @@ impl Scene {
         };
         self.widths.borrow_mut().insert(value, w);
         w
+    }
+
+    /// Height of `value` wrapped at `w` DIPs in the `wrap` format (DirectWrite), cached.
+    fn wrapped_height(&self, value: &'static str, w: f32) -> f32 {
+        let key = (value, w.max(1.0).to_bits());
+        if let Some(&h) = self.heights.borrow().get(&key) {
+            return h;
+        }
+        let text: Vec<u16> = value.encode_utf16().collect();
+        // SAFETY: a throwaway layout to measure the string.
+        let h = unsafe {
+            self.text.factory.CreateTextLayout(&text, &self.wrap, w.max(1.0), 4096.0).map_or(0.0, |l| {
+                let mut m = DWRITE_TEXT_METRICS::default();
+                let _ = l.GetMetrics(&mut m);
+                m.height
+            })
+        };
+        self.heights.borrow_mut().insert(key, h);
+        h
+    }
+
+    /// The scroll range of `page` in a window `height` DIPs tall.
+    pub fn max_scroll(&self, page: Page, height: f32) -> f32 {
+        match self.content.get() {
+            Some((p, content)) if p == page => (TOP + content + FOOTER - height).max(0.0),
+            _ => max_scroll(page, height),
+        }
     }
 
     fn icon(&self, name: &str, x: f32, y: f32, color: Color) {
