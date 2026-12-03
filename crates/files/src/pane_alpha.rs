@@ -6,7 +6,8 @@
 //! than the chrome. The scrollbars paint an opaque #171717 track. After a pane paints, its
 //! pixels are read back and the pane's own fill is taken out of each one ("colour to alpha"):
 //! the fill becomes fully transparent, text and the selection keep their colour over whatever
-//! the backdrop is, with the alpha that blends them as the theme drew them over the fill.
+//! the backdrop is, with the alpha that blends them as the theme drew them over the fill. The
+//! header band is the same fill drawn opaque, the frame has a darker gutter: both are cleared.
 
 /// How a pane paints, which tells fresh pixels from ones already moved onto the backdrop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,6 +24,8 @@ pub struct Pane {
     pub paint: Paint,
     /// The theme's fill as `[blue, green, red]`, the DIB byte order.
     pub fill: [u8; 3],
+    /// A second flat colour the pane paints with GDI around its children, cleared outright.
+    pub gutter: Option<[u8; 3]>,
     /// The pane's scrollbars sit in its non-client area (the navigation tree).
     pub nonclient: bool,
 }
@@ -32,13 +35,13 @@ const fn grey(v: u8) -> [u8; 3] {
 }
 
 /// DarkMode_ItemsView fill of the items view and its column header.
-pub const ITEMS: Pane = Pane { paint: Paint::Gdi, fill: grey(0x19), nonclient: false };
-/// The browser frame's fill, under the status bar.
-pub const FRAME: Pane = Pane { paint: Paint::Gdi, fill: grey(0x1C), nonclient: false };
+pub const ITEMS: Pane = Pane { paint: Paint::Gdi, fill: grey(0x19), gutter: None, nonclient: false };
+/// The browser frame's fill under the status bar, and around its panes.
+pub const FRAME: Pane = Pane { paint: Paint::Gdi, fill: grey(0x1C), gutter: Some(grey(0x13)), nonclient: false };
 /// DarkMode_Explorer scrollbar track, a control of its own.
-pub const SCROLLBAR: Pane = Pane { paint: Paint::Themed, fill: grey(0x17), nonclient: false };
+pub const SCROLLBAR: Pane = Pane { paint: Paint::Themed, fill: grey(0x17), gutter: None, nonclient: false };
 /// The navigation tree: its client is already on the backdrop (GDI black), its scrollbar is not.
-pub const TREE: Pane = Pane { paint: Paint::Themed, fill: grey(0x17), nonclient: true };
+pub const TREE: Pane = Pane { paint: Paint::Themed, fill: grey(0x17), gutter: None, nonclient: true };
 
 /// The pane a child window of the browser is, from its class and its parent's class.
 pub fn pane_of(class: &str, parent: &str) -> Option<Pane> {
@@ -55,6 +58,11 @@ pub fn pane_of(class: &str, parent: &str) -> Option<Pane> {
 /// One pixel `[b, g, r, a]` as the pane painted it, moved onto the backdrop as premultiplied
 /// BGRA. Pixels already moved, and pixels the pane drew with alpha of their own (icons), stay.
 pub fn clear(px: [u8; 4], pane: Pane) -> [u8; 4] {
+    let rgb = [px[0], px[1], px[2]];
+    // The fill itself, drawn opaque too (the items view's column header band), and the gutter.
+    if (rgb == pane.fill && (px[3] == 0 || px[3] == 255)) || (Some(rgb) == pane.gutter && px[3] == 0) {
+        return [0, 0, 0, 0];
+    }
     let fresh = match pane.paint {
         Paint::Gdi => px[3] == 0 && px[..3] != [0, 0, 0],
         Paint::Themed => px[3] == 255,
@@ -84,13 +92,7 @@ pub fn clear(px: [u8; 4], pane: Pane) -> [u8; 4] {
 
 /// [`clear`] over a buffer of BGRA pixels.
 pub fn clear_all(pixels: &mut [u8], pane: Pane) {
-    let fill = [pane.fill[0], pane.fill[1], pane.fill[2], if pane.paint == Paint::Gdi { 0 } else { 255 }];
     for px in pixels.chunks_exact_mut(4) {
-        // Most of a pane is its fill.
-        if px == fill {
-            px.copy_from_slice(&[0, 0, 0, 0]);
-            continue;
-        }
         let out = clear([px[0], px[1], px[2], px[3]], pane);
         px.copy_from_slice(&out);
     }
@@ -173,6 +175,21 @@ mod tests {
         assert_eq!(pane_of("SysTreeView32", "NamespaceTreeControl"), Some(TREE));
         assert_eq!(pane_of("CtrlNotifySink", "DirectUIHWND"), None);
         assert_eq!(pane_of("Edit", "SysTreeView32"), None);
+    }
+
+    #[test]
+    fn the_column_header_fill_drawn_opaque_shows_the_backdrop_too() {
+        // The items view draws its header band as opaque #191919 (g1 readback, 924 x 24 opaque).
+        assert_eq!(clear([0x19, 0x19, 0x19, 255], ITEMS), [0, 0, 0, 0]);
+        // Other opaque pixels are the pane's own art (icons, the divider) and stay.
+        assert_eq!(clear([0x2B, 0x2B, 0x2B, 255], ITEMS), [0x2B, 0x2B, 0x2B, 255]);
+    }
+
+    #[test]
+    fn the_frame_gutter_beside_the_navigation_pane_is_cleared_too() {
+        // The frame paints #131313 around its panes and #1C1C1C under the status bar.
+        assert_eq!(clear([0x13, 0x13, 0x13, 0], FRAME), [0, 0, 0, 0]);
+        assert_eq!(clear([0x1C, 0x1C, 0x1C, 0], FRAME), [0, 0, 0, 0]);
     }
 
     #[test]
