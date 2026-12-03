@@ -473,9 +473,10 @@ impl Start {
         })
     }
 
-    /// Page, focus and hover follow a new geometry (its pins per page) before the next frame.
-    pub fn reconcile_pages(&mut self) {
-        let (page, focus, hover) = crate::paging::reconcile(self.pinned().len(), self.geometry.per_page(), self.page, self.focus, self.hover);
+    /// Page, focus and hover follow a new geometry before the next frame: `old` is the pins per
+    /// page of the geometry it replaced.
+    pub fn reconcile_pages(&mut self, old: usize) {
+        let (page, focus, hover) = crate::paging::reconcile(self.pinned().len(), old, self.geometry.per_page(), self.page, self.focus, self.hover);
         self.page = page;
         self.focus = focus;
         self.hover = hover;

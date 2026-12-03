@@ -246,8 +246,9 @@ fn open(search: bool, msg_time: i32) {
             return false;
         }
         s.scale = bounds.scale;
+        let old = s.geometry.per_page();
         s.geometry = bounds.geometry;
-        s.reconcile_pages();
+        s.reconcile_pages(old);
         if search {
             s.focus_search();
         }
