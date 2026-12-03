@@ -51,7 +51,7 @@ pub struct Popup {
     surface: Surface,
     text: Text,
     format: IDWriteTextFormat,
-    scale: f32,
+    pub scale: f32,
     w: f32,
     h: f32,
 }
@@ -139,9 +139,14 @@ pub fn tooltip(tip: &str, anchor_x: i32, bar_top: i32, scale: f32, theme: &Theme
 /// The overflow flyout: the hidden icons in a grid above the chevron.
 pub struct Flyout {
     pub popup: Popup,
-    /// Tray indexes shown, in cell order.
-    pub icons: Vec<usize>,
+    /// The registrations shown, in cell order, resolved against the live icons on every read
+    /// (`flyout_cells`): a tray call can remove one before the deferred redraw.
+    pub icons: crate::flyout_cells::Cells,
     pub hover: Option<usize>,
+    /// The cells last drawn by a drag preview (whether one is shown, the icons in cell order).
+    pub preview: (bool, crate::flyout_cells::Cells),
+    /// Empty cells the window has past its icons: one while a bar icon is dragged into it.
+    pub room: usize,
     bitmaps: HashMap<isize, Option<ID2D1Bitmap1>>,
 }
 
@@ -158,9 +163,9 @@ pub(super) fn show_flyout(hwnd: HWND, count: usize, activate: bool) {
 
 impl Flyout {
     /// Opens over `anchor_x` (screen px, the chevron's center) above `bar_top`, activated so a
-    /// click elsewhere closes it.
-    pub fn open(icons: Vec<usize>, anchor_x: i32, bar_top: i32, scale: f32, theme: &Theme) -> Option<Flyout> {
-        let (w, h) = right::flyout_size(icons.len());
+    /// click elsewhere closes it, with `room` empty cells past the icons.
+    pub fn open(icons: crate::flyout_cells::Cells, room: usize, anchor_x: i32, bar_top: i32, scale: f32, theme: &Theme) -> Option<Flyout> {
+        let (w, h) = right::flyout_size(icons.len() + room);
         let (w, h) = ((w * scale).round() as i32, (h * scale).round() as i32);
         let mut work = RECT::default();
         // SAFETY: reads the work area.
@@ -173,7 +178,7 @@ impl Flyout {
         // SAFETY: the backdrop squares the corners; the flyout keeps Windows' rounded ones.
         let _ = unsafe { DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &round as *const _ as _, 4) };
         let popup = Popup::new(hwnd, w, h, scale).ok()?;
-        Some(Flyout { popup, icons, hover: None, bitmaps: HashMap::new() })
+        Some(Flyout { popup, icons, hover: None, preview: (false, Default::default()), room, bitmaps: HashMap::new() })
     }
 
     pub fn set_bitmap(&mut self, hicon: isize, img: Option<shelldata::Image>) {
@@ -193,18 +198,6 @@ impl Flyout {
     pub fn hit(&self, x_px: i32, y_px: i32) -> Option<usize> {
         let k = self.popup.scale;
         right::flyout_hit(self.icons.len(), x_px as f32 / k, y_px as f32 / k)
-    }
-
-    /// Screen rect of cell `i`, what Shell_NotifyIconGetRect answers for an icon shown here.
-    pub fn cell_rect(&self, i: usize) -> crate::appbar::Rect {
-        let mut r = RECT::default();
-        // SAFETY: reads our own window's rect.
-        let _ = unsafe { GetWindowRect(self.popup.hwnd, &mut r) };
-        let (cx, cy) = right::flyout_cell(i);
-        let k = self.popup.scale;
-        let (l, t) = (r.left + (cx * k).round() as i32, r.top + (cy * k).round() as i32);
-        let side = (right::FLYOUT_CELL * k).round() as i32;
-        crate::appbar::Rect::new(l, t, l + side, t + side)
     }
 
     /// Screen center of cell `i`, the point given to version 4 icons.
@@ -249,4 +242,16 @@ impl Flyout {
         }
         let _ = p.surface.end();
     }
+}
+
+/// Screen rect of cell `i` of the flyout window `hwnd` at `scale`, what Shell_NotifyIconGetRect
+/// answers for an icon shown there (`proto`).
+pub fn cell_rect(hwnd: HWND, scale: f32, i: usize) -> crate::appbar::Rect {
+    let mut r = RECT::default();
+    // SAFETY: reads our own window's rect.
+    let _ = unsafe { GetWindowRect(hwnd, &mut r) };
+    let (cx, cy) = right::flyout_cell(i);
+    let (l, t) = (r.left + (cx * scale).round() as i32, r.top + (cy * scale).round() as i32);
+    let side = (right::FLYOUT_CELL * scale).round() as i32;
+    crate::appbar::Rect::new(l, t, l + side, t + side)
 }

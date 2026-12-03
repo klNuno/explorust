@@ -1,6 +1,10 @@
 //! Notification-area icon identities and promotion in the current user's registry.
 
+use super::log;
 use crate::tray::{Icon, Notify};
+use crate::tray_commit::{self, Outcome, Store};
+use crate::tray_order::{self, Orders};
+use crate::{tray_drop, tray_key};
 use std::collections::HashMap;
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Registry::{
@@ -50,15 +54,29 @@ struct Identity {
 pub struct Settings {
     entries: Vec<Entry>,
     live: HashMap<Registration, Identity>,
-    order: Vec<String>,
+    /// Promotions of drops of icons whose stable id another live registration shares: held by
+    /// the registration for this session, never stored (`tray_commit::persists`).
+    local: HashMap<Registration, bool>,
+    /// Keys of the icons beside the clock, then of those behind the chevron, in order, and a
+    /// promotion in flight: the stored stable ids, and for this session the keys of icons without
+    /// a unique one (`tray_drop::SESSION`, `tray_key`).
+    stored: Orders,
 }
 
 impl Settings {
     pub fn new() -> Self {
+        let read = |name: PCWSTR| string(HKEY_CURRENT_USER, PRIVATE, name);
+        let value = HSTRING::from(crate::tray_order::VALUE);
+        let stored = crate::tray_order::decode(
+            read(PCWSTR(value.as_ptr())).as_deref(),
+            read(w!("Order")).as_deref(),
+            read(w!("OverflowOrder")).as_deref(),
+        );
         Self {
             entries: entries(),
             live: HashMap::new(),
-            order: read_order(),
+            local: HashMap::new(),
+            stored,
         }
     }
 
@@ -89,14 +107,38 @@ impl Settings {
             },
             |e| e.promoted,
         );
+        let resumed = tray_commit::resume(&self.stored, &stable);
         self.live.insert(
             registration,
             Identity {
                 native: native.map(|e| e.id.clone()),
-                stable,
+                stable: stable.clone(),
             },
         );
-        promoted
+        if let Some(&local) = self.local.get(&registration) {
+            return local;
+        }
+        // A drop cut short before its promotion was stored: finish it now.
+        match resumed {
+            Some(value) => self.resume(registration, &stable, value).unwrap_or(promoted),
+            None => promoted,
+        }
+    }
+
+    /// Stores the pending promotion of a drop cut short, then the orders without the mark; the
+    /// promotion it leaves, `None` when it could not be stored (the mark stays for next time).
+    fn resume(&mut self, registration: Registration, stable: &str, value: bool) -> Option<bool> {
+        if !self.set_promoted_of(registration, value) {
+            log::line("tray: the pending promotion of an interrupted drop could not be stored");
+            return None;
+        }
+        // Only this icon's mark goes: the others wait for their own icons.
+        let next = Orders { pending: tray_commit::without(&self.stored.pending, stable), ..self.stored.clone() };
+        if write_text(PCWSTR(HSTRING::from(tray_order::VALUE).as_ptr()), &tray_order::encode(&next)) {
+            self.stored = next;
+        }
+        log::line(&format!("tray: finished an interrupted drop (promoted {value})"));
+        Some(value)
     }
 
     pub fn retain(&mut self, icons: &[Icon]) {
@@ -108,26 +150,53 @@ impl Settings {
         self.live.get(&Registration::icon(icon))
     }
 
-    pub fn order(&self, icon: &Icon) -> usize {
-        self.identity(icon)
-            .and_then(|id| self.order.iter().position(|key| key == &id.stable))
-            .unwrap_or(usize::MAX)
+    /// The key that orders an icon: its stable id when no other live icon shares it, else a key
+    /// for this session (`tray_key`).
+    pub fn key(&self, icon: &Icon) -> String {
+        let session = match Registration::icon(icon) {
+            Registration::Guid(g) => format!("{}{}", tray_drop::SESSION, g.iter().map(|b| format!("{b:02x}")).collect::<String>()),
+            Registration::Window(h, u) => format!("{}{h:#x}/{u}", tray_drop::SESSION),
+        };
+        let stable = self.identity(icon).map(|id| id.stable.as_str());
+        let holders = stable.map_or(0, |s| self.live.values().filter(|o| o.stable == s).count());
+        tray_key::order_key(stable, holders, session)
     }
 
-    pub fn save_order(&mut self, icons: &[Icon], visible: &[usize]) {
-        let active: Vec<_> = visible
-            .iter()
-            .filter_map(|&slot| self.identity(&icons[slot]).map(|id| id.stable.clone()))
-            .collect();
-        self.order.retain(|id| !active.contains(id));
-        self.order.extend(active);
-        if !write_order(&self.order) {
-            super::log::line("tray: could not save notification icon order");
+    /// The place of an icon on the bar (`promoted`) or in the flyout, `usize::MAX` when it has
+    /// none: one list for this session and the next, so an icon that comes back takes its place.
+    pub fn order(&self, icon: &Icon, promoted: bool) -> usize {
+        let list = if promoted { &self.stored.bar } else { &self.stored.overflow };
+        tray_key::rank(list, &self.key(icon), self.identity(icon).map(|id| id.stable.as_str()))
+    }
+
+    /// Stores a drop of `icon`: the bar order (`visible`) and the flyout order (`overflow`) of
+    /// the shown icons, and its new promotion when it changed area (`tray_commit`). The lists
+    /// held here follow what the registry ended up with.
+    pub fn save_drop(&mut self, icons: &[Icon], visible: &[usize], overflow: &[usize], icon: &Icon, promoted: Option<bool>) -> Outcome {
+        let keys = |slots: &[usize]| -> Vec<String> { slots.iter().map(|&i| self.key(&icons[i])).collect() };
+        let (bar, flyout) = (keys(visible), keys(overflow));
+        let live: Vec<String> = icons.iter().map(|icon| self.key(icon)).collect();
+        let mut next = self.stored.clone();
+        // Session keys of icons gone for good (their window died) are dropped.
+        for list in [&mut next.bar, &mut next.overflow] {
+            list.retain(|k| !k.starts_with(tray_drop::SESSION) || live.contains(k));
         }
+        tray_drop::merge(&mut next.bar, &mut next.overflow, bar, flyout);
+        let promotion = promoted.map(|value| (self.key(icon), value));
+        let old = self.stored.clone();
+        let outcome = tray_commit::commit(&mut RegStore { settings: self, icon: Registration::icon(icon) }, &old, &next, promotion.clone());
+        self.stored = tray_commit::after(&old, &next, promotion.as_ref(), &outcome);
+        if let (Outcome::Saved, Some((key, value))) = (&outcome, &promotion)
+            && !tray_commit::persists(key)
+        {
+            self.local.insert(Registration::icon(icon), *value);
+            log::line("tray: the icon shares its id with another registration: its promotion holds for this session only");
+        }
+        outcome
     }
 
-    pub fn set_promoted(&mut self, icon: &Icon, value: bool) -> bool {
-        let Some(id) = self.live.get(&Registration::icon(icon)) else {
+    fn set_promoted_of(&mut self, registration: Registration, value: bool) -> bool {
+        let Some(id) = self.live.get(&registration) else {
             return false;
         };
         let v = u32::from(value).to_le_bytes();
@@ -148,6 +217,22 @@ impl Settings {
             e.promoted = value;
         }
         ok
+    }
+}
+
+/// The registry writes of a drop of one icon.
+struct RegStore<'a> {
+    settings: &'a mut Settings,
+    icon: Registration,
+}
+
+impl Store for RegStore<'_> {
+    fn write_orders(&mut self, text: &str) -> bool {
+        write_text(PCWSTR(HSTRING::from(tray_order::VALUE).as_ptr()), text)
+    }
+
+    fn promote(&mut self, promoted: bool) -> bool {
+        self.settings.set_promoted_of(self.icon, promoted)
     }
 }
 
@@ -296,21 +381,15 @@ fn set_value(key: PCWSTR, name: PCWSTR, kind: u32, data: &[u8], create: bool) ->
     }
 }
 
-fn read_order() -> Vec<String> {
-    string(HKEY_CURRENT_USER, PRIVATE, w!("Order"))
-        .map_or_else(Vec::new, |s| s.lines().map(str::to_owned).collect())
-}
-
-fn write_order(order: &[String]) -> bool {
-    let bytes: Vec<u8> = order
-        .join("\n")
+fn write_text(name: PCWSTR, text: &str) -> bool {
+    let bytes: Vec<u8> = text
         .encode_utf16()
         .chain([0])
         .flat_map(u16::to_le_bytes)
         .collect();
     set_value(
         PRIVATE,
-        w!("Order"),
+        name,
         windows::Win32::System::Registry::REG_SZ.0,
         &bytes,
         true,

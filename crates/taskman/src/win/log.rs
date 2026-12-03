@@ -1,6 +1,5 @@
 //! Append-only log in `%LOCALAPPDATA%\explorust\taskman.log` (time, pid, line).
 
-use std::io::Write;
 use std::path::PathBuf;
 use windows::Win32::System::SystemInformation::GetLocalTime;
 
@@ -15,9 +14,7 @@ pub fn line(msg: &str) {
         t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds,
         std::process::id()
     );
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("taskman.log")) {
-        let _ = f.write_all(text.as_bytes());
-    }
+    logfile::append(&dir.join("taskman.log"), text.as_bytes());
 }
 
 /// Milliseconds since this process was created (the start of "start to first frame").

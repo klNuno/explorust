@@ -8,6 +8,9 @@ publish.workspace = true
 name = "start-dev"
 path = "src/bin/start-dev.rs"
 
+[dependencies]
+logfile = { path = "../logfile" }
+
 [target.'cfg(target_os = "windows")'.dependencies]
 bus = { path = "../bus" }
 fsindex = { path = "../index" }

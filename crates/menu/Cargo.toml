@@ -4,6 +4,9 @@ edition.workspace = true
 version.workspace = true
 publish.workspace = true
 
+[dependencies]
+logfile = { path = "../logfile" }
+
 [target.'cfg(target_os = "windows")'.dependencies]
 render = { path = "../render" }
 windows-core.workspace = true

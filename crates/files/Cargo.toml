@@ -17,6 +17,7 @@ name = "explorust-open"
 path = "src/bin/explorust-open.rs"
 
 [dependencies]
+logfile = { path = "../logfile" }
 render = { path = "../render" }
 
 [target.'cfg(target_os = "windows")'.dependencies]

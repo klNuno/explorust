@@ -8,7 +8,11 @@ use super::embedded::{self, Embedded};
 use super::pin_changes::{self, Request as PinRequest};
 use super::pin_worker::{self, PinData, Update};
 use super::scene::{RightView, Scene, Slot};
-use super::side::{self, Asks, Ctx, Side};
+use super::side::{self, Asks, Ctx, Place, Side};
+use super::proto::Proto;
+use super::sources::Sources;
+use crate::deferred;
+use crate::lent::{self, Dropped, Kept, Later, Lent, Refused, Shared};
 use super::{context, fullscreen, jumplist, menu, popup, settings, trayhost, window_icon, winx};
 use crate::icon_order;
 use super::taskband::{self as band, Taskband};
@@ -77,6 +81,10 @@ const WM_APP_AUDIO_OUTPUT: u32 = WM_APP + 8;
 const WM_APP_SURFACE: u32 = WM_APP + 9;
 /// Applies the taskband messages that arrived while the bar was busy.
 const WM_APP_TASKBAND: u32 = WM_APP + 11;
+/// Does the bar work tray and AppBar calls asked for (`LATER`): a repaint, the work area.
+const WM_APP_ASKS: u32 = WM_APP + 12;
+/// Applies the setting changes kept while the bar was lent (`SETTINGS_KEPT`).
+const WM_APP_SETTING: u32 = WM_APP + 13;
 const WM_COPYGLOBALDATA: u32 = 0x0049;
 const TIMER_ANIM: usize = 1;
 const TIMER_CLOCK: usize = 2;
@@ -100,7 +108,26 @@ const EVENT_MINIMIZESTART: u32 = 0x0016;
 const EVENT_MINIMIZEEND: u32 = 0x0017;
 
 thread_local! {
-    static BAR: RefCell<Option<Bar>> = const { RefCell::new(None) };
+    static BAR: Lent<Bar> = const { Lent::new() };
+    /// The bar's right side, which tray and AppBar calls reach while the bar is lent (`lent`).
+    static SIDE: Lent<Shared<Side>> = const { Lent::new() };
+    /// The tray and AppBar protocol state the side keeps in its own cell: tray and AppBar calls
+    /// are answered from it, also while the side is held by a popup operation (`proto`).
+    static PROTO: Lent<Shared<Proto>> = const { Lent::new() };
+    /// Where the bar was at the end of its last call, for those calls.
+    static PLACE: Cell<Option<Place>> = const { Cell::new(None) };
+    static LATER: Later<Asks> = const { Later::new() };
+    /// Posted messages that arrived while the bar was lent: (message, wParam, lParam).
+    static KEPT: Kept<(u32, usize, isize)> = const { Kept::new() };
+    static DROPPED: Dropped = Dropped::default();
+    /// The bar's captures, and one lost while it was lent (`deferred`).
+    static CAPTURES: deferred::Captures = deferred::Captures::default();
+    /// WM_SETTINGCHANGEs that arrived while the bar was lent.
+    static SETTINGS_KEPT: deferred::SettingChanges = deferred::SettingChanges::default();
+    /// What the command window and the shell hook need without the bar.
+    static CMD_HWND: Cell<isize> = const { Cell::new(0) };
+    static SHELLHOOK: Cell<u32> = const { Cell::new(0) };
+    static PIN_CHANGES: RefCell<Option<std::sync::mpsc::Sender<PinRequest>>> = const { RefCell::new(None) };
     static BAR_HWND: Cell<isize> = const { Cell::new(0) };
     static PANICKED: Cell<bool> = const { Cell::new(false) };
     /// Taskband messages read while the bar was busy, applied once it is free.
@@ -166,7 +193,10 @@ struct Bar {
     hooks: Vec<HWINEVENTHOOK>,
     dirty_posted: bool,
     effects: Vec<Effect>,
-    side: Side,
+    /// Also reached without the bar by tray and AppBar calls (`SIDE`): one statement at a time.
+    side: Shared<Side>,
+    /// The status and audio sources, outside the side: their COM waits leave it free.
+    sources: Sources,
     embedded: Embedded,
     thumbs: Option<ThumbFlyout>,
     /// The slot whose hover delay runs.
@@ -222,7 +252,14 @@ pub fn run() {
 }
 
 fn teardown() {
-    let bar = BAR.with(|b| b.borrow_mut().take());
+    let bar = BAR.with(|b| b.set(None));
+    SIDE.with(|s| s.set(None));
+    PROTO.with(|s| s.set(None));
+    PLACE.with(|p| p.set(None));
+    PIN_CHANGES.with(|p| p.borrow_mut().take());
+    LATER.with(|l| l.take());
+    while KEPT.with(|k| k.next()).is_some() {}
+    SETTINGS_KEPT.with(|s| s.clear());
     if let Some(mut bar) = bar {
         *TASKBAR_PINS.lock().unwrap() = Default::default();
         for h in bar.hooks.drain(..) {
@@ -388,6 +425,14 @@ fn create(class: &HSTRING) -> windows_core::Result<()> {
             t0.elapsed().as_millis()
         ));
         let pin_inbox = pin_worker::Inbox::default();
+        let sources = Sources::new(hwnd, WM_APP_STATUS, WM_APP_AUDIO_OUTPUT);
+        let side = Shared::new(Side::new(hwnd, sources.read()));
+        SIDE.with(|s| s.set(Some(side.clone())));
+        PROTO.with(|s| s.set(Some(side.get().proto.clone())));
+        CMD_HWND.with(|c| c.set(cmd.0 as isize));
+        SHELLHOOK.with(|c| c.set(shellhook));
+        let pin_changes = pin_changes::start(hwnd);
+        PIN_CHANGES.with(|p| *p.borrow_mut() = Some(pin_changes.clone()));
         let bar = Bar {
             hwnd,
             notification_session: notification_state::Session::default(),
@@ -401,7 +446,7 @@ fn create(class: &HSTRING) -> windows_core::Result<()> {
             pins: Vec::new(),
             pin_inbox: pin_inbox.clone(),
             native_pins: Vec::new(),
-            pin_changes: pin_changes::start(hwnd),
+            pin_changes,
             pin_order: Default::default(),
             center_drag: Default::default(),
             tray_drag: None,
@@ -423,7 +468,8 @@ fn create(class: &HSTRING) -> windows_core::Result<()> {
             hooks,
             dirty_posted: false,
             effects: Vec::new(),
-            side: Side::new(hwnd, WM_APP_STATUS, WM_APP_AUDIO_OUTPUT),
+            side,
+            sources,
             embedded,
             thumbs: None,
             thumb_want: None,
@@ -438,7 +484,8 @@ fn create(class: &HSTRING) -> windows_core::Result<()> {
             progress_t0: Instant::now(),
             settings,
         };
-        BAR.with(|b| *b.borrow_mut() = Some(bar));
+        PLACE.with(|p| p.set(Some(bar.place())));
+        BAR.with(|b| b.set(Some(bar)));
         if let Err(e) = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) {
             log::line(&format!("session notifications unavailable: {e}"));
         } else {
@@ -474,19 +521,121 @@ fn place(hwnd: HWND, monitor: RECT, theme: &Theme) -> windows_core::Result<(i32,
     }
 }
 
-/// Runs `f` on the bar state, then the effects it queued. None when there is no state or it is
-/// already borrowed (a message sent back to us from inside an effect-free call).
+/// Runs `f` on the bar state, then the effects it queued, then the messages kept while it was
+/// lent. None when there is no state or it is already lent (a message dispatched inside a
+/// sent-message wait of the call holding it): `handle` keeps or logs those first.
 fn with_bar<R>(f: impl FnOnce(&mut Bar) -> R) -> Option<R> {
-    let (r, effects) = BAR.with(|b| {
-        let mut g = b.try_borrow_mut().ok()?;
-        let bar = g.as_mut()?;
-        let r = f(bar);
-        Some((r, std::mem::take(&mut bar.effects)))
-    })?;
+    let (r, effects, place) = BAR
+        .with(|b| {
+            b.with(|bar| {
+                let r = f(bar);
+                // A capture lost while the bar was lent: cancel the drag that held it.
+                if CAPTURES.with(|c| c.take_cancel()) && bar.cancel_drag() {
+                    log::line("drag cancelled: its capture was lost while the bar was busy");
+                }
+                (r, std::mem::take(&mut bar.effects), bar.place())
+            })
+        })
+        .ok()?;
+    PLACE.with(|p| p.set(Some(place)));
     for e in effects {
         run_effect(e);
     }
+    replay_kept();
     Some(r)
+}
+
+/// A `WM_SETTINGCHANGE` of `action` for area `name`; None when the bar was lent.
+fn setting_change(action: usize, name: &str) -> Option<()> {
+    with_bar(|b| {
+        if name == "ImmersiveColorSet" {
+            b.theme = current_theme();
+            style_bar(b.hwnd);
+            b.effects.push(Effect::Reposition);
+        } else if action as u32 == SPI_SETWORKAREA.0 {
+            b.effects.push(Effect::WorkArea);
+        } else if b.reload_settings() {
+            b.effects.push(Effect::Reposition);
+        }
+    })
+}
+
+/// Handles the messages kept while the bar was lent, once it is free, in their order.
+/// One drainer at a time (`Kept::drain`): the `with_bar` of a replayed message returns here.
+fn replay_kept() {
+    KEPT.with(|k| k.drain(|| !BAR.with(|b| b.busy()), |(msg, wp, lp)| {
+        let _ = handle(bar_hwnd(), msg, WPARAM(wp), LPARAM(lp));
+    }));
+}
+
+/// What a message that arrives while the bar is lent becomes.
+#[derive(PartialEq)]
+enum WhenBusy {
+    /// Needs no bar, or answers without it.
+    Pass,
+    /// A posted value: kept and replayed once the bar is free.
+    Keep,
+    /// Input, timers and pointer payloads: lost, and counted in the log.
+    Lose,
+}
+
+fn when_busy(on_bar: bool, msg: u32, wp: WPARAM) -> WhenBusy {
+    if msg == bus::MSG_COMMAND || msg == bus::MSG_TASKBAR_PINS_CHANGED {
+        return WhenBusy::Keep;
+    }
+    if !on_bar {
+        return match msg {
+            WM_MOUSEMOVE | WM_MOUSELEAVE | WM_MOUSEWHEEL | WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_LBUTTONUP | WM_MBUTTONDOWN
+            | WM_MBUTTONDBLCLK | WM_MBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_CANCELMODE | WM_CAPTURECHANGED | WM_KEYDOWN => {
+                WhenBusy::Lose
+            }
+            _ => WhenBusy::Pass,
+        };
+    }
+    if msg == SHELLHOOK.with(|s| s.get()) {
+        // These two answer with a result or read a pointer that lasts only for the call.
+        return if matches!(wp.0 as u32, HSHELL_GETMINRECT | HSHELL_APPCOMMAND) { WhenBusy::Lose } else { WhenBusy::Keep };
+    }
+    match msg {
+        WM_WTSSESSION_CHANGE | WM_APP_STATUS | WM_APP_AUDIO_OUTPUT | WM_POWERBROADCAST | WM_APP_CLOSE_FLYOUT | WM_APP_DIRTY
+        | WM_APP_TASKBAND | WM_APP_EMBEDDED | WM_APP_SURFACE | WM_APP_EVENT | WM_APP_ASKS | WM_APP_SETTING | WM_SIZE | WM_DISPLAYCHANGE | WM_DPICHANGED => {
+            WhenBusy::Keep
+        }
+        pin_worker::MESSAGE | task_lookup::MESSAGE => WhenBusy::Keep,
+        WM_ACTIVATE if (wp.0 & 0xffff) as u32 == WA_INACTIVE => WhenBusy::Keep,
+        // Queued by its handler with the copied area name (`deferred::SettingChanges`).
+        WM_SETTINGCHANGE => WhenBusy::Pass,
+        WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MOUSEMOVE | WM_MOUSELEAVE | WM_MOUSEWHEEL | WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_LBUTTONUP
+        | WM_MBUTTONUP | WM_KEYDOWN | WM_CANCELMODE | WM_CAPTURECHANGED | WM_TIMER => WhenBusy::Lose,
+        _ => WhenBusy::Pass,
+    }
+}
+
+/// A `Shell_NotifyIcon`, `SHAppBarMessage` or `Shell_NotifyIconGetRect` call: answered at once from
+/// the right side's own cell, also while the bar is lent; the bar work it asks for is posted.
+fn tray_call(hwnd: HWND, lp: LPARAM) -> LRESULT {
+    // SAFETY: for WM_COPYDATA, lParam points to a COPYDATASTRUCT valid for this message.
+    let cds = unsafe { &*(lp.0 as *const windows::Win32::System::DataExchange::COPYDATASTRUCT) };
+    let proto = PROTO.with(|s| s.read(Shared::clone));
+    let place = PLACE.with(|p| p.get());
+    let answered = match (proto, place) {
+        (Ok(proto), Some(place)) => LATER.with(|later| lent::answer(&proto, later, |p| p.on_copydata(cds, &place))),
+        (Err(e), _) => Err(e),
+        (_, None) => Err(Refused::Empty),
+    };
+    match answered {
+        Ok((r, post)) => {
+            if post {
+                // SAFETY: posts to our own window.
+                let _ = unsafe { PostMessageW(Some(hwnd), WM_APP_ASKS, WPARAM(0), LPARAM(0)) };
+            }
+            LRESULT(r)
+        }
+        Err(e) => {
+            log::line(&format!("WM_COPYDATA dwData {}, {} bytes: refused, tray state {e:?}", cds.dwData, cds.cbData));
+            LRESULT(0)
+        }
+    }
 }
 
 fn bar_hwnd() -> HWND {
@@ -519,12 +668,16 @@ fn run_effect(e: Effect) {
         // SAFETY: capture of our own window.
         Effect::Capture(on) => unsafe {
             if on {
+                CAPTURES.with(|c| c.taken());
                 SetCapture(hwnd);
             } else {
                 let _ = ReleaseCapture();
             }
         },
-        Effect::CaptureWindow(hwnd) => unsafe { SetCapture(hwnd); },
+        Effect::CaptureWindow(hwnd) => unsafe {
+            CAPTURES.with(|c| c.taken());
+            SetCapture(hwnd);
+        },
         Effect::FocusBar => {
             let ok = actions::activate(hwnd);
             log::line(&format!("focus the bar: {ok}"));
@@ -533,7 +686,7 @@ fn run_effect(e: Effect) {
         Effect::WorkArea => {
             let _ = with_bar(|b| {
                 if b.work.is_some() {
-                    let r = b.side.work_area(b.monitor, b.reserved_rect());
+                    let r = b.side().work_area(b.monitor, b.reserved_rect());
                     super::workarea::apply_rect(RECT { left: r.left, top: r.top, right: r.right, bottom: r.bottom });
                 }
             });
@@ -601,9 +754,7 @@ unsafe extern "system" fn on_winevent(_: HWINEVENTHOOK, event: u32, hwnd: HWND, 
     }
     let left_bar = matches!(event, EVENT_OBJECT_DESTROY | EVENT_OBJECT_PARENTCHANGE);
     if matches!(event, EVENT_OBJECT_CREATE..=EVENT_OBJECT_HIDE | EVENT_OBJECT_LOCATIONCHANGE | EVENT_OBJECT_PARENTCHANGE) {
-        let was_leftmost = left_bar && BAR.with(|b| {
-            b.try_borrow().ok().is_some_and(|b| b.as_ref().is_some_and(|b| b.embedded.tracks(hwnd)))
-        });
+        let was_leftmost = left_bar && BAR.with(|b| b.read(|b| b.embedded.tracks(hwnd))) == Ok(true);
         if was_leftmost || embedded::is_child(bar, hwnd) {
             // SAFETY: posts to this thread's bar window.
             let _ = unsafe { PostMessageW(Some(bar), WM_APP_EMBEDDED, WPARAM(0), LPARAM(0)) };
@@ -639,7 +790,7 @@ impl Bar {
 
     fn row(&self) -> Row {
         let width = self.scene.as_ref().map_or(1280.0, |s| s.width);
-        let limit = self.embedded.limit(self.side.layout.left(), self.scale());
+        let limit = self.embedded.limit(self.tray_left(), self.scale());
         Row::new(width, self.groups.len() + 1, self.settings.align_left, limit)
     }
 
@@ -869,7 +1020,21 @@ impl Bar {
         (self.hwnd, self.monitor, self.scale())
     }
 
+    /// The right side for one statement (it is also `SIDE`, for calls that arrive while the bar
+    /// is lent): never keep the guard across another `side()` or a wait on another thread.
+    fn side(&self) -> std::cell::RefMut<'_, Side> {
+        self.side.get()
+    }
+
+    fn place(&self) -> Place {
+        Place { hwnd: self.hwnd, monitor: self.monitor, scale: self.scale(), reserved: self.reserved_rect() }
+    }
+
     fn asks(&mut self, a: Asks) {
+        if a.flyout {
+            let (hwnd, monitor, scale) = self.ctx();
+            self.side().refresh_flyout(&Ctx { hwnd, monitor, scale, theme: &self.theme });
+        }
         if a.redraw {
             self.dirty();
         }
@@ -896,11 +1061,14 @@ impl Bar {
         let dragged_icon = self.tray_drag_handle();
         let Some(scene) = self.scene.as_mut() else { return };
         let cw = scene.clock_width(&self.clock);
-        self.side.relayout(scene.width, scene.width - G::CLOCK_RIGHT, cw);
-        self.embedded.place_tray(self.hwnd, self.side.layout.left(), scene.scale);
-        let all = self.side.all_hicons();
+        self.side.get().relayout(scene.width, scene.width - G::CLOCK_RIGHT, cw);
+        let left = self.tray_left();
+        let Some(scene) = self.scene.as_mut() else { return };
+        self.embedded.place_tray(self.hwnd, left, scene.scale);
+        let all = self.side.get().all_hicons();
         let px = scene.tray_px();
-        for h in self.side.visible_hicons() {
+        let visible = self.side.get().visible_hicons();
+        for h in visible {
             if !scene.has_tray_icon(h) {
                 scene.set_tray_icon(h, trayhost::icon_image(h, px));
             }
@@ -916,7 +1084,7 @@ impl Bar {
         let k = self.scale();
         let x = (lp.0 & 0xffff) as i16 as f32 / k;
         let y = (lp.0 >> 16 & 0xffff) as i16 as f32 / k;
-        (0.0..G::BAR_H).contains(&y).then(|| self.side.layout.hit(x, y)).flatten()
+        (0.0..G::BAR_H).contains(&y).then(|| self.side().layout.hit(x, y)).flatten()
     }
 
     fn closed_pin_name(&self, slot: usize) -> Option<&str> {
@@ -966,17 +1134,21 @@ impl Bar {
                 dragged,
             });
         }
-        let hicons = self.side.visible_hicons();
-        let glyphs = self.side.glyphs();
         let focus = self.tray_focus.and_then(|i| self.tray_hits().get(i).copied());
-        let right = RightView { layout: &self.side.layout, icons: &hicons, glyphs: &glyphs, hover: self.side.hover, pressed: self.side.pressed, focus, drag: self.tray_visual() };
+        let drag = self.tray_visual();
+        let side = self.side();
+        let (hicons, glyphs) = (side.visible_hicons(), side.glyphs());
+        let right = RightView { layout: &side.layout, icons: &hicons, glyphs: &glyphs, hover: side.hover, pressed: side.pressed, focus, drag };
         let indeterminate = slots.iter().any(|s| s.progress.is_some_and(|(p, _)| p.state == crate::taskband::ProgressState::Indeterminate));
         // The foreground's recipe comes from this bar's own settled plan, the one `Scene::draw`
         // clears its fill with, never from the desired material a pending apply has not reached.
         let plan = style::settled(self.hwnd, Part::Taskbar).1;
         let dark_theme = self.theme.for_plan(plan.dark);
         let theme = dark_theme.as_ref().unwrap_or(&self.theme);
-        match scene.draw(theme, &slots, &self.clock, &right, row) {
+        let drawn = scene.draw(theme, &slots, &self.clock, &right, row);
+        drop(right);
+        drop(side);
+        match drawn {
             Err(e) => log::line(&format!("draw failed: {e}")),
             // Tells the shell's start check the bar is up, also when auto-hide keeps it hidden.
             // SAFETY: a property on our own window.
@@ -1054,9 +1226,9 @@ impl Bar {
     fn fullscreen_changed(&mut self, foreground: HWND) {
         let (hwnd, monitor, scale) = self.ctx();
         let cx = Ctx { hwnd, monitor, scale, theme: &self.theme };
-        let asks = self.side.on_foreground(foreground, &cx);
+        let asks = self.side().on_foreground(foreground, &cx);
         self.asks(asks);
-        if self.side.appbars.fullscreen {
+        if self.side().proto.get().appbars.fullscreen {
             self.slide_to(false);
         }
     }
@@ -1074,7 +1246,7 @@ impl Bar {
         }
         // The foreground can enter or leave borderless mode without changing windows.
         self.fullscreen_changed(unsafe { GetForegroundWindow() });
-        if !self.side.appbars.fullscreen {
+        if !self.side().proto.get().appbars.fullscreen {
             self.effects.push(Effect::Topmost(true));
             self.slide_to(true);
         }
@@ -1088,7 +1260,7 @@ impl Bar {
     fn surface_reveal(&mut self, event: Option<HWND>) {
         // SAFETY: a plain query.
         let current = unsafe { GetForegroundWindow() };
-        let (autohide, shown, cached) = (self.settings.autohide, self.want_shown, self.side.appbars.fullscreen);
+        let (autohide, shown, cached) = (self.settings.autohide, self.want_shown, self.side().proto.get().appbars.fullscreen);
         if !autohide || shown {
             return;
         }
@@ -1106,7 +1278,7 @@ impl Bar {
         // Start over a fullscreen app: the cached state is the app's, so read the surface's own.
         let refresh = || {
             self.fullscreen_changed(fg);
-            self.side.appbars.fullscreen
+            self.side().proto.get().appbars.fullscreen
         };
         if !crate::surfaces::reveal(autohide, shown, holds, cached, refresh) {
             return;
@@ -1155,7 +1327,7 @@ impl Bar {
         let cursor_read = unsafe { GetCursorPos(&mut pt) }.is_ok();
         // SAFETY: reads the foreground window.
         let fg = unsafe { GetForegroundWindow() };
-        let held_open = self.thumbs.is_some() || self.side.flyout.is_some() || fg == self.hwnd || tasks::holds_bar(fg);
+        let held_open = self.thumbs.is_some() || self.side().flyout.is_some() || fg == self.hwnd || tasks::holds_bar(fg);
         let bar = super::appbars::to_rect(self.window_rect());
         if !cursor_read || !S::should_hide(bar, pt.x, pt.y, held_open) {
             // SAFETY: a timer on our own window.
@@ -1276,7 +1448,7 @@ impl Bar {
     }
 
     fn reposition(&mut self) {
-        self.side.leave_tip();
+        self.side().leave_tip();
         self.monitor = primary_monitor();
         self.scene = None;
         match place(self.hwnd, self.monitor, &self.theme) {
@@ -1286,7 +1458,7 @@ impl Bar {
                 self.place_slide();
                 // SAFETY: refresh coverage against the new display layout.
                 self.fullscreen_changed(unsafe { GetForegroundWindow() });
-                if self.side.appbars.fullscreen {
+                if self.side().proto.get().appbars.fullscreen {
                     self.effects.push(Effect::Topmost(false));
                 }
                 if let Some(scene) = self.scene.as_mut() {
@@ -1329,7 +1501,7 @@ impl Bar {
             HSHELL_WINDOWCREATED | HSHELL_WINDOWREPLACED => self.refresh(h),
             HSHELL_WINDOWDESTROYED => {
                 let (hwnd, monitor, scale) = self.ctx();
-                let a = self.side.prune(&Ctx { hwnd, monitor, scale, theme: &self.theme });
+                let a = self.side().prune(&Ctx { hwnd, monitor, scale, theme: &self.theme });
                 self.asks(a);
                 self.remove_task(lp.0);
                 // SAFETY: recheck even when the last foreground window closes without a successor.
@@ -1369,7 +1541,7 @@ impl Bar {
                 super::media_keys::send(key);
                 true
             }
-            Some(Action::Volume(key)) => self.side.volume_key(key),
+            Some(Action::Volume(key)) => self.sources.volume_key(key),
             None => false,
         };
         LRESULT(taken as isize)
@@ -1533,13 +1705,13 @@ impl Bar {
         self.menu_up = self.menu_depth > 0;
         if up {
             self.close_thumbs();
-            self.side.leave_tip();
+            self.side().leave_tip();
         }
     }
 
     fn open_thumbs(&mut self, i: usize) {
         self.close_thumbs();
-        self.side.leave_tip();
+        self.side().leave_tip();
         let row = self.row();
         if i >= row.buttons {
             return;
@@ -1761,7 +1933,7 @@ impl Bar {
 
     /// What Win+B moves over, left to right.
     fn tray_hits(&self) -> Vec<Hit> {
-        let l = &self.side.layout;
+        let l = &self.side().layout;
         let mut v = Vec::new();
         if l.chevron.is_some() {
             v.push(Hit::Chevron);
@@ -1828,8 +2000,8 @@ impl Bar {
                 log::line(&format!("tray key select {hit:?}"));
                 let (hw, m, k) = self.ctx();
                 let cx = Ctx { hwnd: hw, monitor: m, scale: k, theme: &self.theme };
-                self.side.on_down(hit, TrayEvent::LeftDown);
-                let a = self.side.on_up(hit, false, &cx);
+                self.side().on_down(hit, TrayEvent::LeftDown);
+                let a = self.side().on_up(hit, false, &cx);
                 self.asks(a);
             }
             v if v == VK_ESCAPE.0 => {
@@ -1912,6 +2084,24 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 }
 
 fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+    if BAR.with(|b| b.busy()) {
+        match when_busy(hwnd == bar_hwnd(), msg, wp) {
+            WhenBusy::Keep => {
+                KEPT.with(|k| k.keep((msg, wp.0, lp.0)));
+                return Some(LRESULT(0));
+            }
+            WhenBusy::Lose => {
+                if matches!(msg, WM_CANCELMODE | WM_CAPTURECHANGED) {
+                    // The drag that held the capture is cancelled once the bar is free.
+                    CAPTURES.with(|c| c.lost_while_busy());
+                }
+                if let Some(n) = DROPPED.with(|d| d.count(msg)) {
+                    log::line(&format!("message {msg:#x} ({:#x}) lost: the bar was busy ({n} so far)", wp.0));
+                }
+            }
+            WhenBusy::Pass => {}
+        }
+    }
     if msg == bus::MSG_TASKBAR_PINS_CHANGED {
         with_bar(|b| b.reload_native_pins())?;
         return Some(LRESULT(0));
@@ -1922,23 +2112,24 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         return Some(LRESULT(0));
     }
     if msg == WM_COPYDATA && hwnd != bar_hwnd() {
-        return with_bar(|b| {
-            if hwnd != b.cmd {
-                return LRESULT(0);
-            }
-            // SAFETY: this is the synchronous WM_COPYDATA payload supplied by Windows.
-            let Some((id, pin)) = (unsafe { bus::taskbar_pin::receive(lp) }) else {
-                return LRESULT(0);
-            };
-            let accepted = b.pin_changes.send(PinRequest::App { id, exe: None, pin }).is_ok();
-            LRESULT(isize::from(accepted))
-        });
+        // Answered without the bar: the pin worker has its own channel.
+        if hwnd.0 as isize != CMD_HWND.with(|c| c.get()) {
+            return Some(LRESULT(0));
+        }
+        // SAFETY: this is the synchronous WM_COPYDATA payload supplied by Windows.
+        let Some((id, pin)) = (unsafe { bus::taskbar_pin::receive(lp) }) else {
+            return Some(LRESULT(0));
+        };
+        let accepted = PIN_CHANGES.with(|p| p.borrow().as_ref().is_some_and(|s| s.send(PinRequest::App { id, exe: None, pin }).is_ok()));
+        return Some(LRESULT(isize::from(accepted)));
     }
     if hwnd != bar_hwnd() {
         return popup_message(hwnd, msg, wp, lp);
     }
-    let shellhook = BAR.with(|b| b.try_borrow().ok().and_then(|g| g.as_ref().map(|b| b.shellhook)));
-    if shellhook.is_some_and(|m| m == msg) {
+    if msg == WM_COPYDATA {
+        return Some(tray_call(hwnd, lp));
+    }
+    if SHELLHOOK.with(|s| s.get()) == msg {
         return with_bar(|b| b.on_shellhook(wp.0, lp));
     }
     if (crate::taskband::MSG_ACTIVE_ALT..=crate::taskband::MSG_TAB_PROPERTIES).contains(&msg) {
@@ -1957,11 +2148,7 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
     }
     match msg {
         notification_state::QUERY => {
-            let state = BAR.with(|bar| {
-                let bar = bar.try_borrow().ok()?;
-                let bar = bar.as_ref()?;
-                Some((bar.notification_session, bar.monitor))
-            });
+            let state = BAR.with(|bar| bar.read(|bar| (bar.notification_session, bar.monitor)).ok());
             let (session, bounds) = state.unwrap_or_else(|| (Default::default(), primary_monitor()));
             let notification = notification_state::query(session.inactive(), || {
                 // SAFETY: a foreground snapshot also handles a closed app with no successor.
@@ -1975,36 +2162,42 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             LRESULT(0)
         }),
         WM_MOUSEACTIVATE => Some(LRESULT(MA_NOACTIVATE as isize)),
-        WM_COPYDATA => with_bar(|b| {
-            // SAFETY: for WM_COPYDATA, lParam points to a COPYDATASTRUCT valid for this message.
-            let cds = unsafe { &*(lp.0 as *const windows::Win32::System::DataExchange::COPYDATASTRUCT) };
-            let (h, m, k) = b.ctx();
-            let cx = Ctx { hwnd: h, monitor: m, scale: k, theme: &b.theme };
-            let reserved = b.reserved_rect();
-            let (r, a) = b.side.on_copydata(cds, &cx, reserved);
-            b.asks(a);
-            LRESULT(r)
+        WM_APP_ASKS => with_bar(|b| {
+            if let Some(a) = LATER.with(|l| l.take()) {
+                b.asks(a);
+            }
+            LRESULT(0)
         }),
         WM_APP_STATUS | WM_APP_AUDIO_OUTPUT | WM_POWERBROADCAST => with_bar(|b| {
             if msg == WM_APP_AUDIO_OUTPUT {
-                b.side.output_changed();
+                b.sources.output_changed();
             }
-            if b.side.refresh_status() {
+            // The status read waits on COM with the side free: a tray call nested in it is answered.
+            let sources = &b.sources;
+            let changed = lent::refresh(&b.side, || sources.read(), |s, v| s.set_status(v));
+            if changed {
                 b.paint();
                 let (hwnd, monitor, scale) = b.ctx();
-                b.side.refresh_status_tip(&Ctx { hwnd, monitor, scale, theme: &b.theme });
+                b.side().refresh_status_tip(&Ctx { hwnd, monitor, scale, theme: &b.theme });
             }
             LRESULT(1)
         }),
         WM_APP_CLOSE_FLYOUT => with_bar(|b| {
             if b.tray_drag.is_none() {
-                b.side.close_flyout();
+                b.side().close_flyout_of(wp.0 as u32);
             }
             LRESULT(0)
         }),
+        WM_APP_SETTING => {
+            while let Some((action, name)) = SETTINGS_KEPT.with(|s| s.next()) {
+                log::line(&format!("setting change {action:#x} [{name}] applied after the bar was busy"));
+                setting_change(action, &name);
+            }
+            Some(LRESULT(0))
+        }
         WM_RBUTTONDOWN => with_bar(|b| {
             let h = b.right_hit(lp);
-            if b.side.on_down(h, TrayEvent::RightDown) {
+            if b.side().on_down(h, TrayEvent::RightDown) {
                 b.effects.push(Effect::Capture(true));
                 b.paint();
             }
@@ -2012,7 +2205,7 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         }),
         WM_RBUTTONUP => with_bar(|b| {
             let h = b.right_hit(lp);
-            if h.is_none() && b.side.pressed.is_none() {
+            if h.is_none() && b.side().pressed.is_none() {
                 if let (Some(i), _) = b.slot_at(lp) {
                     log::line(&format!("right click on button {i}"));
                     b.effects.push(if i == 0 { Effect::WinX } else { Effect::JumpList(i) });
@@ -2026,7 +2219,7 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             }
             let (hw, m, k) = b.ctx();
             let cx = Ctx { hwnd: hw, monitor: m, scale: k, theme: &b.theme };
-            let a = b.side.on_up(h, true, &cx);
+            let a = b.side().on_up(h, true, &cx);
             b.effects.push(Effect::Capture(false));
             b.asks(a);
             b.paint();
@@ -2043,7 +2236,7 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             LRESULT(0)
         }),
         WM_APP_EMBEDDED => with_bar(|b| {
-            let left = b.side.layout.left();
+            let left = b.tray_left();
             let scale = b.scale();
             let before = b.embedded.limit(left, scale);
             b.embedded.refresh(hwnd);
@@ -2099,7 +2292,7 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
             // SAFETY: tracks the pointer leaving our own window.
             let _ = unsafe { TrackMouseEvent(&mut tme) };
-            if b.settings.autohide && !b.side.appbars.fullscreen {
+            if b.settings.autohide && !b.side().proto.get().appbars.fullscreen {
                 // SAFETY: a timer on our own window.
                 let _ = unsafe { KillTimer(Some(hwnd), TIMER_HIDE) };
                 b.slide_to(true);
@@ -2110,12 +2303,12 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             b.set_hover(task_slot);
             b.thumb_hover(task_slot);
             let closed = task_slot.and_then(|i| b.closed_pin_name(i)).is_some();
-            let tip = if b.menu_up || b.pressed.is_some() || b.side.pressed.is_some() {
+            let tip = if b.menu_up || b.pressed.is_some() || b.side().pressed.is_some() {
                 None
             } else {
                 crate::right::tip(rh, task_slot, closed)
             };
-            if b.side.on_move(rh, tip, hwnd) {
+            if b.side().on_move(rh, tip, hwnd) {
                 b.paint();
             }
             LRESULT(0)
@@ -2128,7 +2321,7 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             }
             b.set_hover(None);
             b.thumb_hover(None);
-            if b.side.on_leave() {
+            if b.side().on_leave() {
                 b.paint();
             }
             LRESULT(0)
@@ -2137,8 +2330,9 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             let rect = b.window_rect();
             let x = ((lp.0 as i16 as i32 - rect.left) as f32) / b.scale();
             let y = (((lp.0 >> 16) as i16 as i32 - rect.top) as f32) / b.scale();
-            b.side.layout.speaker_at(x, y).then(|| {
-                b.side.volume_wheel((wp.0 >> 16) as i16);
+            let over_speaker = b.side().layout.speaker_at(x, y);
+            over_speaker.then(|| {
+                b.sources.volume_wheel((wp.0 >> 16) as i16);
                 LRESULT(0)
             })
         }).flatten(),
@@ -2147,13 +2341,13 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                 return LRESULT(0);
             }
             let rh = b.right_hit(lp);
-            if b.side.on_down(rh, TrayEvent::LeftDown) {
+            if b.side().on_down(rh, TrayEvent::LeftDown) {
                 b.effects.push(Effect::Capture(true));
                 b.paint();
                 return LRESULT(0);
             }
             let (slot, _) = b.slot_at(lp);
-            b.side.leave_tip();
+            b.side().leave_tip();
             b.close_thumbs();
             b.pressed = slot;
             if let Some(slot) = slot {
@@ -2170,11 +2364,11 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             if msg == WM_LBUTTONUP && b.center_up(lp) {
                 return LRESULT(0);
             }
-            if msg == WM_LBUTTONUP && b.side.pressed.is_some() {
+            if msg == WM_LBUTTONUP && b.side().pressed.is_some() {
                 let rh = b.right_hit(lp);
                 let (hw, m, k) = b.ctx();
                 let cx = Ctx { hwnd: hw, monitor: m, scale: k, theme: &b.theme };
-                let a = b.side.on_up(rh, false, &cx);
+                let a = b.side().on_up(rh, false, &cx);
                 b.effects.push(Effect::Capture(false));
                 b.asks(a);
                 b.paint();
@@ -2262,11 +2456,11 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                     let task_tip = b.task_tip();
                     let (hw, m, k) = b.ctx();
                     let cx = Ctx { hwnd: hw, monitor: m, scale: k, theme: &b.theme };
-                    b.side.on_tip_timer(&cx, task_tip);
+                    b.side().on_tip_timer(&cx, task_tip);
                 }
                 TIMER_CLOCK => {
                     let (hwnd, monitor, scale) = b.ctx();
-                    let a = b.side.prune(&Ctx { hwnd, monitor, scale, theme: &b.theme });
+                    let a = b.side().prune(&Ctx { hwnd, monitor, scale, theme: &b.theme });
                     b.asks(a);
                     b.clock = shelldata::clock::now();
                     b.paint();
@@ -2284,24 +2478,20 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                 BeginPaint(hwnd, &mut ps);
                 let _ = EndPaint(hwnd, &ps);
             }
-            with_bar(|b| b.paint());
+            if with_bar(|b| b.paint()).is_none() && BAR.with(|b| b.busy()) {
+                // Validated above, so Windows sends no second WM_PAINT: repaint once the bar is free.
+                KEPT.with(|k| k.keep((WM_APP_DIRTY, 0, 0)));
+            }
             Some(LRESULT(0))
         }
         WM_SETTINGCHANGE => {
             let area = PCWSTR(lp.0 as *const u16);
             // SAFETY: lParam of WM_SETTINGCHANGE is null or a NUL-terminated string.
             let name = if area.is_null() { String::new() } else { unsafe { area.to_string() }.unwrap_or_default() };
-            with_bar(|b| {
-                if name == "ImmersiveColorSet" {
-                    b.theme = current_theme();
-                    style_bar(b.hwnd);
-                    b.effects.push(Effect::Reposition);
-                } else if wp.0 as u32 == SPI_SETWORKAREA.0 {
-                    b.effects.push(Effect::WorkArea);
-                } else if b.reload_settings() {
-                    b.effects.push(Effect::Reposition);
-                }
-            });
+            if setting_change(wp.0, &name).is_none() && BAR.with(|b| b.busy()) && SETTINGS_KEPT.with(|s| s.keep(wp.0, name)) {
+                // Replayed once the bar is free, in order: a live Settings change is one broadcast.
+                KEPT.with(|k| k.keep((WM_APP_SETTING, 0, 0)));
+            }
             Some(LRESULT(0))
         }
         WM_SIZE => with_bar(|b| {
@@ -2326,7 +2516,7 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
 
 /// Messages of the bar's popups (the flyout); None leaves them to DefWindowProc.
 fn popup_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
-    let is_thumbs = BAR.with(|b| b.try_borrow().ok().and_then(|g| g.as_ref().and_then(|b| b.thumbs.as_ref().map(|f| f.hwnd == hwnd)))) == Some(true);
+    let is_thumbs = BAR.with(|b| b.read(|b| b.thumbs.as_ref().is_some_and(|f| f.hwnd == hwnd))) == Ok(true);
     if is_thumbs {
         return match msg {
             WM_MOUSEACTIVATE => Some(LRESULT(MA_NOACTIVATE as isize)),
@@ -2352,14 +2542,15 @@ fn popup_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT
         WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP => {
             let (x, y) = ((lp.0 & 0xffff) as i16 as i32, (lp.0 >> 16 & 0xffff) as i16 as i32);
             with_bar(|b| {
-                if b.side.is_flyout(hwnd) {
+                if b.side().is_flyout(hwnd) {
                     let handled = match msg {
                         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => b.tray_down(hwnd, lp, msg == WM_LBUTTONDBLCLK),
                         WM_MOUSEMOVE => b.tray_move(hwnd, lp),
                         WM_LBUTTONUP => { b.tray_up(hwnd, lp); true }
                         _ => false,
                     };
-                    if !handled && let Some((sx, _)) = b.side.flyout_mouse(msg, x, y, &b.theme) {
+                    let picked = if handled { None } else { b.side().flyout_mouse(msg, x, y, &b.theme) };
+                    if let Some((sx, _)) = picked {
                         let y = b.shown_rect().top;
                         b.effects.push(Effect::Context(context::Kind::Explorust, sx, y));
                     }
@@ -2371,8 +2562,10 @@ fn popup_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT
         WM_KEYDOWN if wp.0 as u16 == VK_ESCAPE.0 => with_bar(|b| b.cancel_drag()).filter(|h| *h).map(|_| LRESULT(0)),
         WM_ACTIVATE => {
             // SAFETY: a plain post to the bar.
-            if (wp.0 & 0xffff) as u32 == WA_INACTIVE && with_bar(|b| b.side.is_flyout(hwnd)) == Some(true) {
-                let _ = unsafe { PostMessageW(Some(bar_hwnd()), WM_APP_CLOSE_FLYOUT, WPARAM(0), LPARAM(0)) };
+            // Read from the side's own cell, also while the bar is lent; the close names this flyout.
+            let generation = SIDE.with(|s| s.read(Shared::clone)).ok().and_then(|side| side.try_get().ok().and_then(|s| s.flyout_generation(hwnd)));
+            if (wp.0 & 0xffff) as u32 == WA_INACTIVE && let Some(g) = generation {
+                let _ = unsafe { PostMessageW(Some(bar_hwnd()), WM_APP_CLOSE_FLYOUT, WPARAM(g as usize), LPARAM(0)) };
             }
             None
         }

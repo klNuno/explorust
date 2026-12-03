@@ -15,6 +15,9 @@ crate-type = ["cdylib", "rlib"]
 name = "inject-dev"
 path = "src/bin/inject-dev.rs"
 
+[dependencies]
+logfile = { path = "../logfile" }
+
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { workspace = true, features = [
   "Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Accessibility", "Win32_UI_Controls",

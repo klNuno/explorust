@@ -8,6 +8,9 @@ publish.workspace = true
 name = "explorust-viewer"
 path = "src/bin/explorust-viewer.rs"
 
+[dependencies]
+logfile = { path = "../logfile" }
+
 [target.'cfg(target_os = "windows")'.dependencies]
 render = { path = "../render" }
 windows-core.workspace = true

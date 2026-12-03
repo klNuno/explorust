@@ -12,6 +12,9 @@ path = "src/bin/switcher-dev.rs"
 name = "switcher-keys"
 path = "src/bin/switcher-keys.rs"
 
+[dependencies]
+logfile = { path = "../logfile" }
+
 [target.'cfg(target_os = "windows")'.dependencies]
 bus = { path = "../bus" }
 render = { path = "../render" }

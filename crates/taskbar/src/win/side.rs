@@ -3,19 +3,19 @@
 //! settings glyphs with their live state, the clock and show desktop. The bar owns one `Side` and
 //! hands it its mouse events, WM_COPYDATA and status messages.
 
-use super::appbars::{AppBarHost, to_rect};
 use super::{context, fullscreen, log, menu, tips};
 use super::popup::{self, Flyout, Popup};
-use super::status::{Status, Watch};
+use super::proto::{FlyoutCells, Proto};
+use super::status::Status;
 use super::trayhost::{self, TrayHost};
 use crate::appbar::Rect;
+use crate::flyout_cells::Cells;
+use crate::lent::Shared;
 use crate::right::{Hit, Layout, Quick, Tip};
 use crate::theme::Theme;
-use crate::tray_rect;
 use crate::tray::Event;
 use std::time::Instant;
 use windows::Win32::Foundation::{HWND, RECT};
-use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_LWIN,
 };
@@ -27,6 +27,8 @@ const TIP_DELAY_MS: u32 = 500;
 /// What the bar must do after the side handled something.
 #[derive(Default)]
 pub struct Asks {
+    /// Redraw the open overflow flyout from the current icons.
+    pub flyout: bool,
     pub redraw: bool,
     pub work_area: bool,
     pub post: Option<bus::Command>,
@@ -35,19 +37,52 @@ pub struct Asks {
     pub focus_flyout: Option<(HWND, usize)>,
 }
 
+impl crate::lent::Merge for Asks {
+    fn merge(&mut self, later: Self) {
+        self.flyout |= later.flyout;
+        self.redraw |= later.redraw;
+        self.work_area |= later.work_area;
+        self.post = later.post.or(self.post.take());
+        self.topmost = later.topmost.or(self.topmost);
+        self.menu = later.menu.or(self.menu);
+        self.focus_flyout = later.focus_flyout.or(self.focus_flyout);
+    }
+}
+
+/// Where the bar was at the end of its last call: what tray and AppBar calls need from it, as
+/// they are answered without the bar (`crate::lent`).
+#[derive(Clone, Copy)]
+pub struct Place {
+    pub hwnd: HWND,
+    pub monitor: RECT,
+    pub scale: f32,
+    /// The taskbar's own work-area reservation.
+    pub reserved: Rect,
+}
+
+impl Place {
+    pub fn bar_rect(&self) -> RECT {
+        let mut r = RECT::default();
+        // SAFETY: reads our own window's rect.
+        let _ = unsafe { GetWindowRect(self.hwnd, &mut r) };
+        r
+    }
+}
+
 pub struct Side {
-    pub tray: TrayHost,
-    pub appbars: AppBarHost,
-    watch: Option<Watch>,
-    wheel: crate::volume::Wheel,
+    /// Tray icons, AppBars and GetRect geometry, in their own cell: held one statement at a time,
+    /// never across a popup's creation or draw (`proto`).
+    pub proto: Shared<Proto>,
+    /// The last status the bar read (`sources`): the glyphs and their tip.
     pub status: Status,
     pub layout: Layout,
-    /// Bar width, clock right edge and clock width of the last layout, in DIPs.
-    metrics: (f32, f32, f32),
     pub hover: Option<Hit>,
     pub pressed: Option<Hit>,
     pub flyout: Option<Flyout>,
     flyout_closed: Option<Instant>,
+    /// The open flyout's generation, which a deferred close names (`deferred::closes`).
+    flyout_gen: u32,
+    generations: crate::deferred::Generations,
     tip: Option<Popup>,
     tip_hover: Option<Tip>,
     /// The tray icon told NIN_POPUPOPEN, to tell it NIN_POPUPCLOSE.
@@ -84,9 +119,7 @@ impl Ctx<'_> {
 }
 
 impl Side {
-    pub fn new(hwnd: HWND, status_msg: u32, output_msg: u32) -> Side {
-        let watch = Watch::new(hwnd, status_msg, output_msg);
-        let status = watch.read();
+    pub fn new(hwnd: HWND, status: Status) -> Side {
         log::line(&format!("status: {status:?}"));
         let mut tray = TrayHost::new();
         let logo = context::Logo::new(hwnd);
@@ -97,17 +130,15 @@ impl Side {
             log::line("explorust tray icon could not be loaded");
         }
         Side {
-            tray,
-            appbars: AppBarHost::new(),
-            watch: Some(watch),
-            wheel: Default::default(),
+            proto: Shared::new(Proto::new(tray)),
             status,
             layout: Layout::new(1280.0, 1261.0, 60.0, 0, false, 2),
-            metrics: (1280.0, 1261.0, 60.0),
             hover: None,
             pressed: None,
             flyout: None,
             flyout_closed: None,
+            flyout_gen: 0,
+            generations: Default::default(),
             tip: None,
             tip_hover: None,
             popup_open: None,
@@ -115,35 +146,14 @@ impl Side {
         }
     }
 
-    pub fn refresh_status(&mut self) -> bool {
-        let Some(w) = &self.watch else { return false };
-        let s = w.read();
+    /// Takes a status the bar read with the side free (`lent::refresh`); true when it changed.
+    pub fn set_status(&mut self, s: Status) -> bool {
         let changed = s != self.status;
         if changed {
             log::line(&format!("status: {s:?}"));
             self.status = s;
         }
         changed
-    }
-
-    pub fn output_changed(&mut self) {
-        self.wheel = Default::default();
-        if let Some(audio) = self.watch.as_mut().and_then(|watch| watch.audio.as_mut()) {
-            audio.rebind();
-        }
-    }
-
-    pub fn volume_wheel(&mut self, delta: i16) {
-        let steps = self.wheel.push(delta);
-        if steps != 0 && let Some(audio) = self.watch.as_ref().and_then(|watch| watch.audio.as_ref()) {
-            audio.step(steps);
-        }
-    }
-
-    /// A volume key the foreground app left to the shell. False with no audio watch.
-    pub fn volume_key(&self, key: crate::appcommand::Volume) -> bool {
-        let audio = self.watch.as_ref().and_then(|watch| watch.audio.as_ref());
-        audio.inspect(|audio| audio.key(key)).is_some()
     }
 
     pub fn refresh_status_tip(&mut self, cx: &Ctx) {
@@ -159,8 +169,13 @@ impl Side {
 
     /// Recomputes the layout for the clock's width and the promoted icons.
     pub fn relayout(&mut self, width: f32, clock_right: f32, clock_w: f32) {
-        self.metrics = (width, clock_right, clock_w);
-        let l = self.fresh_layout();
+        let glyphs = self.glyphs().len();
+        let l = {
+            let mut p = self.proto.get();
+            p.metrics = (width, clock_right, clock_w);
+            p.glyphs = glyphs;
+            p.layout()
+        };
         if l != self.layout {
             log::line(&format!(
                 "right side: chevron {:?} icons {:?} quick {:?} glyphs {:?} clock {:?}",
@@ -170,112 +185,42 @@ impl Side {
         }
     }
 
-    /// The layout of the current icons and glyphs on the last laid out bar width and clock.
-    fn fresh_layout(&self) -> Layout {
-        let (width, clock_right, clock_w) = self.metrics;
-        let chevron = !self.tray.tray.overflow().is_empty();
-        Layout::new(width, clock_right, clock_w, self.tray.visible().len(), chevron, self.glyphs().len())
-    }
-
     /// Icon handles of the promoted icons, left to right.
     pub fn visible_hicons(&self) -> Vec<isize> {
-        self.tray.visible().iter().map(|&i| self.tray.tray.icons[i].hicon).collect()
+        let p = self.proto.get();
+        p.tray.visible().iter().map(|&i| p.tray.tray.icons[i].hicon).collect()
     }
 
     pub fn all_hicons(&self) -> Vec<isize> {
-        self.tray.tray.icons.iter().map(|i| i.hicon).collect()
-    }
-
-    /// WM_COPYDATA on `Shell_TrayWnd`: (result, asks).
-    pub fn on_copydata(&mut self, cds: &COPYDATASTRUCT, cx: &Ctx, reserved: Rect) -> (isize, Asks) {
-        let data = if cds.lpData.is_null() || cds.cbData == 0 {
-            &[][..]
-        } else {
-            // SAFETY: the sender's buffer, valid for this message.
-            unsafe { std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize) }
-        };
-        let mut asks = Asks::default();
-        match cds.dwData {
-            1 => {
-                let (ok, redraw) = self.tray.on_copydata(data);
-                asks.redraw = redraw;
-                if redraw {
-                    self.refresh_flyout(cx);
-                }
-                (ok as isize, asks)
-            }
-            0 => {
-                let monitor = to_rect(cx.monitor);
-                let out = self.appbars.on_copydata(data, monitor, to_rect(cx.bar_rect()), reserved);
-                asks.work_area = out.work_area;
-                (out.result, asks)
-            }
-            3 => (self.icon_rect(data, cx), asks),
-            n => {
-                log::line(&format!("WM_COPYDATA dwData {n}, {} bytes: ignored", data.len()));
-                (0, asks)
-            }
-        }
-    }
-
-    /// Shell_NotifyIconGetRect: one corner of the icon's screen rect as MAKELONG(x, y), 0 when
-    /// the icon is unknown.
-    fn icon_rect(&mut self, data: &[u8], cx: &Ctx) -> isize {
-        let hex: String = data.iter().take(64).map(|b| format!("{b:02x}")).collect();
-        let Some(q) = tray_rect::parse(data) else {
-            log::line(&format!("icon rect: unreadable payload of {} bytes: {hex}", data.len()));
-            return 0;
-        };
-        let Some(i) = tray_rect::find(&self.tray.tray.icons, &q) else {
-            log::line(&format!("icon rect {:?}: no icon for {} bytes {hex}", q.corner, data.len()));
-            return 0;
-        };
-        let bar = to_rect(cx.bar_rect());
-        let on_bar = |span| tray_rect::on_bar(bar, cx.monitor.bottom, cx.scale, span);
-        // The icons may have changed since the last paint: lay them out now, without painting.
-        let layout = self.fresh_layout();
-        let promoted = self.tray.visible().iter().position(|&v| v == i).and_then(|slot| layout.icons.get(slot).copied()).map(on_bar);
-        let cell = self.flyout.as_ref().and_then(|f| f.icons.iter().position(|&v| v == i).map(|c| f.cell_rect(c)));
-        let chevron = layout.chevron.map(on_bar);
-        let Some(r) = tray_rect::anchor(promoted, cell, chevron) else {
-            log::line(&format!("icon rect {:?} {:#x}/{}: not shown", q.corner, self.tray.tray.icons[i].hwnd, self.tray.tray.icons[i].uid));
-            return 0;
-        };
-        let icon = &self.tray.tray.icons[i];
-        log::line(&format!(
-            "icon rect {:?} {:#x}/{} ({} bytes): {},{},{},{} from {}",
-            q.corner, icon.hwnd, icon.uid, data.len(), r.left, r.top, r.right, r.bottom,
-            if promoted.is_some() { "bar" } else if cell.is_some() { "flyout" } else { "chevron" }
-        ));
-        tray_rect::answer(r, q.corner)
+        self.proto.get().tray.tray.icons.iter().map(|i| i.hicon).collect()
     }
 
     /// The work area the taskbar and the AppBars leave.
     pub fn work_area(&self, monitor: RECT, reserved: Rect) -> Rect {
-        self.appbars.bars.work_area(to_rect(monitor), reserved)
+        self.proto.get().work_area(monitor, reserved)
     }
 
     /// Drops dead icons and bars. An open overflow flyout follows the compacted icon list, so
     /// its cells never name a removed icon's index.
     pub fn prune(&mut self, cx: &Ctx) -> Asks {
         let mut a = Asks::default();
-        a.redraw = self.tray.prune();
+        a.redraw = self.proto.get().tray.prune();
         if a.redraw {
             self.refresh_flyout(cx);
         }
-        a.work_area = self.appbars.prune();
+        a.work_area = self.proto.get().appbars.prune();
         a
     }
 
     pub fn icon_at(&self, hit: Option<Hit>) -> Option<usize> {
         match hit {
-            Some(Hit::Icon(i)) => self.tray.visible().get(i).copied(),
+            Some(Hit::Icon(i)) => self.proto.get().tray.visible().get(i).copied(),
             _ => None,
         }
     }
 
     fn is_logo(&self, index: usize) -> bool {
-        self.logo.as_ref().is_some_and(|logo| logo.matches(self.tray.tray.icons[index].hicon))
+        self.logo.as_ref().is_some_and(|logo| logo.matches(self.proto.get().tray.tray.icons[index].hicon))
     }
 
     fn cursor() -> (i32, i32) {
@@ -289,7 +234,7 @@ impl Side {
     pub fn on_move(&mut self, hit: Option<Hit>, tip: Option<Tip>, hwnd: HWND) -> bool {
         if let Some(i) = self.icon_at(hit) {
             let (x, y) = Self::cursor();
-            trayhost::forward(&self.tray.tray.icons[i], Event::Move, x, y);
+            trayhost::forward(&self.proto.get().tray.tray.icons[i], Event::Move, x, y);
         }
         if tip != self.tip_hover {
             self.leave_tip();
@@ -311,9 +256,9 @@ impl Side {
         self.tip_hover = None;
         self.tip = None;
         if let Some(i) = self.popup_open.take() {
-            if let Some(icon) = self.tray.tray.icons.get(i) {
+            if let Some(icon) = self.proto.get().tray.tray.icons.get(i).cloned() {
                 let (x, y) = Self::cursor();
-                trayhost::forward(icon, Event::Hover(false), x, y);
+                trayhost::forward(&icon, Event::Hover(false), x, y);
             }
         }
     }
@@ -334,7 +279,7 @@ impl Side {
             Tip::Tray(slot) => {
                 let hit = Hit::Icon(slot);
                 let Some(i) = self.icon_at(Some(hit)) else { return };
-                let icon = self.tray.tray.icons[i].clone();
+                let icon = self.proto.get().tray.tray.icons[i].clone();
                 if icon.version >= 4 && !icon.show_tip {
                     let (x, y) = Self::cursor();
                     trayhost::forward(&icon, Event::Hover(true), x, y);
@@ -373,7 +318,7 @@ impl Side {
         self.pressed = hit;
         if let Some(i) = self.icon_at(hit) {
             let (x, y) = Self::cursor();
-            trayhost::forward(&self.tray.tray.icons[i], event, x, y);
+            trayhost::forward(&self.proto.get().tray.tray.icons[i], event, x, y);
         }
         hit.is_some()
     }
@@ -395,7 +340,7 @@ impl Side {
             if self.is_logo(i) {
                 a.menu = Some((context::Kind::Explorust, x, cx.popup_top()));
             } else {
-                trayhost::forward(&self.tray.tray.icons[i], if right_button { Event::RightUp } else { Event::LeftUp }, x, y);
+                trayhost::forward(&self.proto.get().tray.tray.icons[i], if right_button { Event::RightUp } else { Event::LeftUp }, x, y);
             }
             return a;
         }
@@ -428,6 +373,7 @@ impl Side {
 
     fn toggle_flyout(&mut self, cx: &Ctx) -> Option<(HWND, usize)> {
         if self.flyout.take().is_some() {
+            self.publish_flyout();
             log::line("flyout closed by the chevron");
             return None;
         }
@@ -435,22 +381,30 @@ impl Side {
         if self.flyout_closed.is_some_and(|t| t.elapsed().as_millis() < 300) {
             return None;
         }
-        self.open_flyout(cx, true)
+        self.open_flyout(cx, true, 0)
     }
 
-    pub fn open_flyout(&mut self, cx: &Ctx, activate: bool) -> Option<(HWND, usize)> {
+    /// Opens the flyout, with `room` empty cells for an icon dragged in from the bar.
+    pub fn open_flyout(&mut self, cx: &Ctx, activate: bool, room: usize) -> Option<(HWND, usize)> {
         if self.flyout.is_some() {
             return None;
         }
-        let icons = self.tray.tray.overflow();
+        let (icons, cells, hicons) = {
+            let p = self.proto.get();
+            let icons = p.tray.overflow();
+            let hicons: Vec<isize> = icons.iter().map(|&i| p.tray.tray.icons[i].hicon).collect();
+            (icons.len(), Cells::of(&p.tray.tray.icons, &icons), hicons)
+        };
         let x = self.layout.chevron.map_or(self.layout.left() - crate::right::TRAY_SLOT / 2.0, |(a, b)| (a + b) / 2.0);
         let anchor = cx.screen_x(x);
-        self.flyout = Flyout::open(icons.clone(), anchor, cx.popup_top(), cx.scale, cx.theme);
+        // Window creation can dispatch sent messages: the protocol cell is free here.
+        self.flyout = Flyout::open(cells, room, anchor, cx.popup_top(), cx.scale, cx.theme);
+        self.publish_flyout();
         let Some(f) = self.flyout.as_mut() else {
             log::line("flyout: not created");
             return None;
         };
-        let hicons: Vec<isize> = icons.iter().map(|&i| self.tray.tray.icons[i].hicon).collect();
+        self.flyout_gen = self.generations.next();
         let px = f.icon_px();
         for h in &hicons {
             if !f.has_bitmap(*h) {
@@ -459,23 +413,72 @@ impl Side {
         }
         f.draw(cx.theme, &hicons);
         if activate {
-            Some((f.popup.hwnd, icons.len()))
+            Some((f.popup.hwnd, icons))
         } else {
-            super::popup::show_flyout(f.popup.hwnd, icons.len(), false);
+            super::popup::show_flyout(f.popup.hwnd, icons, false);
             None
         }
     }
 
-    /// Redraws an open flyout after the icons changed.
-    fn refresh_flyout(&mut self, cx: &Ctx) {
+    /// Draws an open flyout as a drag would leave it: icon `item` dropped at cell `slot`, the
+    /// others making room for it (`tray_drop::preview`, the order the drop commits), or as it is
+    /// with `None`. An icon from the bar takes a cell only when the flyout has room for it.
+    pub fn preview_flyout(&mut self, drag: Option<(usize, crate::tray_drop::Drop)>, theme: &Theme) {
+        use crate::tray_drop::{Area, flyout_preview};
         let Some(f) = self.flyout.as_mut() else { return };
-        let icons = self.tray.tray.overflow();
-        if icons.len() != f.icons.len() {
-            self.flyout = None;
+        let (cells, painted, hicons) = {
+            let p = self.proto.get();
+            let all = &p.tray.tray.icons;
+            // The icons still registered, in their painted order: a removed one's cell closes up here.
+            let live = f.icons.live(all);
+            let cells = match drag {
+                // A bar icon needs a free cell to show in the flyout.
+                Some((item, to)) if to.area == Area::Overflow && !live.contains(&item) && f.room == 0 => live,
+                Some((item, to)) => flyout_preview(&live, item, to),
+                None => live,
+            };
+            let hicons: Vec<isize> = cells.iter().map(|&i| all[i].hicon).collect();
+            (cells.len(), Cells::of(all, &cells), hicons)
+        };
+        let hover = drag.filter(|(_, to)| to.area == Area::Overflow).map(|(_, to)| to.slot).filter(|&slot| slot < cells);
+        if f.preview == (drag.is_some(), painted.clone()) && f.hover == hover {
             return;
         }
-        f.icons = icons.clone();
-        let hicons: Vec<isize> = icons.iter().map(|&i| self.tray.tray.icons[i].hicon).collect();
+        f.preview = (drag.is_some(), painted);
+        f.hover = hover;
+        let px = f.icon_px();
+        for h in &hicons {
+            if !f.has_bitmap(*h) {
+                f.set_bitmap(*h, trayhost::icon_image(*h, px));
+            }
+        }
+        f.draw(theme, &hicons);
+    }
+
+    /// The right side laid out with `icons` promoted icons and the chevron or not: the bar a drop
+    /// would leave, for the drag preview.
+    pub fn layout_for(&self, icons: usize, chevron: bool) -> Layout {
+        let (width, clock_right, clock_w) = self.proto.get().metrics;
+        Layout::new(width, clock_right, clock_w, icons, chevron, self.glyphs().len())
+    }
+
+    /// Redraws an open flyout after the icons changed.
+    pub fn refresh_flyout(&mut self, cx: &Ctx) {
+        let Some(f) = self.flyout.as_mut() else { return };
+        let (cells, hicons) = {
+            let p = self.proto.get();
+            let icons = p.tray.overflow();
+            let hicons: Vec<isize> = icons.iter().map(|&i| p.tray.tray.icons[i].hicon).collect();
+            (Cells::of(&p.tray.tray.icons, &icons), hicons)
+        };
+        if cells.len() != f.icons.len() {
+            self.flyout = None;
+            self.publish_flyout();
+            return;
+        }
+        f.icons = cells;
+        self.publish_flyout();
+        let Some(f) = self.flyout.as_mut() else { return };
         let px = f.icon_px();
         for h in &hicons {
             if !f.has_bitmap(*h) {
@@ -485,12 +488,33 @@ impl Side {
         f.draw(cx.theme, &hicons);
     }
 
+    /// Tells the protocol cell which cells the open flyout paints, what GetRect answers from.
+    pub fn publish_flyout(&self) {
+        let cells = self.flyout.as_ref().map(|f| FlyoutCells { hwnd: f.popup.hwnd, scale: f.popup.scale, icons: f.icons.clone() });
+        self.proto.get().flyout = cells;
+    }
+
     pub fn is_flyout(&self, h: HWND) -> bool {
         self.flyout.as_ref().is_some_and(|f| f.popup.hwnd == h)
     }
 
+    /// The generation of the open flyout when `h` is its window.
+    pub fn flyout_generation(&self, h: HWND) -> Option<u32> {
+        self.is_flyout(h).then_some(self.flyout_gen)
+    }
+
+    /// A deferred close of flyout generation `asked`: a flyout opened since stays.
+    pub fn close_flyout_of(&mut self, asked: u32) {
+        if crate::deferred::closes(self.flyout.is_some().then_some(self.flyout_gen), asked) {
+            self.close_flyout();
+        } else if self.flyout.is_some() {
+            log::line(&format!("flyout close for generation {asked} skipped: generation {} is open", self.flyout_gen));
+        }
+    }
+
     pub fn close_flyout(&mut self) {
         if self.flyout.take().is_some() {
+            self.publish_flyout();
             self.flyout_closed = Some(Instant::now());
             log::line("flyout closed");
         }
@@ -501,21 +525,26 @@ impl Side {
         use windows::Win32::UI::WindowsAndMessaging::{WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP};
         let f = self.flyout.as_mut()?;
         let cell = f.hit(x, y);
-        let Some(i) = cell.and_then(|c| f.icons.get(c).copied()) else {
+        // Read in one statement, so no draw below holds the protocol cell.
+        let (painted, hit) = {
+            let p = self.proto.get();
+            let all = &p.tray.tray.icons;
+            // A removed icon's cell stays painted empty until the deferred redraw.
+            let painted: Vec<isize> = f.icons.resolved(all).iter().map(|i| i.map_or(0, |i| all[i].hicon)).collect();
+            (painted, cell.and_then(|c| f.icons.get(all, c)).map(|i| (i, all[i].clone())))
+        };
+        let Some((i, icon)) = hit else {
             if f.hover.take().is_some() {
-                let h: Vec<isize> = f.icons.iter().map(|&i| self.tray.tray.icons[i].hicon).collect();
-                f.draw(theme, &h);
+                f.draw(theme, &painted);
             }
             return None;
         };
         let (sx, sy) = f.cell_center(cell.unwrap_or(0));
-        let icon = self.tray.tray.icons[i].clone();
         let ev = match msg {
             WM_MOUSEMOVE => {
                 if f.hover != cell {
                     f.hover = cell;
-                    let h: Vec<isize> = f.icons.iter().map(|&i| self.tray.tray.icons[i].hicon).collect();
-                    f.draw(theme, &h);
+                    f.draw(theme, &painted);
                 }
                 Event::Move
             }
@@ -540,12 +569,15 @@ impl Side {
     /// The foreground changed: tell the AppBars whether a window now covers the monitor.
     pub fn on_foreground(&mut self, fg: HWND, cx: &Ctx) -> Asks {
         let mut a = Asks::default();
-        if self.appbars.set_fullscreen(&cx.monitor, fullscreen::covered_monitors(fg)) {
-            a.topmost = Some(!self.appbars.fullscreen);
+        let covered = fullscreen::covered_monitors(fg);
+        let mut p = self.proto.get();
+        if p.appbars.set_fullscreen(&cx.monitor, covered) {
+            a.topmost = Some(!p.appbars.fullscreen);
         }
         a
     }
 }
+
 
 /// Opens Windows' quick settings like a click on Windows 11's network, volume or battery icons:
 /// the notify part when it replies that it handled the command, else Win+A, which Windows' own

@@ -8,6 +8,9 @@ publish.workspace = true
 name = "explorust-taskman"
 path = "src/bin/explorust-taskman.rs"
 
+[dependencies]
+logfile = { path = "../logfile" }
+
 [target.'cfg(target_os = "windows")'.dependencies]
 render = { path = "../render" }
 shelldata = { path = "../shelldata" }

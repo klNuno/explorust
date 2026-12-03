@@ -48,11 +48,13 @@ pub struct RightView<'a> {
     pub drag: Option<TrayDragView>,
 }
 
+/// A tray icon dragged onto the bar: where each icon shown now is drawn (the bar the drop
+/// leaves, `None` for the dragged one), the chevron there, and the dragged icon's center.
 pub struct TrayDragView {
-    pub from: Option<usize>,
-    pub to: usize,
-    pub x: f32,
-    pub icon: isize,
+    pub slots: Vec<Option<(f32, f32)>>,
+    pub chevron: Option<(f32, f32)>,
+    /// The dragged icon's center and handle; None while it is over the flyout.
+    pub dragged: Option<(f32, isize)>,
 }
 
 pub struct Scene {
@@ -193,26 +195,26 @@ impl Scene {
                 ctx.DrawRoundedRectangle(&fr, &self.brush(theme.focus)?, 2.0, None);
             }
             let ink = self.brush(theme.text)?;
-            if let Some((a, b)) = l.chevron {
+            let chevron = v.drag.as_ref().map_or(l.chevron, |d| d.chevron);
+            if let Some((a, b)) = chevron {
                 text::draw(ctx, &self.text, &self.chevron_fmt, "\u{E70E}", a, b, G::CHEVRON_BASELINE, &ink, false);
             }
             for (i, (a, b)) in l.icons.iter().enumerate() {
-                let (a, b) = if let Some(drag) = &v.drag && let Some(from) = drag.from {
-                    if i == from {
-                        continue;
-                    }
-                    l.icons[crate::reorder::shifted_slot(i, from, drag.to)]
-                } else {
-                    (*a, *b)
+                let (a, b) = match &v.drag {
+                    Some(drag) => match drag.slots.get(i).copied().flatten() {
+                        Some(span) => span,
+                        None => continue,
+                    },
+                    None => (*a, *b),
                 };
                 let Some(Some(bmp)) = v.icons.get(i).and_then(|h| self.tray.get(h)) else { continue };
                 let s = right::TRAY_ICON;
                 let x = ((a + b) / 2.0 - s / 2.0).round();
                 ctx.DrawBitmap(bmp, Some(&rect(x, right::GLYPH_TOP, s, s)), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None);
             }
-            if let Some(drag) = &v.drag && let Some(Some(bmp)) = self.tray.get(&drag.icon) {
+            if let Some((x, icon)) = v.drag.as_ref().and_then(|d| d.dragged) && let Some(Some(bmp)) = self.tray.get(&icon) {
                 let s = right::TRAY_ICON;
-                ctx.DrawBitmap(bmp, Some(&rect(drag.x - s / 2.0, right::GLYPH_TOP, s, s)), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None);
+                ctx.DrawBitmap(bmp, Some(&rect(x - s / 2.0, right::GLYPH_TOP, s, s)), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None);
             }
             for (g, x) in v.glyphs.iter().zip(&l.glyphs) {
                 text::draw(ctx, &self.text, &self.glyph_fmt, &g.to_string(), *x, x + right::GLYPH, G::GLYPH_BASELINE, &ink, false);

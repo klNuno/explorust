@@ -1,6 +1,5 @@
 //! Append-only log in `%LOCALAPPDATA%\explorust\guard.log`, the first place to look after a bad logon.
 
-use std::io::Write;
 use std::path::PathBuf;
 use windows::Win32::System::SystemInformation::GetLocalTime;
 
@@ -19,7 +18,5 @@ pub fn line(msg: &str) {
         t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds,
         std::process::id()
     );
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("guard.log")) {
-        let _ = f.write_all(text.as_bytes());
-    }
+    logfile::append(&dir.join("guard.log"), text.as_bytes());
 }

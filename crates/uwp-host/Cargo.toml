@@ -14,6 +14,9 @@ diagnostics = []
 [lib]
 name = "uwp_host"
 
+[dependencies]
+logfile = { path = "../logfile" }
+
 [target.'cfg(target_os = "windows")'.dependencies]
 bus = { path = "../bus" }
 libloading = "0.8.9"

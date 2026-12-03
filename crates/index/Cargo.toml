@@ -9,6 +9,7 @@ name = "explorust-index"
 path = "src/bin/explorust-index/main.rs"
 
 [dependencies]
+logfile = { path = "../logfile" }
 bytemuck = { version = "1.25", features = ["derive"] }
 crc32fast = "1.5"
 lz4_flex = { version = "0.13", default-features = false, features = ["std", "safe-encode", "safe-decode"] }

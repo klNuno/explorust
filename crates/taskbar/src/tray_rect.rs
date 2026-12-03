@@ -6,7 +6,7 @@
 use crate::appbar::Rect;
 use crate::tray::{Icon, SIGNATURE};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Corner {
     TopLeft,
     /// shell32 adds this answer to the top-left one to get the right and bottom edges.
@@ -94,6 +94,65 @@ pub fn answer(r: Rect, corner: Corner) -> isize {
     ((x as u16 as u32) | ((y as u16 as u32) << 16)) as i32 as isize
 }
 
+/// What a logged answer is about: the icon's canonical registration (its GUID when it has one,
+/// else its window and uID) and the corner asked, or the payload when none could be read.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum AnswerKey {
+    Unreadable(Vec<u8>),
+    Icon { guid: Option<[u8; 16]>, hwnd: isize, uid: u32, corner: Corner },
+}
+
+impl AnswerKey {
+    /// A GUID registration is the GUID alone, as `find` matches it: icons sharing a window and
+    /// uID with different GUIDs are different keys.
+    pub fn icon(guid: Option<[u8; 16]>, hwnd: isize, uid: u32, corner: Corner) -> Self {
+        match guid {
+            Some(_) => Self::Icon { guid, hwnd: 0, uid: 0, corner },
+            None => Self::Icon { guid, hwnd, uid, corner },
+        }
+    }
+}
+
+/// Which `Shell_NotifyIconGetRect` answers reach the log. Apps poll them in a loop (two queries a
+/// second filled a log with 117 MB in a day), so an answer is logged when the value returned for
+/// that registration and corner changes (`None`: no icon or not shown), else once a minute with
+/// the count of the identical answers skipped, like the NIM_MODIFY throttle. The caller formats
+/// its line only once admitted.
+#[derive(Default)]
+pub struct AnswerLog {
+    /// Per key: the last logged value, when, and the identical answers since.
+    last: std::collections::HashMap<AnswerKey, (Option<isize>, u64, u32)>,
+}
+
+impl AnswerLog {
+    pub const QUIET_MS: u64 = 60_000;
+    /// Keys kept before the table starts over (dead windows never come back to clear theirs).
+    const MAX_KEYS: usize = 256;
+
+    /// `Some(skipped)` when the answer `value` to `key` should be logged now, `skipped` counting
+    /// the answers not logged since the last line of that key.
+    pub fn admit(&mut self, key: &AnswerKey, value: Option<isize>, now_ms: u64) -> Option<u32> {
+        if !self.last.contains_key(key) && self.last.len() >= Self::MAX_KEYS {
+            self.last.clear();
+        }
+        match self.last.get_mut(key) {
+            Some((last, at, skipped)) if *last == value && now_ms.saturating_sub(*at) < Self::QUIET_MS => {
+                *skipped += 1;
+                None
+            }
+            Some((last, at, skipped)) => {
+                *last = value;
+                *at = now_ms;
+                Some(std::mem::take(skipped))
+            }
+            None => {
+                self.last.insert(key.clone(), (value, now_ms, 0));
+                Some(0)
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -171,5 +230,54 @@ mod tests {
         assert_eq!(answer(button, Corner::Size), (40 << 16 | 32) as isize);
         // Negative coordinates on a monitor left of the primary stay in their 16 bits.
         assert_eq!(answer(Rect::new(-100, 10, 0, 20), Corner::TopLeft) & 0xffff, 0xff9c);
+    }
+
+    #[test]
+    fn a_polled_answer_is_logged_when_it_changes_or_once_a_minute() {
+        let mut log = AnswerLog::default();
+        let tl = AnswerKey::icon(None, 0x10010, 1, Corner::TopLeft);
+        let size = AnswerKey::icon(None, 0x10010, 1, Corner::Size);
+        let (at, wh) = (Some(answer(Rect::new(1072, 756, 1104, 796), Corner::TopLeft)), Some(answer(Rect::new(1072, 756, 1104, 796), Corner::Size)));
+        assert_eq!(log.admit(&tl, at, 0), Some(0));
+        assert_eq!(log.admit(&size, wh, 10), Some(0));
+        // Two queries a second for a minute with the same answers: nothing more.
+        let logged = (1..120u64).filter(|i| log.admit(&tl, at, i * 500).is_some() | log.admit(&size, wh, i * 500 + 1).is_some()).count();
+        assert_eq!(logged, 0);
+        // The icon moved: logged at once, with the repeats of the old answer.
+        let moved = Some(answer(Rect::new(1040, 756, 1072, 796), Corner::TopLeft));
+        assert_eq!(log.admit(&tl, moved, 59_900), Some(119));
+        assert_eq!(log.admit(&tl, moved, 60_000), None);
+        // A minute after the last line of that key, the repeat count goes out.
+        assert_eq!(log.admit(&size, wh, 60_010), Some(119));
+        assert_eq!(log.admit(&tl, moved, 119_900), Some(1));
+        // Gone from view: a change too, logged once.
+        assert_eq!(log.admit(&tl, None, 120_000), Some(0));
+        assert_eq!(log.admit(&tl, None, 120_500), None);
+    }
+
+    #[test]
+    fn a_moved_icon_logs_its_top_left_but_not_its_unchanged_size() {
+        let mut log = AnswerLog::default();
+        let size = AnswerKey::icon(None, 0x10010, 1, Corner::Size);
+        assert_eq!(log.admit(&size, Some(answer(Rect::new(1072, 756, 1104, 796), Corner::Size)), 0), Some(0));
+        // The icon slid one slot left (a drop, the chevron coming): the size answer is the same.
+        assert_eq!(log.admit(&size, Some(answer(Rect::new(1040, 756, 1072, 796), Corner::Size)), 500), None);
+    }
+
+    #[test]
+    fn guid_registrations_on_one_window_and_uid_keep_their_own_entries() {
+        let mut log = AnswerLog::default();
+        let (g1, g2) = ([1u8; 16], [2u8; 16]);
+        let a = AnswerKey::icon(Some(g1), 0x10010, 0, Corner::TopLeft);
+        let b = AnswerKey::icon(Some(g2), 0x10010, 0, Corner::TopLeft);
+        assert_ne!(a, b);
+        // The same GUID from another window or uID is the same registration, as `find` sees it.
+        assert_eq!(a, AnswerKey::icon(Some(g1), 0x20020, 7, Corner::TopLeft));
+        let (va, vb) = (Some(answer(Rect::new(1072, 756, 1104, 796), Corner::TopLeft)), Some(answer(Rect::new(1104, 756, 1136, 796), Corner::TopLeft)));
+        assert_eq!(log.admit(&a, va, 0), Some(0));
+        assert_eq!(log.admit(&b, vb, 1), Some(0));
+        // Polled alternately for a minute: no churn, nothing logged.
+        let logged = (1..120u64).filter(|i| log.admit(&a, va, i * 500).is_some() | log.admit(&b, vb, i * 500 + 1).is_some()).count();
+        assert_eq!(logged, 0);
     }
 }

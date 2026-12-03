@@ -295,6 +295,7 @@ version = "0.1.0"
 dependencies = [
  "bus",
  "keys",
+ "logfile",
  "menu",
  "windows",
  "windows-core",
@@ -555,6 +556,7 @@ version = "0.1.0"
 dependencies = [
  "bus",
  "fsindex",
+ "logfile",
  "menu",
  "render",
  "shelldata",
@@ -631,6 +633,7 @@ dependencies = [
  "bytemuck",
  "crc32fast",
  "libc",
+ "logfile",
  "lz4_flex",
  "memchr",
  "memmap2",
@@ -781,6 +784,7 @@ dependencies = [
 name = "guard"
 version = "0.1.0"
 dependencies = [
+ "logfile",
  "windows",
 ]
 
@@ -863,6 +867,7 @@ dependencies = [
 name = "inject"
 version = "0.1.0"
 dependencies = [
+ "logfile",
  "windows",
  "windows-core",
 ]
@@ -966,6 +971,7 @@ name = "keys"
 version = "0.1.0"
 dependencies = [
  "bus",
+ "logfile",
  "windows",
 ]
 
@@ -1055,6 +1061,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
+name = "logfile"
+version = "0.1.0"
+
+[[package]]
 name = "lz4_flex"
 version = "0.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1079,6 +1089,7 @@ dependencies = [
 name = "menu"
 version = "0.1.0"
 dependencies = [
+ "logfile",
  "render",
  "windows",
  "windows-core",
@@ -1156,6 +1167,7 @@ name = "notify"
 version = "0.1.0"
 dependencies = [
  "bus",
+ "logfile",
  "render",
  "shelldata",
  "windows",
@@ -1907,6 +1919,7 @@ dependencies = [
  "files",
  "inject",
  "keys",
+ "logfile",
  "notify",
  "render",
  "start",
@@ -1998,6 +2011,7 @@ version = "0.1.0"
 dependencies = [
  "bus",
  "fsindex",
+ "logfile",
  "render",
  "shelldata",
  "windows",
@@ -2022,6 +2036,7 @@ name = "switcher"
 version = "0.1.0"
 dependencies = [
  "bus",
+ "logfile",
  "render",
  "shelldata",
  "uwp-host",
@@ -2057,6 +2072,7 @@ name = "taskbar"
 version = "0.1.0"
 dependencies = [
  "bus",
+ "logfile",
  "menu",
  "render",
  "shelldata",
@@ -2091,6 +2107,7 @@ dependencies = [
 name = "taskman"
 version = "0.1.0"
 dependencies = [
+ "logfile",
  "render",
  "shelldata",
  "windows",
@@ -2284,6 +2301,7 @@ version = "0.2.0"
 dependencies = [
  "bus",
  "libloading",
+ "logfile",
  "object",
  "pdb",
  "ureq",
@@ -2328,6 +2346,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 name = "viewer"
 version = "0.1.0"
 dependencies = [
+ "logfile",
  "render",
  "windows",
  "windows-core",

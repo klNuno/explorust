@@ -12,6 +12,7 @@ name = "explorust-keys"
 path = "src/bin/explorust-keys.rs"
 
 [dependencies]
+logfile = { path = "../logfile" }
 bus = { path = "../bus" }
 
 [target.'cfg(target_os = "windows")'.dependencies]
