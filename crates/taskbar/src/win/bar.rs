@@ -1295,6 +1295,7 @@ impl Bar {
                 self.surface_reveal(None);
             }
             HSHELL_GETMINRECT => return self.min_rect(lp),
+            HSHELL_APPCOMMAND => return self.app_command(lp),
             _ => match code {
                 HSHELL_RUDEAPPACTIVATED => {
                     self.set_active(h);
@@ -1313,6 +1314,20 @@ impl Bar {
             },
         }
         LRESULT(0)
+    }
+
+    /// HSHELL_APPCOMMAND: media and volume keys the foreground app left unhandled. TRUE when taken.
+    fn app_command(&mut self, lp: LPARAM) -> LRESULT {
+        use crate::appcommand::{Action, action};
+        let taken = match action(lp.0) {
+            Some(Action::Media(key)) => {
+                super::media_keys::send(key);
+                true
+            }
+            Some(Action::Volume(key)) => self.side.volume_key(key),
+            None => false,
+        };
+        LRESULT(taken as isize)
     }
 
     /// HSHELL_GETMINRECT: the button's screen rect, where the minimize animation lands.

@@ -10,8 +10,10 @@
 
 pub mod anchor;
 pub mod appbar;
+pub mod appcommand;
 pub mod geom;
 pub mod jump;
+pub mod media_queue;
 pub mod model;
 pub mod quick;
 #[cfg(any(target_os = "windows", test))]
