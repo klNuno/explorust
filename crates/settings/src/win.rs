@@ -19,6 +19,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_core::{HSTRING, PCWSTR, Result, w};
 
 mod input;
+mod registry;
 use input::window_proc;
 
 const CLASS: PCWSTR = w!("explorust.Settings");
@@ -181,10 +182,12 @@ pub fn run() -> Result<()> {
         let scene = Scene::new(surface, &exe.to_string_lossy())?;
         let doc = Document::load();
         let model = Model {
-            page: Page::Appearance,
+            page: Page::Taskbar,
             hovered: None,
             focused: None,
             dropdown: None,
+            menu: None,
+            values: read_values(),
             scroll: 0.0,
             fr,
             error: doc.is_err(),
@@ -220,6 +223,10 @@ pub fn run() -> Result<()> {
         UI.with(|slot| slot.borrow_mut().take());
     }
     Ok(())
+}
+
+fn read_values() -> Vec<Option<u32>> {
+    view::shell::all().map(|item| registry::read(item.store)).collect()
 }
 
 fn client_size(hwnd: HWND) -> SIZE {
@@ -266,8 +273,9 @@ impl Window {
         }
         self.scale = scale;
         unsafe { self.scene.surface.ctx.SetDpi(96.0 * scale, 96.0 * scale) };
-        self.model.scroll = self.model.scroll.min(view::max_scroll(self.height()));
+        self.model.scroll = self.model.scroll.min(view::max_scroll(self.model.page, self.height()));
         self.model.dropdown = None;
+        self.model.menu = None;
         self.redraw();
     }
 
@@ -287,6 +295,27 @@ impl Window {
         } else if let Ok(doc) = Document::load() {
             self.model.doc = doc;
         }
+        self.redraw();
+    }
+
+    /// Windows' values changed (here or elsewhere): show them again.
+    fn reload_values(&mut self) {
+        let values = read_values();
+        if values != self.model.values {
+            self.model.values = values;
+            self.redraw();
+        }
+    }
+
+    /// Stores one Taskbar or Start option like Windows' Settings, then tells the shell.
+    fn set_option(&mut self, id: u8, value: u32) {
+        let Some(item) = view::shell::item(id) else { return };
+        let result = registry::write(item.store, value);
+        self.model.error = result.is_err();
+        if result.is_ok() {
+            registry::broadcast();
+        }
+        self.model.values = read_values();
         self.redraw();
     }
 

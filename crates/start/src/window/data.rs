@@ -147,6 +147,8 @@ pub(super) fn apply() {
             recents.retain(|file| !list.contains(&file.key));
         });
         s.set_recommended(recents, now);
+        // A load that began before recommended files were turned off still carries them.
+        s.gate_files(recent::tracked());
         if first {
             s.warm();
         }

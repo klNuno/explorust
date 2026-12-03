@@ -7,6 +7,7 @@ use windows::Win32::Graphics::DirectWrite::*;
 use windows_core::Result;
 
 mod appearance;
+pub mod shell;
 
 pub const TOP: f32 = 120.0;
 const ROW: f32 = 55.0;
@@ -14,16 +15,20 @@ const FOOTER: f32 = 38.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
+    Taskbar,
+    Start,
     Appearance,
     Recovery,
     About,
 }
 
 impl Page {
-    pub const ALL: [Self; 3] = [Self::Appearance, Self::Recovery, Self::About];
+    pub const ALL: [Self; 5] = [Self::Taskbar, Self::Start, Self::Appearance, Self::Recovery, Self::About];
 
     fn label(self, fr: bool) -> &'static str {
         match self {
+            Self::Taskbar => tr(fr, "Taskbar", "Barre des tâches"),
+            Self::Start => tr(fr, "Start", "Démarrer"),
             Self::Appearance => tr(fr, "Appearance", "Apparence"),
             Self::Recovery => tr(fr, "Startup & recovery", "Démarrage et retour"),
             Self::About => tr(fr, "About", "À propos"),
@@ -32,6 +37,8 @@ impl Page {
 
     fn icon(self) -> &'static str {
         match self {
+            Self::Taskbar => "\u{E90E}",
+            Self::Start => "\u{E8FC}",
             Self::Appearance => "\u{E771}",
             Self::Recovery => "\u{E777}",
             Self::About => "\u{E946}",
@@ -46,6 +53,12 @@ pub enum Action {
     Material(Material),
     Opacity(Part),
     Reset,
+    /// A row of the Taskbar or Start page (index into `shell::all`).
+    Option(u8),
+    /// A drop-down entry of that row.
+    Pick(u8, u8),
+    /// The "i" of a row explorust does not honour yet.
+    Info(u8),
     Fallback,
     Uninstall,
 }
@@ -70,6 +83,10 @@ pub struct Model {
     pub focused: Option<Action>,
     pub dropdown: Option<Option<Part>>,
     pub scroll: f32,
+    /// The open drop-down of the Taskbar or Start page.
+    pub menu: Option<u8>,
+    /// Windows' stored values, one per `shell::all` row (None: Windows' default applies).
+    pub values: Vec<Option<u32>>,
     pub fr: bool,
     pub error: bool,
 }
@@ -107,6 +124,7 @@ fn part_label(part: Part, fr: bool) -> &'static str {
 pub struct Scene {
     pub surface: Surface,
     ui: IDWriteTextFormat,
+    wrap: IDWriteTextFormat,
     strong: IDWriteTextFormat,
     small: IDWriteTextFormat,
     title: IDWriteTextFormat,
@@ -134,8 +152,16 @@ fn rect(x: f32, y: f32, w: f32, h: f32) -> D2D_RECT_F {
     }
 }
 
-pub fn max_scroll(height: f32) -> f32 {
-    (TOP + ROW * (Part::ALL.len() + 1) as f32 + 16.0 + FOOTER - height).max(0.0)
+pub fn max_scroll(page: Page, height: f32) -> f32 {
+    let content = match page {
+        Page::Taskbar | Page::Start => shell::content(page),
+        _ => ROW * (Part::ALL.len() + 1) as f32 + 16.0,
+    };
+    (TOP + content + FOOTER - height).max(0.0)
+}
+
+pub fn scrolls(page: Page) -> bool {
+    matches!(page, Page::Taskbar | Page::Start | Page::Appearance)
 }
 
 impl Scene {
@@ -152,6 +178,11 @@ impl Scene {
         };
         Ok(Self {
             ui: format(family, 14.0, DWRITE_FONT_WEIGHT_NORMAL)?,
+            wrap: {
+                let f = format(family, 14.0, DWRITE_FONT_WEIGHT_NORMAL)?;
+                unsafe { f.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)? };
+                f
+            },
             strong: format(family, 15.0, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
             small: format(family, 12.0, DWRITE_FONT_WEIGHT_NORMAL)?,
             title: format(
@@ -334,6 +365,7 @@ impl Scene {
         };
         self.text(title, &self.title, rect(left, 28.0, width, 52.0), TEXT);
         match m.page {
+            Page::Taskbar | Page::Start => self.options_page(m, left, width, h, &mut hits),
             Page::Appearance => self.appearance(m, left, width, h, &mut hits),
             Page::Recovery => self.recovery(m, left, width, &mut hits),
             Page::About => self.about(m, left, width, h),
