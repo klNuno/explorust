@@ -13,7 +13,7 @@ use crate::win::gfx::{Canvas, Shared};
 use crate::win::shell::{self, Pidl};
 use crate::win::tab::{self, Tab};
 use crate::win::input::{self, BrowserInput};
-use crate::win::{address, breadcrumb, clipboard, log, menus, operations, search, share, shellwindows};
+use crate::win::{address, breadcrumb, clipboard, log, menus, operations, pane_paint, search, share, shellwindows};
 use crate::pane_backdrop::{self, Backdrop, PaneLook};
 use render::style::material::Route;
 use render::style::{self, Material, Native, Part, WindowStyle};
@@ -27,7 +27,7 @@ use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::{
     BLACK_BRUSH, BeginPaint, ClientToScreen, EndPaint, FillRect, GetStockObject, HBRUSH, HDC,
-    RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow, ScreenToClient,
+    RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow, ScreenToClient,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Diagnostics::Debug::MessageBeep;
@@ -184,7 +184,7 @@ fn restyle(hwnd: HWND) {
         f.draw();
     });
     unsafe {
-        let _ = RedrawWindow(Some(hwnd), None, None, RDW_ERASE | RDW_INVALIDATE | RDW_ALLCHILDREN);
+        let _ = RedrawWindow(Some(hwnd), None, None, RDW_ERASE | RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN);
     }
 }
 
@@ -1539,6 +1539,7 @@ impl Frame {
     }
 
     fn navigated(&mut self, id: usize, p: Pidl) {
+        self.watch_panes(id);
         let active_id = self.tab().map(|t| t.id);
         let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) else { return };
         t.navigated(p);
@@ -1636,10 +1637,20 @@ impl Frame {
     /// Native panes of every tab on the window's backdrop, after a style or theme change.
     fn restyle_panes(&self) {
         let look = pane_look();
+        pane_paint::set_on(look.whole_client);
         for browser in self.tabs.iter().flat_map(Tab::browsers) {
             if let Some(root) = browser.window() {
                 shell::pane_backdrop(root, browser.shell_view().as_ref(), look);
+                pane_paint::attach(root);
             }
+        }
+    }
+
+    /// Panes a browser created since the last look (the header of a details view, the tree).
+    fn watch_panes(&self, id: usize) {
+        let Some(browser) = self.tabs.iter().find_map(|tab| tab.source(id)) else { return };
+        if let Some(root) = browser.window() {
+            pane_paint::attach(root);
         }
     }
 
@@ -1647,7 +1658,10 @@ impl Frame {
         let Some((tab, browser)) = self.tabs.iter().find_map(|tab| Some((tab, tab.source(id)?))) else { return };
         if let Some(root) = browser.window() {
             shell::dark_children(root);
-            log::line(&shell::pane_backdrop(root, browser.shell_view().as_ref(), pane_look()));
+            let look = pane_look();
+            pane_paint::set_on(look.whole_client);
+            log::line(&shell::pane_backdrop(root, browser.shell_view().as_ref(), look));
+            log::line(&format!("pane paint: watching {}", pane_paint::attach(root).join(" ")));
             if self.parked && tab.id == self.tabs[self.active].id {
                 self.initial_view_themed = true;
             }
@@ -1985,6 +1999,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             tab::MSG_FOLDER_LAYOUT => {
                 with(hwnd, |f| {
+                    f.watch_panes(wp.0);
                     if let Some(tab) = f.tab().filter(|tab| tab.folder_browser(wp.0)) {
                         tab.layout_results();
                     }
