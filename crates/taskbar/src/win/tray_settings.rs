@@ -54,6 +54,9 @@ struct Identity {
 pub struct Settings {
     entries: Vec<Entry>,
     live: HashMap<Registration, Identity>,
+    /// Promotions of drops of icons whose stable id another live registration shares: held by
+    /// the registration for this session, never stored (`tray_commit::persists`).
+    local: HashMap<Registration, bool>,
     /// Keys of the icons beside the clock, then of those behind the chevron, in order, and a
     /// promotion in flight: the stored stable ids, and for this session the keys of icons without
     /// a unique one (`tray_drop::SESSION`, `tray_key`).
@@ -72,6 +75,7 @@ impl Settings {
         Self {
             entries: entries(),
             live: HashMap::new(),
+            local: HashMap::new(),
             stored,
         }
     }
@@ -108,24 +112,28 @@ impl Settings {
             registration,
             Identity {
                 native: native.map(|e| e.id.clone()),
-                stable,
+                stable: stable.clone(),
             },
         );
+        if let Some(&local) = self.local.get(&registration) {
+            return local;
+        }
         // A drop cut short before its promotion was stored: finish it now.
         match resumed {
-            Some(value) => self.resume(registration, value).unwrap_or(promoted),
+            Some(value) => self.resume(registration, &stable, value).unwrap_or(promoted),
             None => promoted,
         }
     }
 
     /// Stores the pending promotion of a drop cut short, then the orders without the mark; the
     /// promotion it leaves, `None` when it could not be stored (the mark stays for next time).
-    fn resume(&mut self, registration: Registration, value: bool) -> Option<bool> {
+    fn resume(&mut self, registration: Registration, stable: &str, value: bool) -> Option<bool> {
         if !self.set_promoted_of(registration, value) {
             log::line("tray: the pending promotion of an interrupted drop could not be stored");
             return None;
         }
-        let next = Orders { pending: None, ..self.stored.clone() };
+        // Only this icon's mark goes: the others wait for their own icons.
+        let next = Orders { pending: tray_commit::without(&self.stored.pending, stable), ..self.stored.clone() };
         if write_text(PCWSTR(HSTRING::from(tray_order::VALUE).as_ptr()), &tray_order::encode(&next)) {
             self.stored = next;
         }
@@ -168,7 +176,7 @@ impl Settings {
         let keys = |slots: &[usize]| -> Vec<String> { slots.iter().map(|&i| self.key(&icons[i])).collect() };
         let (bar, flyout) = (keys(visible), keys(overflow));
         let live: Vec<String> = icons.iter().map(|icon| self.key(icon)).collect();
-        let mut next = Orders { pending: None, ..self.stored.clone() };
+        let mut next = self.stored.clone();
         // Session keys of icons gone for good (their window died) are dropped.
         for list in [&mut next.bar, &mut next.overflow] {
             list.retain(|k| !k.starts_with(tray_drop::SESSION) || live.contains(k));
@@ -177,10 +185,12 @@ impl Settings {
         let promotion = promoted.map(|value| (self.key(icon), value));
         let old = self.stored.clone();
         let outcome = tray_commit::commit(&mut RegStore { settings: self, icon: Registration::icon(icon) }, &old, &next, promotion.clone());
-        match &outcome {
-            Outcome::Saved => self.stored = Orders { pending: if promotion.is_some() { None } else { old.pending }, ..next },
-            Outcome::Pending(_) => self.stored = Orders { pending: promotion, ..next },
-            Outcome::Undone(_) => {}
+        self.stored = tray_commit::after(&old, &next, promotion.as_ref(), &outcome);
+        if let (Outcome::Saved, Some((key, value))) = (&outcome, &promotion)
+            && !tray_commit::persists(key)
+        {
+            self.local.insert(Registration::icon(icon), *value);
+            log::line("tray: the icon shares its id with another registration: its promotion holds for this session only");
         }
         outcome
     }
