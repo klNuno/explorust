@@ -8,6 +8,7 @@
 //! runs its message loop and returns on `bus::Command::Shutdown` or `WM_QUIT`. A panic is caught
 //! and logged by the shell, which starts `run()` again (at most 3 times in 5 minutes).
 
+pub mod anchor;
 pub mod appbar;
 pub mod geom;
 pub mod jump;
@@ -26,6 +27,7 @@ pub mod taskband;
 #[cfg(any(windows, test))]
 mod task_windows;
 pub mod theme;
+pub mod thumbbar;
 pub mod thumbs;
 pub mod tray;
 #[cfg(any(windows, test))]

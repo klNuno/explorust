@@ -12,7 +12,7 @@ use super::side::{self, Asks, Ctx, Side};
 use super::{context, fullscreen, jumplist, menu, popup, settings, trayhost, winx};
 use super::taskband::{self as band, Taskband};
 use crate::settings::{self as S, Settings};
-use super::thumbs::ThumbFlyout;
+use super::thumbs::{ButtonEvent, ThumbFlyout};
 use crate::jump;
 use crate::right::Hit;
 use super::{task_lookup, tasks};
@@ -61,7 +61,7 @@ mod drag;
 #[path = "bar_tray_drag.rs"]
 mod tray_drag;
 
-const WM_MOUSELEAVE: u32 = 0x02A3;
+pub(super) const WM_MOUSELEAVE: u32 = 0x02A3;
 /// Coalesced repaint after the model changed.
 const WM_APP_DIRTY: u32 = WM_APP + 1;
 /// A WinEvent, forwarded from the hook callback: wParam = hwnd, lParam = event.
@@ -74,6 +74,8 @@ const WM_APP_EMBEDDED: u32 = WM_APP + 7;
 const WM_APP_AUDIO_OUTPUT: u32 = WM_APP + 8;
 /// One of the shell's own windows (Start, search) took the foreground.
 const WM_APP_SURFACE: u32 = WM_APP + 9;
+/// Applies the taskband messages that arrived while the bar was busy.
+const WM_APP_TASKBAND: u32 = WM_APP + 11;
 const WM_COPYGLOBALDATA: u32 = 0x0049;
 const TIMER_ANIM: usize = 1;
 const TIMER_CLOCK: usize = 2;
@@ -100,6 +102,8 @@ thread_local! {
     static BAR: RefCell<Option<Bar>> = const { RefCell::new(None) };
     static BAR_HWND: Cell<isize> = const { Cell::new(0) };
     static PANICKED: Cell<bool> = const { Cell::new(false) };
+    /// Taskband messages read while the bar was busy, applied once it is free.
+    static TASKBAND: RefCell<crate::taskband::Pending<band::Incoming>> = const { RefCell::new(crate::taskband::Pending::new()) };
 }
 
 enum Effect {
@@ -232,6 +236,7 @@ fn teardown() {
         bar.scene = None;
         drop(bar.work.take());
     }
+    TASKBAND.with(|q| q.borrow_mut().clear());
     BAR_HWND.with(|h| h.set(0));
 }
 
@@ -540,7 +545,7 @@ fn run_effect(e: Effect) {
             let at = with_bar(|b| {
                 b.set_menu_up(true);
                 let (l, _, _, _) = b.row().slot_rect(0);
-                let wr = b.window_rect();
+                let wr = b.shown_rect();
                 (b.hwnd, wr.left + (l * b.scale()).round() as i32, wr.top)
             });
             if let Some((owner, x, y)) = at {
@@ -653,6 +658,7 @@ impl Bar {
     fn remove_task(&mut self, id: isize) {
         self.task_lookup.forget(id);
         self.exes.remove(&id);
+        TASKBAND.with(|q| q.borrow_mut().forget(id));
         let band_changed = self.taskband.forget(id);
         if self.model.remove(id) || band_changed {
             self.dirty();
@@ -955,10 +961,16 @@ impl Bar {
         }
     }
 
-    /// A taskband message (`crate::taskband`); None when `msg` is not one.
-    fn on_taskband(&mut self, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
-        let px = (band::OVERLAY * self.scale()).round() as i32;
-        match self.taskband.on_message(msg, wp, lp, px)? {
+    /// Applies the taskband messages read so far, in their order.
+    fn drain_taskband(&mut self) {
+        while let Some(m) = TASKBAND.with(|q| q.borrow_mut().pop()) {
+            self.on_taskband(m);
+        }
+    }
+
+    /// One taskband message (`crate::taskband`), read by `band::read`.
+    fn on_taskband(&mut self, m: band::Incoming) {
+        match self.taskband.apply(m) {
             band::Change::None => {}
             band::Change::Redraw => self.dirty(),
             band::Change::Overlay(h, img) => {
@@ -968,8 +980,16 @@ impl Bar {
                 self.dirty();
             }
             band::Change::Active(h) => self.set_active(HWND(h as _)),
+            band::Change::ThumbBar(h) => {
+                let bar = self.taskband.thumbbars.get(&h);
+                if let Some(f) = self.thumbs.as_mut()
+                    && !f.set_bar(h, bar, &self.theme)
+                {
+                    let slot = f.slot;
+                    self.open_thumbs(slot);
+                }
+            }
         }
-        Some(LRESULT(0))
     }
 
     /// Auto-hide: starts sliding the bar in or out.
@@ -1333,6 +1353,13 @@ impl Bar {
         wr
     }
 
+    /// The bar's rect once shown: popups anchor on it, even while the auto-hide slide moves it.
+    fn shown_rect(&self) -> RECT {
+        let wr = self.window_rect();
+        let top = crate::anchor::shown_top(self.monitor.bottom, wr.top, wr.bottom);
+        RECT { top, bottom: top + (wr.bottom - wr.top), ..wr }
+    }
+
     /// The icon of a group: its pin, its AppsFolder entry, then its exe.
     fn group_image(&self, g: &Group, px: i32) -> Option<shelldata::Image> {
         if let Some(p) = g.pin {
@@ -1429,10 +1456,11 @@ impl Bar {
         let wins: Vec<HWND> = g.wins.iter().map(|h| HWND(*h as _)).collect();
         let k = self.scale();
         let icon = self.group_image(&g, (16.0 * k).round() as i32);
-        let wr = self.window_rect();
+        let wr = self.shown_rect();
         let anchor = wr.left + (row.cx(i) * k).round() as i32;
         let t = Instant::now();
-        match ThumbFlyout::open(i, wins, icon, anchor, wr.top, k, &self.theme) {
+        let bars = g.wins.iter().map(|h| self.taskband.thumbbars.get(h).cloned()).collect();
+        match ThumbFlyout::open(i, wins, bars, icon, anchor, wr.top, k, &self.theme) {
             Ok(f) => {
                 let mut r = RECT::default();
                 // SAFETY: reads the flyout's rect.
@@ -1454,6 +1482,20 @@ impl Bar {
             unsafe {
                 let _ = TrackMouseEvent(&mut tme);
                 let _ = KillTimer(Some(hwnd), TIMER_THUMB_CLOSE);
+            }
+        }
+        match f.button_mouse(msg, x, y, &self.theme) {
+            ButtonEvent::NotMine => {}
+            ButtonEvent::Handled => return,
+            ButtonEvent::Clicked { window, id, dismiss } => {
+                let wp = crate::thumbbar::click_wparam(id);
+                // SAFETY: tells the app its thumbnail button was clicked, as Explorer does; a stale handle only fails.
+                let ok = unsafe { PostMessageW(Some(window), WM_COMMAND, WPARAM(wp), LPARAM(0)) }.is_ok();
+                log::line(&format!("thumbnail button click {:?}: id {id}, WM_COMMAND {wp:#x} posted {ok}, dismiss {dismiss}", window.0));
+                if dismiss {
+                    self.close_thumbs();
+                }
+                return;
             }
         }
         match msg {
@@ -1570,7 +1612,7 @@ impl Bar {
             .collect::<Vec<_>>();
         log::line(&format!("jump list {i} {} (app id {id}): {} recent, {} entries in {} ms", g.app_key(), recent.len(), nodes.len(), t.elapsed().as_millis()));
         let k = self.scale();
-        let wr = self.window_rect();
+        let wr = self.shown_rect();
         let x = wr.left + (self.row().cx(i) * k).round() as i32;
         let pin_request = if let Some(pin) = g.pin {
             let pidl = self.pins[pin].source.and_then(|slot| self.native_pins.get(slot))?;
@@ -1806,8 +1848,17 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         return with_bar(|b| b.on_shellhook(wp.0, lp));
     }
     if (crate::taskband::MSG_ACTIVE_ALT..=crate::taskband::MSG_TAB_PROPERTIES).contains(&msg) {
-        if let Some(r) = with_bar(|b| b.on_taskband(msg, wp, lp)).flatten() {
-            return Some(r);
+        // Read now: the sender's shared block and icon copy last only until this returns.
+        // SAFETY: a DPI read on our own window.
+        let px = (band::OVERLAY * unsafe { GetDpiForWindow(hwnd) }.max(96) as f32 / 96.0).round() as i32;
+        if let Some(m) = band::read(msg, wp, lp, px) {
+            TASKBAND.with(|q| q.borrow_mut().push(m.window(), m));
+            if with_bar(|b| b.drain_taskband()).is_none() {
+                log::line(&format!("taskband {msg:#x}: bar busy, applied once free"));
+                // SAFETY: posts to our own window.
+                let _ = unsafe { PostMessageW(Some(hwnd), WM_APP_TASKBAND, WPARAM(0), LPARAM(0)) };
+            }
+            return Some(LRESULT(0));
         }
     }
     match msg {
@@ -1876,7 +1927,7 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                 let wr = b.window_rect();
                 let x = wr.left + (lp.0 & 0xffff) as i16 as i32;
                 if (wr.left..wr.right).contains(&x) && (0..wr.bottom - wr.top).contains(&((lp.0 >> 16) as i16 as i32)) {
-                    b.effects.push(Effect::Context(context::Kind::Taskbar, x, wr.top));
+                    b.effects.push(Effect::Context(context::Kind::Taskbar, x, b.shown_rect().top));
                 }
             }
             let (hw, m, k) = b.ctx();
@@ -1891,6 +1942,10 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             b.dirty_posted = false;
             b.rebuild();
             b.paint();
+            LRESULT(0)
+        }),
+        WM_APP_TASKBAND => with_bar(|b| {
+            b.drain_taskband();
             LRESULT(0)
         }),
         WM_APP_EMBEDDED => with_bar(|b| {
@@ -2210,7 +2265,7 @@ fn popup_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT
                         _ => false,
                     };
                     if !handled && let Some((sx, _)) = b.side.flyout_mouse(msg, x, y, &b.theme) {
-                        let y = b.window_rect().top;
+                        let y = b.shown_rect().top;
                         b.effects.push(Effect::Context(context::Kind::Explorust, sx, y));
                     }
                 }

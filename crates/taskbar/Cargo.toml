@@ -36,3 +36,7 @@ path = "src/bin/tray-test.rs"
 
 [target.'cfg(target_os = "windows")'.dev-dependencies]
 windows = { workspace = true, features = ["Win32_System_IO", "Win32_System_Ioctl"] }
+
+[[bin]]
+name = "thumbbar-test"
+path = "src/bin/thumbbar-test.rs"
