@@ -22,7 +22,6 @@ fn main() {
 
 #[cfg(target_os = "windows")]
 mod win {
-    use std::io::Write;
     use std::path::PathBuf;
     use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0};
     use windows::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TokenUIAccess};
@@ -44,9 +43,7 @@ mod win {
             t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds,
             std::process::id()
         );
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("hotkeys.log")) {
-            let _ = f.write_all(text.as_bytes());
-        }
+        logfile::append(&dir.join("hotkeys.log"), text.as_bytes());
     }
 
     fn ui_access() -> bool {

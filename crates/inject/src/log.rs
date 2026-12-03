@@ -1,7 +1,6 @@
 //! Append-only log in `%LOCALAPPDATA%\explorust\inject.log` (the loader's side; the DLL reports to
 //! the loader instead, since a packaged host's AppData writes may be redirected).
 
-use std::io::Write;
 use std::path::PathBuf;
 use windows::Win32::System::SystemInformation::GetLocalTime;
 
@@ -27,7 +26,5 @@ pub fn lines<'a>(prefix: &str, msgs: impl Iterator<Item = &'a str>) {
         text.push_str(m);
         text.push_str("\r\n");
     }
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("inject.log")) {
-        let _ = f.write_all(text.as_bytes());
-    }
+    logfile::append(&dir.join("inject.log"), text.as_bytes());
 }

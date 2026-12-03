@@ -8,6 +8,9 @@ publish.workspace = true
 name = "explorust"
 path = "src/main.rs"
 
+[dependencies]
+logfile = { path = "../logfile" }
+
 [target.'cfg(target_os = "windows")'.dependencies]
 uwp-host = { path = "../uwp-host" }
 bus = { path = "../bus" }

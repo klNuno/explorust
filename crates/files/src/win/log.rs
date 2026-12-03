@@ -1,6 +1,5 @@
 //! Append-only log in `%LOCALAPPDATA%\explorust\files.log`, as the shell's log.
 
-use std::io::Write;
 use std::path::PathBuf;
 use windows::Win32::System::SystemInformation::GetLocalTime;
 
@@ -15,7 +14,5 @@ pub fn line(msg: &str) {
         t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds,
         std::process::id()
     );
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("files.log")) {
-        let _ = f.write_all(text.as_bytes());
-    }
+    logfile::append(&dir.join("files.log"), text.as_bytes());
 }

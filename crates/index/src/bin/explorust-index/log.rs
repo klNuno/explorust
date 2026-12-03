@@ -1,6 +1,5 @@
 //! Append-only log in `%ProgramData%\explorust\index.log` (the service runs as LocalSystem).
 
-use std::io::Write;
 use std::path::PathBuf;
 use windows::Win32::System::SystemInformation::GetLocalTime;
 
@@ -21,7 +20,5 @@ pub fn line(msg: &str) {
         t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds,
         std::process::id()
     );
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&p) {
-        let _ = f.write_all(text.as_bytes());
-    }
+    logfile::append(&p, text.as_bytes());
 }

@@ -8,6 +8,9 @@ publish.workspace = true
 name = "taskbar-dev"
 path = "src/bin/taskbar-dev.rs"
 
+[dependencies]
+logfile = { path = "../logfile" }
+
 [target.'cfg(target_os = "windows")'.dependencies]
 bus = { path = "../bus" }
 menu = { path = "../menu" }
