@@ -41,9 +41,9 @@ impl Bar {
         };
         self.center_cancel();
         self.close_thumbs();
-        self.side
-            .hold_icon((hwnd == self.hwnd).then(|| self.right_hit(lp)).flatten());
-        let from = Registration::icon(&self.side.tray.tray.icons[i]);
+        let hit = (hwnd == self.hwnd).then(|| self.right_hit(lp)).flatten();
+        self.side().hold_icon(hit);
+        let from = Registration::icon(&self.side().tray.tray.icons[i]);
         self.tray_drag = Some(TrayDrag {
             from,
             owner: hwnd,
@@ -94,13 +94,13 @@ impl Bar {
         }
         movement.last = point;
         movement.active = true;
-        let is_visible = self.side.tray.tray.icons[i].promoted;
+        let is_visible = self.side().tray.tray.icons[i].promoted;
         let from = if is_visible { Area::Bar } else { Area::Overflow };
         let rect = self.window_rect();
         let scale = self.scale();
         let x = (point.x - rect.left) as f32 / scale;
         let y = (point.y - rect.top) as f32 / scale;
-        let l = &self.side.layout;
+        let l = self.side().layout.clone();
         let hit = (0.0..BAR_H).contains(&y).then(|| l.hit(x, y)).flatten();
         // Windows opens the flyout when a bar icon is dragged over the chevron or just above the
         // notification area, so it can be dropped among the hidden icons. A flyout open before the
@@ -110,10 +110,10 @@ impl Bar {
             || self.flyout_rect().is_some_and(|r| in_rect(point, r));
         if let Step::Open { room } = tray_drag_flyout::during(is_visible, self.flyout_state(), entering) {
             self.reopen_flyout(room);
-            movement.temporary_flyout |= self.side.flyout.is_some();
+            movement.temporary_flyout |= self.side().flyout.is_some();
         }
         let flyout_rect = self.flyout_rect();
-        let in_flyout = self.side.flyout.as_ref().zip(flyout_rect).filter(|(_, r)| in_rect(point, *r)).map(|(f, r)| {
+        let in_flyout = self.side().flyout.as_ref().zip(flyout_rect).filter(|(_, r)| in_rect(point, *r)).map(|(f, r)| {
             let k = f.popup.scale;
             let slots = f.icons.len() + usize::from(from == Area::Bar);
             tray_drop::flyout_slot(slots, (point.x - r.left) as f32 / k, (point.y - r.top) as f32 / k)
@@ -124,11 +124,14 @@ impl Bar {
             _ => None,
         };
         // Below the flyout, between icons or left of the chevron: the nearest slot.
-        let l = &self.side.layout;
+        let l = self.side().layout.clone();
         let zone_left = flyout_rect.map_or(l.left(), |r| ((r.left - rect.left) as f32 / scale).min(l.left()));
         let on_bar = (0.0..BAR_H).contains(&y);
         let bar_hit = if on_bar { tray_drop::bar_hit(from, exact, x, &l.icons, (zone_left, l.quick.0)) } else { exact };
-        let overflow_len = self.side.flyout.as_ref().map_or(self.side.tray.overflow().len(), |f| f.icons.len());
+        let overflow_len = {
+            let side = self.side();
+            side.flyout.as_ref().map_or(side.tray.overflow().len(), |f| f.icons.len())
+        };
         movement.target = tray_drop::target(from, bar_hit, in_flyout, overflow_len);
         // Along the bar the dragged icon follows the pointer; from the flyout it shows in the
         // slot the incumbents open for it (`tray_visual`).
@@ -137,9 +140,9 @@ impl Bar {
             Some(Drop { area: Area::Overflow, slot }) => Some((i, slot)),
             _ => None,
         };
-        self.side.preview_flyout(cells, &self.theme);
-        self.side.pressed = None;
-        self.side.on_leave();
+        self.side().preview_flyout(cells, &self.theme);
+        self.side().pressed = None;
+        self.side().on_leave();
         self.tray_drag = Some(movement);
     }
 
@@ -169,17 +172,17 @@ impl Bar {
             if let Some(i) = self.tray_registration(movement.from)
                 && let Some(to) = movement.target
             {
-                let from = if self.side.tray.tray.icons[i].promoted { Area::Bar } else { Area::Overflow };
-                if let Err(e) = self.side.tray.relocate(i, to) {
+                let from = if self.side().tray.tray.icons[i].promoted { Area::Bar } else { Area::Overflow };
+                if let Err(e) = self.side().tray.relocate(i, to) {
                     super::log::line(&format!("tray drop not saved: {e}"));
                 }
                 // A reorder inside the flyout leaves it open with the new order, like Windows;
                 // an icon leaving or joining it closes it.
                 if from == Area::Overflow && to.area == Area::Overflow && !movement.temporary_flyout {
                     let (hwnd, monitor, scale) = self.ctx();
-                    self.side.refresh_flyout(&Ctx { hwnd, monitor, scale, theme: &self.theme });
+                    self.side().refresh_flyout(&Ctx { hwnd, monitor, scale, theme: &self.theme });
                 } else {
-                    self.side.close_flyout();
+                    self.side().close_flyout();
                 }
             }
         } else {
@@ -199,15 +202,15 @@ impl Bar {
         let Some(i) = self.tray_at(press.owner, lp) else {
             return;
         };
-        if Registration::icon(&self.side.tray.tray.icons[i]) != press.from {
+        if Registration::icon(&self.side().tray.tray.icons[i]) != press.from {
             return;
         }
         self.last_tray_click = Some((press.owner, press.from));
         if press.owner == self.hwnd {
             let hit = self.right_hit(lp);
             let (hwnd, monitor, scale) = self.ctx();
-            self.side.on_down(hit, press.down);
-            let asks = self.side.on_up(
+            self.side().on_down(hit, press.down);
+            let asks = self.side().on_up(
                 hit,
                 false,
                 &Ctx {
@@ -220,8 +223,9 @@ impl Bar {
             self.asks(asks);
         } else {
             let down = if press.down == Event::LeftDouble { WM_LBUTTONDBLCLK } else { WM_LBUTTONDOWN };
-            self.side.flyout_mouse(down, x, y, &self.theme);
-            if let Some((sx, _)) = self.side.flyout_mouse(WM_LBUTTONUP, x, y, &self.theme) {
+            self.side().flyout_mouse(down, x, y, &self.theme);
+            let picked = self.side().flyout_mouse(WM_LBUTTONUP, x, y, &self.theme);
+            if let Some((sx, _)) = picked {
                 self.effects.push(Effect::Context(
                     context::Kind::Explorust,
                     sx,
@@ -233,8 +237,8 @@ impl Bar {
 
     /// Ends the drag; a `cancelled` one puts the flyout back as it was at the press.
     fn end_tray_drag(&mut self, press: TrayDrag, cancelled: bool) {
-        self.side.pressed = None;
-        self.side.preview_flyout(None, &self.theme);
+        self.side().pressed = None;
+        self.side().preview_flyout(None, &self.theme);
         let step = if cancelled {
             tray_drag_flyout::cancelled(press.flyout_before, self.flyout_state())
         } else if press.temporary_flyout && press.flyout_before == Flyout::Closed {
@@ -244,7 +248,7 @@ impl Bar {
         };
         match step {
             Step::Keep => {}
-            Step::Close => self.side.close_flyout(),
+            Step::Close => self.side().close_flyout(),
             Step::Open { room } => self.reopen_flyout(room),
         }
         self.effects.push(Effect::Capture(false));
@@ -252,11 +256,11 @@ impl Bar {
     }
 
     fn flyout_state(&self) -> Flyout {
-        self.side.flyout.as_ref().map_or(Flyout::Closed, |f| Flyout::Open { room: f.room > 0 })
+        self.side().flyout.as_ref().map_or(Flyout::Closed, |f| Flyout::Open { room: f.room > 0 })
     }
 
     fn flyout_rect(&self) -> Option<RECT> {
-        self.side.flyout.as_ref().and_then(|f| {
+        self.side().flyout.as_ref().and_then(|f| {
             let mut r = RECT::default();
             unsafe { GetWindowRect(f.popup.hwnd, &mut r) }.is_ok().then_some(r)
         })
@@ -265,9 +269,9 @@ impl Bar {
     /// Opens the flyout without taking the focus, with `room` empty cells, closing the open one
     /// first.
     fn reopen_flyout(&mut self, room: usize) {
-        self.side.close_flyout();
+        self.side().close_flyout();
         let (hwnd, monitor, scale) = self.ctx();
-        let _ = self.side.open_flyout(&Ctx { hwnd, monitor, scale, theme: &self.theme }, false, room);
+        let _ = self.side().open_flyout(&Ctx { hwnd, monitor, scale, theme: &self.theme }, false, room);
     }
 
     pub(super) fn cancel_drag(&mut self) -> bool {
@@ -311,18 +315,17 @@ impl Bar {
 
     fn tray_at(&self, hwnd: HWND, lp: LPARAM) -> Option<usize> {
         if hwnd == self.hwnd {
-            return self.side.icon_at(self.right_hit(lp));
+            let hit = self.right_hit(lp);
+            return self.side().icon_at(hit);
         }
-        let f = self.side.flyout.as_ref().filter(|f| f.popup.hwnd == hwnd)?;
         let (x, y) = drag::point(lp);
-        f.icons
-            .get(f.hit(x, y)?)
-            .copied()
-            .filter(|&i| self.side.tray.tray.icons.get(i).is_some())
+        let side = self.side();
+        let f = side.flyout.as_ref().filter(|f| f.popup.hwnd == hwnd)?;
+        f.icons.get(f.hit(x, y)?).copied().filter(|&i| side.tray.tray.icons.get(i).is_some())
     }
 
     fn tray_registration(&self, key: Registration) -> Option<usize> {
-        self.side
+        self.side()
             .tray
             .tray
             .icons
@@ -333,7 +336,7 @@ impl Bar {
     pub(super) fn tray_drag_handle(&self) -> Option<isize> {
         let drag = self.tray_drag.as_ref().filter(|d| d.active)?;
         let i = self.tray_registration(drag.from)?;
-        Some(self.side.tray.tray.icons[i].hicon)
+        Some(self.side().tray.tray.icons[i].hicon)
     }
 
     /// The bar during a drag onto it, from the drop's own orders (`tray_drop::bar_preview`): the
@@ -346,7 +349,7 @@ impl Bar {
             slots: p.slots.iter().map(|s| s.and_then(|k| l.icons.get(k).copied())).collect(),
             chevron: l.chevron,
             x: drag.x.unwrap_or((gap.0 + gap.1) / 2.0),
-            icon: self.side.tray.tray.icons[i].hicon,
+            icon: self.side().tray.tray.icons[i].hicon,
         })
     }
 }
@@ -360,8 +363,12 @@ impl Bar {
             return None;
         };
         let i = self.tray_registration(drag.from)?;
-        let p = tray_drop::bar_preview(&self.side.tray.visible(), &self.side.tray.overflow(), i, to);
-        let l = self.side.layout_for(p.icons, p.chevron);
+        let (visible, overflow) = {
+            let side = self.side();
+            (side.tray.visible(), side.tray.overflow())
+        };
+        let p = tray_drop::bar_preview(&visible, &overflow, i, to);
+        let l = self.side().layout_for(p.icons, p.chevron);
         Some((i, p, l))
     }
 
@@ -369,7 +376,7 @@ impl Bar {
     /// bar: the task row and the embedded tray window stay clear of it (`tray_edge`).
     pub(super) fn tray_left(&self) -> f32 {
         let preview = self.tray_preview().map(|(_, _, l)| l);
-        crate::tray_edge::reserved_left(&self.side.layout, preview.as_ref())
+        crate::tray_edge::reserved_left(&self.side().layout, preview.as_ref())
     }
 }
 

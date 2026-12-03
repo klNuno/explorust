@@ -27,12 +27,46 @@ const TIP_DELAY_MS: u32 = 500;
 /// What the bar must do after the side handled something.
 #[derive(Default)]
 pub struct Asks {
+    /// Redraw the open overflow flyout from the current icons.
+    pub flyout: bool,
     pub redraw: bool,
     pub work_area: bool,
     pub post: Option<bus::Command>,
     pub topmost: Option<bool>,
     pub menu: Option<(context::Kind, i32, i32)>,
     pub focus_flyout: Option<(HWND, usize)>,
+}
+
+impl crate::lent::Merge for Asks {
+    fn merge(&mut self, later: Self) {
+        self.flyout |= later.flyout;
+        self.redraw |= later.redraw;
+        self.work_area |= later.work_area;
+        self.post = later.post.or(self.post.take());
+        self.topmost = later.topmost.or(self.topmost);
+        self.menu = later.menu.or(self.menu);
+        self.focus_flyout = later.focus_flyout.or(self.focus_flyout);
+    }
+}
+
+/// Where the bar was at the end of its last call: what tray and AppBar calls need from it, as
+/// they are answered without the bar (`crate::lent`).
+#[derive(Clone, Copy)]
+pub struct Place {
+    pub hwnd: HWND,
+    pub monitor: RECT,
+    pub scale: f32,
+    /// The taskbar's own work-area reservation.
+    pub reserved: Rect,
+}
+
+impl Place {
+    pub fn bar_rect(&self) -> RECT {
+        let mut r = RECT::default();
+        // SAFETY: reads our own window's rect.
+        let _ = unsafe { GetWindowRect(self.hwnd, &mut r) };
+        r
+    }
 }
 
 pub struct Side {
@@ -191,8 +225,9 @@ impl Side {
         self.tray.tray.icons.iter().map(|i| i.hicon).collect()
     }
 
-    /// WM_COPYDATA on `Shell_TrayWnd`: (result, asks).
-    pub fn on_copydata(&mut self, cds: &COPYDATASTRUCT, cx: &Ctx, reserved: Rect) -> (isize, Asks) {
+    /// WM_COPYDATA on `Shell_TrayWnd`: (result, asks). Paints nothing: it may run while the bar
+    /// is lent, so the flyout and the bar are redrawn by the asks, in a later message.
+    pub fn on_copydata(&mut self, cds: &COPYDATASTRUCT, cx: &Place) -> (isize, Asks) {
         let data = if cds.lpData.is_null() || cds.cbData == 0 {
             &[][..]
         } else {
@@ -204,14 +239,12 @@ impl Side {
             1 => {
                 let (ok, redraw) = self.tray.on_copydata(data);
                 asks.redraw = redraw;
-                if redraw {
-                    self.refresh_flyout(cx);
-                }
+                asks.flyout = redraw && self.flyout.is_some();
                 (ok as isize, asks)
             }
             0 => {
                 let monitor = to_rect(cx.monitor);
-                let out = self.appbars.on_copydata(data, monitor, to_rect(cx.bar_rect()), reserved);
+                let out = self.appbars.on_copydata(data, monitor, to_rect(cx.bar_rect()), cx.reserved);
                 asks.work_area = out.work_area;
                 (out.result, asks)
             }
@@ -225,7 +258,7 @@ impl Side {
 
     /// Shell_NotifyIconGetRect: one corner of the icon's screen rect as MAKELONG(x, y), 0 when
     /// the icon is unknown.
-    fn icon_rect(&mut self, data: &[u8], cx: &Ctx) -> isize {
+    fn icon_rect(&mut self, data: &[u8], cx: &Place) -> isize {
         use tray_rect::AnswerKey;
         let now = self.started.elapsed().as_millis() as u64;
         let hex = || data.iter().take(64).map(|b| format!("{b:02x}")).collect::<String>();

@@ -14,6 +14,7 @@ pub mod appcommand;
 pub mod geom;
 pub mod icon_order;
 pub mod jump;
+pub mod lent;
 pub mod media_queue;
 pub mod model;
 pub mod quick;
