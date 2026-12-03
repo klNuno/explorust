@@ -85,6 +85,26 @@ pub fn on_key(entries: &[Entry], n_top: usize, hover: Option<Hit>, depth: usize,
     }
 }
 
+/// The action of a typed character: `repeat` is a `WM_CHAR` of a key held down (bit 30 of its
+/// lParam). Windows' menus act on a mnemonic once per press, so a held letter that opened a
+/// submenu never runs the item of the same letter in it.
+pub fn on_char(entries: &[Entry], n_top: usize, hover: Option<Hit>, depth: usize, c: char, repeat: bool) -> Action {
+    if repeat {
+        return Action::None;
+    }
+    on_key(entries, n_top, hover, depth, Key::Char(c))
+}
+
+/// The selection of a level after `action` ran on it: a submenu opened from the keyboard keeps
+/// its parent row selected, so Escape comes back to it and the next arrow starts there.
+pub fn selection_after(entries: &[Entry], hover: Option<Hit>, action: Action) -> Option<Hit> {
+    match action {
+        Action::Open(r) => Some(Hit::Row(r)),
+        Action::Activate(Hit::Row(r)) if entries.get(r).is_some_and(|e| e.kind == Kind::Submenu && e.enabled) => Some(Hit::Row(r)),
+        _ => hover,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -167,5 +187,35 @@ mod tests {
         assert_eq!(on_key(&e, 3, Some(Hit::Top(2)), 0, Key::Right), Action::Select(Some(Hit::Top(0))));
         assert_eq!(on_key(&e, 3, Some(Hit::Top(0)), 0, Key::Left), Action::Select(Some(Hit::Top(2))));
         assert_eq!(on_key(&e, 3, row(1), 0, Key::Down), Action::Select(Some(Hit::Top(0))));
+    }
+
+    /// French Win+X: the root, then the power submenu D opens.
+    fn winx_fr() -> (Vec<Entry>, Vec<Entry>) {
+        (
+            rows(&["&Rechercher", "Ex&\u{e9}cuter", "-", ">Arr\u{ea}ter ou se &d\u{e9}connecter", "&Bureau"]),
+            rows(&["Se &d\u{e9}connecter", "Mettre en &veille", "&Arr\u{ea}ter", "&Red\u{e9}marrer"]),
+        )
+    }
+
+    #[test]
+    fn a_held_d_opens_the_power_menu_and_never_signs_out() {
+        let (root, power) = winx_fr();
+        assert_eq!(on_char(&root, 0, None, 0, 'd', false), Action::Activate(Hit::Row(3)));
+        // Auto-repeat of the same D now lands in the submenu: nothing runs.
+        assert_eq!(on_char(&power, 0, row(0), 1, 'd', true), Action::None, "a held D signed out");
+        // A fresh D then A still shuts down.
+        assert_eq!(on_char(&power, 0, row(0), 1, 'a', false), Action::Activate(Hit::Row(2)));
+        assert_eq!(on_char(&power, 0, row(0), 1, 'd', false), Action::Activate(Hit::Row(0)));
+    }
+
+    #[test]
+    fn a_submenu_opened_from_the_keyboard_keeps_its_parent_row_selected() {
+        let (root, _) = winx_fr();
+        let by_letter = on_char(&root, 0, None, 0, 'd', false);
+        assert_eq!(selection_after(&root, None, by_letter), row(3), "D left the power row unselected");
+        assert_eq!(selection_after(&root, row(0), Action::Open(3)), row(3));
+        // A command that runs, or a key that only moves, leaves the selection to its own action.
+        assert_eq!(selection_after(&root, row(0), Action::Activate(Hit::Row(4))), row(0));
+        assert_eq!(selection_after(&root, row(0), Action::None), row(0));
     }
 }

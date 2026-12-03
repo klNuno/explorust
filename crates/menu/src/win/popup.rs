@@ -581,13 +581,24 @@ impl Ui {
         self.apply(key);
     }
 
-    fn char(&mut self, c: char) {
-        self.apply(Key::Char(c));
+    fn char(&mut self, c: char, repeat: bool) {
+        let Some(depth) = self.levels.len().checked_sub(1) else { return };
+        let l = &self.levels[depth];
+        let action = keys::on_char(&l.entries, l.top.len(), l.hover, depth, c, repeat);
+        self.run_action(depth, action);
     }
 
     /// Runs `keys::on_key` on the deepest level. The keyboard in use shows the access keys.
     fn apply(&mut self, key: Key) {
         let Some(depth) = self.levels.len().checked_sub(1) else { return };
+        let l = &self.levels[depth];
+        let action = keys::on_key(&l.entries, l.top.len(), l.hover, depth, key);
+        self.run_action(depth, action);
+    }
+
+    /// Runs a key's action on level `depth`. A submenu opened from the keyboard keeps its parent
+    /// row selected first, so the worker's reply finds it and Escape comes back to it.
+    fn run_action(&mut self, depth: usize, action: Action) {
         if !self.cues {
             self.cues = true;
             for d in 0..self.levels.len() {
@@ -595,7 +606,12 @@ impl Ui {
             }
         }
         let l = &self.levels[depth];
-        match keys::on_key(&l.entries, l.top.len(), l.hover, depth, key) {
+        let keep = keys::selection_after(&l.entries, l.hover, action);
+        if keep != l.hover && matches!(action, Action::Open(_) | Action::Activate(_)) {
+            self.levels[depth].hover = keep;
+            self.draw(depth);
+        }
+        match action {
             Action::None => {}
             Action::Select(h) => {
                 self.levels[depth].hover = h;
@@ -733,7 +749,8 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
         }),
         WM_CHAR => with(|ui| {
             if let Some(c) = char::from_u32(wp.0 as u32).filter(|c| !c.is_control()) {
-                ui.char(c);
+                // Bit 30: the key was already down, an auto-repeat.
+                ui.char(c, lp.0 & (1 << 30) != 0);
             }
         }),
         WM_TIMER if wp.0 == TIMER_SUB => {
@@ -845,6 +862,7 @@ fn drain_late() {
 /// Opens a menu above a screen position. Returns the chosen command id.
 pub fn track_commands(owner: HWND, at: POINT, items: &[CommandItem], centered: bool) -> Option<u32> {
     if items.is_empty() {
+        let _ = take_keyboard();
         return None;
     }
     let mut submenus = Vec::new();
@@ -864,12 +882,14 @@ pub fn track_commands(owner: HWND, at: POINT, items: &[CommandItem], centered: b
 /// replace it when they arrive.
 pub fn run(req: Request) -> Option<Pick> {
     prewarm();
+    // Taken before any early return: a Win+X while a menu is open must not leave its keyboard
+    // mark to the next mouse menu of this thread.
+    let cues = take_keyboard();
     if with(|ui| ui.levels.is_empty()) != Some(true) {
         return None;
     }
     drain_late();
     let Request { src, key, items, more, owner, at, t0, mut fill } = req;
-    let cues = take_keyboard();
     // Worker selections are passed as IDs, so only the previous family's static rows apply.
     let lookup = if matches!(src, Src::Worker(_)) { "items" } else { &key };
     let cached = with(|ui| ui.recent.get(lookup)).flatten();
