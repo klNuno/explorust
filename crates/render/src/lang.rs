@@ -1,7 +1,13 @@
-//! The language explorust draws its UI in: Windows' user UI language, unless the per-user value
-//! `HKCU\Software\explorust\UiLanguage` (a locale name: "fr-FR", "en-US", or just "fr", "en")
-//! names one of the two languages explorust ships. The override changes explorust only, never
-//! Windows' display language; it is read once per process.
+//! The language explorust draws its UI in: Windows' user UI language. A test build can name one
+//! of the two shipped languages in the per-user value `HKCU\Software\explorust\UiLanguage` (a
+//! locale name: "fr-FR", "en-US", or just "fr", "en") to check French and English strings in a
+//! guest without changing Windows' display language. Only a build made with the environment
+//! variable `EXPLORUST_DEV_UI_LANGUAGE` set reads it; the standard build never does, so a value
+//! left behind cannot put Start, Settings and menus in another language than Windows and Files.
+//! It is read once per process.
+
+/// This build honours `UiLanguage` (a test build).
+pub const OVERRIDE_BUILD: bool = option_env!("EXPLORUST_DEV_UI_LANGUAGE").is_some();
 
 /// LANGIDs of the languages explorust ships.
 pub const FRENCH: u16 = 0x040C;
@@ -17,17 +23,21 @@ pub fn parse_override(value: &str) -> Option<u16> {
     }
 }
 
-/// The UI language: the override if set and known, else `GetUserDefaultUILanguage`.
+/// The LANGID to draw in: Windows' `windows` one, or the override `value` in a test build.
+pub fn choose(override_build: bool, value: Option<&str>, windows: u16) -> u16 {
+    value.filter(|_| override_build).and_then(parse_override).unwrap_or(windows)
+}
+
+/// The UI language: `GetUserDefaultUILanguage`, or the override of a test build.
 #[cfg(windows)]
 pub fn ui_language() -> u16 {
     use std::sync::OnceLock;
     static LANG: OnceLock<u16> = OnceLock::new();
     *LANG.get_or_init(|| {
-        read_override()
-            .as_deref()
-            .and_then(parse_override)
-            // SAFETY: no arguments.
-            .unwrap_or_else(|| unsafe { windows::Win32::Globalization::GetUserDefaultUILanguage() })
+        let value = if OVERRIDE_BUILD { read_override() } else { None };
+        // SAFETY: no arguments.
+        let windows = unsafe { windows::Win32::Globalization::GetUserDefaultUILanguage() };
+        choose(OVERRIDE_BUILD, value.as_deref(), windows)
     })
 }
 
@@ -68,5 +78,15 @@ mod tests {
         assert_eq!(parse_override("en-US"), Some(ENGLISH));
         assert_eq!(parse_override("de-DE"), None);
         assert_eq!(parse_override(""), None);
+    }
+
+    #[test]
+    fn only_a_test_build_lets_the_override_replace_windows_language() {
+        assert_eq!(choose(false, Some("fr-FR"), ENGLISH), ENGLISH, "the standard build took the override");
+        assert_eq!(choose(false, Some("en-US"), FRENCH), FRENCH);
+        assert_eq!(choose(false, None, FRENCH), FRENCH);
+        assert_eq!(choose(true, Some("fr-FR"), ENGLISH), FRENCH);
+        assert_eq!(choose(true, Some("de-DE"), ENGLISH), ENGLISH);
+        assert_eq!(choose(true, None, ENGLISH), ENGLISH);
     }
 }
