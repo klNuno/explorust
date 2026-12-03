@@ -3,7 +3,7 @@
 //! images, and user input forwarded to each icon's window with its callback message.
 
 use super::log;
-use super::tray_settings::{Registration, Settings};
+use super::tray_settings::Settings;
 use crate::tray_drop::{self, Drop};
 use crate::tray::{self, Change, Event, Icon, Notify, Tray};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
@@ -20,9 +20,6 @@ use windows_core::w;
 pub struct TrayHost {
     pub tray: Tray,
     settings: Settings,
-    /// This session's bar and flyout orders, for icons with no stable id too.
-    order: Vec<Registration>,
-    overflow_order: Vec<Registration>,
     logged_raw: bool,
     modify_log: tray::ModifyLog,
     started: std::time::Instant,
@@ -33,8 +30,6 @@ impl TrayHost {
         TrayHost {
             tray: Tray::default(),
             settings: Settings::new(),
-            order: Vec::new(),
-            overflow_order: Vec::new(),
             logged_raw: false,
             modify_log: tray::ModifyLog::default(),
             started: std::time::Instant::now(),
@@ -48,42 +43,42 @@ impl TrayHost {
 
     /// The promoted icons, left to right.
     pub fn visible(&self) -> Vec<usize> {
-        self.sorted(self.tray.visible(), &self.order, true)
+        self.sorted(self.tray.visible(), true)
     }
 
     /// The icons behind the chevron, in the flyout's cell order.
     pub fn overflow(&self) -> Vec<usize> {
-        self.sorted(self.tray.overflow(), &self.overflow_order, false)
+        self.sorted(self.tray.overflow(), false)
     }
 
-    fn sorted(&self, mut icons: Vec<usize>, session: &[Registration], promoted: bool) -> Vec<usize> {
-        icons.sort_by_cached_key(|i| {
-            let icon = &self.tray.icons[*i];
-            let registration = Registration::icon(icon);
-            (session.iter().position(|key| *key == registration).unwrap_or(usize::MAX), self.settings.order(icon, promoted))
-        });
+    fn sorted(&self, mut icons: Vec<usize>, promoted: bool) -> Vec<usize> {
+        icons.sort_by_cached_key(|i| self.settings.order(&self.tray.icons[*i], promoted));
         icons
     }
 
     /// Drops icon `from` at `to`: reorders the bar or the flyout, and promotes or demotes it when
-    /// it changes area, in the user's `NotifyIconSettings` like Explorer.
-    pub fn relocate(&mut self, from: usize, to: Drop) {
+    /// it changes area, in the user's `NotifyIconSettings` like Explorer. A drop whose order could
+    /// not be stored is undone, its promotion included, and the error returned.
+    pub fn relocate(&mut self, from: usize, to: Drop) -> Result<(), String> {
         let (visible, overflow) = (self.visible(), self.overflow());
         let (visible, overflow, promoted) = tray_drop::apply(&visible, &overflow, from, to);
+        let was = self.tray.icons[from].promoted;
         if let Some(value) = promoted {
-            let icon = &mut self.tray.icons[from];
-            if !self.settings.set_promoted(icon, value) {
-                log::line("tray: could not save promotion for this notification icon");
-                return;
+            if !self.settings.set_promoted(&self.tray.icons[from], value) {
+                return Err("could not save promotion for this notification icon".into());
             }
-            icon.promoted = value;
+            self.tray.icons[from].promoted = value;
         }
-        let key = |i: &usize| Registration::icon(&self.tray.icons[*i]);
-        self.order = visible.iter().map(key).collect();
-        self.overflow_order = overflow.iter().map(key).collect();
-        self.settings.save_order(&self.tray.icons, &visible, &overflow);
+        if let Err(e) = self.settings.save_order(&self.tray.icons, &visible, &overflow) {
+            if promoted.is_some() {
+                let _ = self.settings.set_promoted(&self.tray.icons[from], was);
+                self.tray.icons[from].promoted = was;
+            }
+            return Err(format!("{e}; drop undone"));
+        }
         let icon = &self.tray.icons[from];
         log::line(&format!("tray icon {:#x}/{} moved to {:?} slot {} (promoted {promoted:?})", icon.hwnd, icon.uid, to.area, to.slot));
+        Ok(())
     }
 
     /// One `Shell_NotifyIcon` payload: (the call's result for the sender, redraw).

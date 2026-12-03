@@ -48,9 +48,11 @@ pub struct RightView<'a> {
     pub drag: Option<TrayDragView>,
 }
 
+/// A tray icon dragged onto the bar: where each icon shown now is drawn (the bar the drop
+/// leaves, `None` for the dragged one), the chevron there, and the dragged icon's center.
 pub struct TrayDragView {
-    pub from: Option<usize>,
-    pub to: usize,
+    pub slots: Vec<Option<(f32, f32)>>,
+    pub chevron: Option<(f32, f32)>,
     pub x: f32,
     pub icon: isize,
 }
@@ -193,17 +195,17 @@ impl Scene {
                 ctx.DrawRoundedRectangle(&fr, &self.brush(theme.focus)?, 2.0, None);
             }
             let ink = self.brush(theme.text)?;
-            if let Some((a, b)) = l.chevron {
+            let chevron = v.drag.as_ref().map_or(l.chevron, |d| d.chevron);
+            if let Some((a, b)) = chevron {
                 text::draw(ctx, &self.text, &self.chevron_fmt, "\u{E70E}", a, b, G::CHEVRON_BASELINE, &ink, false);
             }
             for (i, (a, b)) in l.icons.iter().enumerate() {
-                let (a, b) = if let Some(drag) = &v.drag && let Some(from) = drag.from {
-                    if i == from {
-                        continue;
-                    }
-                    l.icons[crate::reorder::shifted_slot(i, from, drag.to)]
-                } else {
-                    (*a, *b)
+                let (a, b) = match &v.drag {
+                    Some(drag) => match drag.slots.get(i).copied().flatten() {
+                        Some(span) => span,
+                        None => continue,
+                    },
+                    None => (*a, *b),
                 };
                 let Some(Some(bmp)) = v.icons.get(i).and_then(|h| self.tray.get(h)) else { continue };
                 let s = right::TRAY_ICON;

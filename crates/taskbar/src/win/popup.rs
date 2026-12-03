@@ -144,6 +144,8 @@ pub struct Flyout {
     pub hover: Option<usize>,
     /// The cells last drawn by a drag preview (whether one is shown, the icons in cell order).
     pub preview: (bool, Vec<usize>),
+    /// Empty cells the window has past its icons: one while a bar icon is dragged into it.
+    pub room: usize,
     bitmaps: HashMap<isize, Option<ID2D1Bitmap1>>,
 }
 
@@ -160,9 +162,9 @@ pub(super) fn show_flyout(hwnd: HWND, count: usize, activate: bool) {
 
 impl Flyout {
     /// Opens over `anchor_x` (screen px, the chevron's center) above `bar_top`, activated so a
-    /// click elsewhere closes it.
-    pub fn open(icons: Vec<usize>, anchor_x: i32, bar_top: i32, scale: f32, theme: &Theme) -> Option<Flyout> {
-        let (w, h) = right::flyout_size(icons.len());
+    /// click elsewhere closes it, with `room` empty cells past the icons.
+    pub fn open(icons: Vec<usize>, room: usize, anchor_x: i32, bar_top: i32, scale: f32, theme: &Theme) -> Option<Flyout> {
+        let (w, h) = right::flyout_size(icons.len() + room);
         let (w, h) = ((w * scale).round() as i32, (h * scale).round() as i32);
         let mut work = RECT::default();
         // SAFETY: reads the work area.
@@ -175,7 +177,7 @@ impl Flyout {
         // SAFETY: the backdrop squares the corners; the flyout keeps Windows' rounded ones.
         let _ = unsafe { DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &round as *const _ as _, 4) };
         let popup = Popup::new(hwnd, w, h, scale).ok()?;
-        Some(Flyout { popup, icons, hover: None, preview: (false, Vec::new()), bitmaps: HashMap::new() })
+        Some(Flyout { popup, icons, hover: None, preview: (false, Vec::new()), room, bitmaps: HashMap::new() })
     }
 
     pub fn set_bitmap(&mut self, hicon: isize, img: Option<shelldata::Image>) {

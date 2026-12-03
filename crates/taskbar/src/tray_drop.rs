@@ -41,13 +41,18 @@ pub fn flyout_slot(slots: usize, x: f32, y: f32) -> usize {
 }
 
 /// What an overflow icon is over on the bar, in bar DIPs. `exact` is the bar's own hit test
-/// (an icon slot or the chevron). The flyout sits centered above the chevron, so a drag straight
-/// down from its left columns lands on the bar left of the chevron, between icons or past the
-/// last one: anywhere in `zone` (from the flyout's left edge to the quick settings) takes the
-/// nearest slot among the promoted `icons`, like Windows. A bar icon keeps the exact hit only.
+/// (an icon slot or the chevron). An overflow icon inserts between the promoted `icons` by their
+/// midpoints, so the right half of the last one appends after it; the flyout sits centered above
+/// the chevron, so a drag straight down from its left columns lands on the bar left of the
+/// chevron: anywhere in `zone` (from the flyout's left edge to the quick settings) takes that
+/// nearest boundary, like Windows. The chevron keeps its own hit. A bar icon keeps the exact hit
+/// only.
 pub fn bar_hit(from: Area, exact: Option<BarHit>, x: f32, icons: &[(f32, f32)], zone: (f32, f32)) -> Option<BarHit> {
-    if exact.is_some() || from == Area::Bar || !(zone.0..zone.1).contains(&x) {
+    if from == Area::Bar || exact == Some(BarHit::Chevron) {
         return exact;
+    }
+    if exact.is_none() && !(zone.0..zone.1).contains(&x) {
+        return None;
     }
     Some(BarHit::Icon(icons.iter().filter(|r| (r.0 + r.1) / 2.0 < x).count()))
 }
@@ -79,26 +84,81 @@ pub fn apply<K: Copy + PartialEq>(bar: &[K], overflow: &[K], item: K, to: Drop) 
     (bar, overflow, promoted)
 }
 
-/// The stored orders after a drop: the shown icons (`bar`, `overflow`, by stable id) take their
-/// new places at the end of their list, the ids of icons not running now keep theirs, and no id
-/// stays in both lists.
+/// The stored orders after a drop. `bar` and `overflow` are the shown icons by key, in their new
+/// order. In each list, the keys of icons not running now keep their places, the shown icons that
+/// stay in that list fill the places they had in their new order, an icon that joins it goes
+/// right after its new left neighbour (first: before the first shown one), and no key stays in
+/// both lists. A list whose shown icons did not move comes out unchanged.
 pub fn merge(stored_bar: &mut Vec<String>, stored_overflow: &mut Vec<String>, bar: Vec<String>, overflow: Vec<String>) {
-    for list in [&mut *stored_bar, &mut *stored_overflow] {
-        list.retain(|id| !bar.contains(id) && !overflow.contains(id));
-    }
-    stored_bar.extend(bar);
-    stored_overflow.extend(overflow);
+    let live: Vec<&String> = bar.iter().chain(&overflow).collect();
+    *stored_bar = merge_area(stored_bar, &live, &bar);
+    *stored_overflow = merge_area(stored_overflow, &live, &overflow);
 }
 
-/// The overflow order of a drag preview inside the flyout: the icons in the cells as they would
-/// be after the drop, so the flyout keeps its size while the dragged icon moves.
-pub fn preview<K: Copy + PartialEq>(overflow: &[K], item: K, slot: usize) -> Vec<K> {
-    let mut v: Vec<K> = overflow.iter().copied().filter(|k| *k != item).collect();
-    if v.len() == overflow.len() {
-        return overflow.to_vec();
+fn merge_area(stored: &[String], live: &[&String], shown: &[String]) -> Vec<String> {
+    // Icons that left this list go; offline ones and those still here stay.
+    let kept: Vec<String> = stored.iter().filter(|k| !live.contains(k) || shown.contains(k)).cloned().collect();
+    let mut moved = shown.iter().filter(|k| kept.contains(k));
+    let mut out: Vec<String> = kept
+        .iter()
+        .map(|k| if shown.contains(k) { moved.next().cloned().unwrap_or_else(|| k.clone()) } else { k.clone() })
+        .collect();
+    for (n, key) in shown.iter().enumerate() {
+        if kept.contains(key) {
+            continue;
+        }
+        let at = match n.checked_sub(1).and_then(|p| out.iter().position(|k| *k == shown[p])) {
+            Some(left) => left + 1,
+            None => out.iter().position(|k| shown.contains(k)).unwrap_or(out.len()),
+        };
+        out.insert(at, key.clone());
     }
-    v.insert(slot.min(v.len()), item);
-    v
+    out
+}
+
+/// Keys of icons with no stable id: they keep their place for this session only.
+pub const SESSION: &str = "session:";
+
+/// The keys a list stores across restarts.
+pub fn persisted(list: &[String]) -> Vec<String> {
+    list.iter().filter(|k| !k.starts_with(SESSION)).cloned().collect()
+}
+
+/// The place of `key` in a stored list, `usize::MAX` without one: the session order and the
+/// stored order are the same list, so an icon that comes back takes its stored place.
+pub fn rank(list: &[String], key: &str) -> usize {
+    list.iter().position(|k| k == key).unwrap_or(usize::MAX)
+}
+
+/// The flyout's cells during a drag that would drop `item` at flyout `slot`: the overflow order
+/// the drop leaves (`apply`), so the incumbents open a place for it, an icon coming from the bar
+/// included (at the end too).
+pub fn preview<K: Copy + PartialEq>(overflow: &[K], item: K, slot: usize) -> Vec<K> {
+    apply(&[], overflow, item, Drop { area: Area::Overflow, slot }).1
+}
+
+/// The bar during a drag that would drop `item` at bar `slot`, from the drop's own orders
+/// (`apply`): how many icons the bar shows after it, whether the chevron stays, and for each icon
+/// shown now (left to right) its slot after the drop (`None` for the dragged one).
+pub fn bar_preview<K: Copy + PartialEq>(bar: &[K], overflow: &[K], item: K, slot: usize) -> BarPreview {
+    let (after, rest, _) = apply(bar, overflow, item, Drop { area: Area::Bar, slot });
+    BarPreview {
+        icons: after.len(),
+        chevron: !rest.is_empty(),
+        slots: bar.iter().map(|k| (*k != item).then(|| after.iter().position(|a| a == k)).flatten()).collect(),
+        dragged: after.iter().position(|a| *a == item).unwrap_or(0),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BarPreview {
+    /// Promoted icons after the drop, the dragged one included.
+    pub icons: usize,
+    pub chevron: bool,
+    /// Per icon shown now: its slot after the drop.
+    pub slots: Vec<Option<usize>>,
+    /// The dragged icon's slot after the drop.
+    pub dragged: usize,
 }
 
 #[cfg(test)]
@@ -173,15 +233,85 @@ mod tests {
         // 'b' was promoted to the bar, 'a' demoted, 'x' kept.
         merge(&mut bar, &mut over, s(&["b"]), s(&["x", "a"]));
         assert_eq!(bar, s(&["gone", "b"]));
-        assert_eq!(over, s(&["old", "x", "a"]));
+        assert_eq!(over, s(&["x", "a", "old"]));
     }
 
     #[test]
     fn the_flyout_preview_moves_only_the_dragged_icon() {
         assert_eq!(preview(&[1, 2, 3, 4], 1, 2), vec![2, 3, 1, 4]);
         assert_eq!(preview(&[1, 2, 3, 4], 4, 0), vec![4, 1, 2, 3]);
-        // An icon from the bar is not in the flyout's cells: nothing moves.
-        assert_eq!(preview(&[1, 2, 3], 9, 0), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn an_icon_dragged_from_the_bar_opens_a_cell_in_the_flyout() {
+        // Icon 9 comes from the bar: the incumbents make room at its slot, the end included.
+        assert_eq!(preview(&[1, 2, 3], 9, 0), vec![9, 1, 2, 3]);
+        assert_eq!(preview(&[1, 2, 3], 9, 1), vec![1, 9, 2, 3]);
+        assert_eq!(preview(&[1, 2, 3], 9, 3), vec![1, 2, 3, 9]);
+        // The pointer past the last icon of a bar drag: the append slot, one more cell.
+        assert_eq!(flyout_slot(4, 12.0 + 40.0 * 4.5, 20.0), 3);
+        // The preview is the order the drop commits.
+        assert_eq!(preview(&[1, 2, 3], 9, 1), apply(&[9, 7], &[1, 2, 3], 9, Drop { area: O, slot: 1 }).1);
+    }
+
+    #[test]
+    fn an_icon_dragged_onto_the_bar_opens_a_slot_among_the_incumbents() {
+        // Bar a, b, c; 'x' comes from the flyout to slot 1: a stays, b and c move one slot right
+        // in a bar one icon longer; the chevron stays for 'y'.
+        let p = bar_preview(&['a', 'b', 'c'], &['x', 'y'], 'x', 1);
+        assert_eq!(p, BarPreview { icons: 4, chevron: true, slots: vec![Some(0), Some(2), Some(3)], dragged: 1 });
+        // Appended after the last icon; the last hidden icon leaves no chevron.
+        let p = bar_preview(&['a', 'b'], &['x'], 'x', 2);
+        assert_eq!(p, BarPreview { icons: 3, chevron: false, slots: vec![Some(0), Some(1)], dragged: 2 });
+        // A bar icon moved along the bar: the same slots the bar drag shifts, the dragged one
+        // not drawn in place.
+        let p = bar_preview(&['a', 'b', 'c'], &['x'], 'a', 2);
+        assert_eq!(p, BarPreview { icons: 3, chevron: true, slots: vec![None, Some(0), Some(1)], dragged: 2 });
+        // The preview is the bar the drop commits.
+        let (after, _, _) = apply(&['a', 'b', 'c'], &['x', 'y'], 'x', Drop { area: B, slot: 1 });
+        assert_eq!(after, vec!['a', 'x', 'b', 'c']);
+    }
+
+    #[test]
+    fn a_flyout_reorder_leaves_the_bar_order_of_an_offline_icon_alone() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        // Saved bar A, B, C; B is not running. X and Y swap in the flyout.
+        let mut bar = s(&["A", "B", "C"]);
+        let mut over = s(&["X", "Y"]);
+        merge(&mut bar, &mut over, s(&["A", "C"]), s(&["Y", "X"]));
+        assert_eq!(bar, s(&["A", "B", "C"]));
+        assert_eq!(over, s(&["Y", "X"]));
+        // C moves before A on the bar: B keeps its place, A and C take each other's.
+        merge(&mut bar, &mut over, s(&["C", "A"]), s(&["Y", "X"]));
+        assert_eq!(bar, s(&["C", "B", "A"]));
+        // X joins the bar after C: it goes right after C, B stays.
+        merge(&mut bar, &mut over, s(&["C", "X", "A"]), s(&["Y"]));
+        assert_eq!(bar, s(&["C", "X", "B", "A"]));
+        assert_eq!(over, s(&["Y"]));
+        // First on the bar: before the first shown icon.
+        merge(&mut bar, &mut over, s(&["Y", "C", "X", "A"]), s(&[]));
+        assert_eq!(bar, s(&["Y", "C", "X", "B", "A"]));
+    }
+
+    #[test]
+    fn a_returning_icon_takes_its_stored_slot_now_and_after_a_restart() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let mut bar = s(&["A", "B", "C"]);
+        let mut over = s(&["X"]);
+        // B is away; a session-only icon is dropped after A.
+        let tmp = format!("{SESSION}0x10/1");
+        merge(&mut bar, &mut over, vec!["A".into(), tmp.clone(), "C".into()], s(&["X"]));
+        assert_eq!(bar, vec!["A".to_string(), tmp.clone(), "B".into(), "C".into()]);
+        // B comes back in this session: sorted by the same list, it shows between them again.
+        let mut shown = vec!["C", "B", tmp.as_str(), "A"];
+        shown.sort_by_key(|k| rank(&bar, k));
+        assert_eq!(shown, vec!["A", tmp.as_str(), "B", "C"]);
+        // After a restart the stored list has no session key and the same order.
+        let stored = persisted(&bar);
+        assert_eq!(stored, s(&["A", "B", "C"]));
+        let mut shown = vec!["C", "B", "A"];
+        shown.sort_by_key(|k| rank(&stored, k));
+        assert_eq!(shown, vec!["A", "B", "C"]);
     }
 
     #[test]
@@ -203,7 +333,7 @@ mod tests {
         assert_eq!(bar_hit(O, None, 2170.0, &icons, zone), Some(BarHit::Icon(0)));
         // The bar's own hit wins.
         assert_eq!(bar_hit(O, Some(BarHit::Chevron), 2200.0, &icons, zone), Some(BarHit::Chevron));
-        assert_eq!(bar_hit(O, Some(BarHit::Icon(3)), 2330.0, &icons, zone), Some(BarHit::Icon(3)));
+        assert_eq!(bar_hit(O, Some(BarHit::Icon(3)), 2320.0, &icons, zone), Some(BarHit::Icon(3)));
         // Outside the zone (the task buttons, the clock): no drop.
         assert_eq!(bar_hit(O, None, 1500.0, &icons, zone), None);
         assert_eq!(bar_hit(O, None, 2500.0, &icons, zone), None);
@@ -211,6 +341,11 @@ mod tests {
         assert_eq!(bar_hit(B, None, 2120.0, &icons, zone), None);
         // No promoted icon yet: the first slot.
         assert_eq!(bar_hit(O, None, 2300.0, &[], (2200.0, 2410.0)), Some(BarHit::Icon(0)));
+        // The right half of the last promoted icon appends after it, its left half inserts
+        // before it; the bar's own icon hit does not override the midpoints.
+        assert_eq!(bar_hit(O, Some(BarHit::Icon(5)), 2400.0, &icons, zone), Some(BarHit::Icon(6)));
+        assert_eq!(bar_hit(O, Some(BarHit::Icon(5)), 2380.0, &icons, zone), Some(BarHit::Icon(5)));
+        assert_eq!(target(O, bar_hit(O, Some(BarHit::Icon(5)), 2400.0, &icons, zone), None, 15), Some(Drop { area: B, slot: 6 }));
         // Then the whole path: the drop promotes the icon at bar slot 0.
         assert_eq!(target(O, bar_hit(O, None, 2120.0, &icons, zone), None, 15), Some(Drop { area: B, slot: 0 }));
     }

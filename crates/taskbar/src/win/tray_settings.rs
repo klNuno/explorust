@@ -50,18 +50,26 @@ struct Identity {
 pub struct Settings {
     entries: Vec<Entry>,
     live: HashMap<Registration, Identity>,
-    /// Stable ids of the icons beside the clock, then of those behind the chevron, in order.
+    /// Keys of the icons beside the clock, then of those behind the chevron, in order: the stored
+    /// stable ids, and for this session the keys of icons without one (`tray_drop::SESSION`).
     order: Vec<String>,
     overflow_order: Vec<String>,
 }
 
 impl Settings {
     pub fn new() -> Self {
+        let read = |name: PCWSTR| string(HKEY_CURRENT_USER, PRIVATE, name);
+        let value = HSTRING::from(crate::tray_order::VALUE);
+        let (order, overflow_order) = crate::tray_order::decode(
+            read(PCWSTR(value.as_ptr())).as_deref(),
+            read(w!("Order")).as_deref(),
+            read(w!("OverflowOrder")).as_deref(),
+        );
         Self {
             entries: entries(),
             live: HashMap::new(),
-            order: read_order(w!("Order")),
-            overflow_order: read_order(w!("OverflowOrder")),
+            order,
+            overflow_order,
         }
     }
 
@@ -111,25 +119,42 @@ impl Settings {
         self.live.get(&Registration::icon(icon))
     }
 
-    /// The stored place of an icon on the bar (`promoted`) or in the flyout, `usize::MAX` when
-    /// it has none.
-    pub fn order(&self, icon: &Icon, promoted: bool) -> usize {
-        let list = if promoted { &self.order } else { &self.overflow_order };
-        self.identity(icon)
-            .and_then(|id| list.iter().position(|key| key == &id.stable))
-            .unwrap_or(usize::MAX)
+    /// The key that orders an icon: its stable id, else a key for this session.
+    pub fn key(&self, icon: &Icon) -> String {
+        match self.identity(icon) {
+            Some(id) => id.stable.clone(),
+            None => match Registration::icon(icon) {
+                Registration::Guid(g) => format!("{}{}", crate::tray_drop::SESSION, g.iter().map(|b| format!("{b:02x}")).collect::<String>()),
+                Registration::Window(h, u) => format!("{}{h:#x}/{u}", crate::tray_drop::SESSION),
+            },
+        }
     }
 
-    /// Stores the bar order (`visible`) and the flyout order (`overflow`) of the shown icons.
-    pub fn save_order(&mut self, icons: &[Icon], visible: &[usize], overflow: &[usize]) {
-        let ids = |slots: &[usize]| -> Vec<String> {
-            slots.iter().filter_map(|&i| self.identity(&icons[i]).map(|id| id.stable.clone())).collect()
-        };
-        let (bar, flyout) = (ids(visible), ids(overflow));
-        crate::tray_drop::merge(&mut self.order, &mut self.overflow_order, bar, flyout);
-        if !write_order(w!("Order"), &self.order) || !write_order(w!("OverflowOrder"), &self.overflow_order) {
-            super::log::line("tray: could not save notification icon order");
+    /// The place of an icon on the bar (`promoted`) or in the flyout, `usize::MAX` when it has
+    /// none: one list for this session and the next, so an icon that comes back takes its place.
+    pub fn order(&self, icon: &Icon, promoted: bool) -> usize {
+        let list = if promoted { &self.order } else { &self.overflow_order };
+        crate::tray_drop::rank(list, &self.key(icon))
+    }
+
+    /// Stores the bar order (`visible`) and the flyout order (`overflow`) of the shown icons, in
+    /// one registry value; on a failed write the lists stay as they were.
+    pub fn save_order(&mut self, icons: &[Icon], visible: &[usize], overflow: &[usize]) -> Result<(), String> {
+        let keys = |slots: &[usize]| -> Vec<String> { slots.iter().map(|&i| self.key(&icons[i])).collect() };
+        let (bar, flyout) = (keys(visible), keys(overflow));
+        let live: Vec<String> = icons.iter().map(|icon| self.key(icon)).collect();
+        let (mut order, mut overflow_order) = (self.order.clone(), self.overflow_order.clone());
+        // Session keys of icons gone for good (their window died) are dropped.
+        for list in [&mut order, &mut overflow_order] {
+            list.retain(|k| !k.starts_with(crate::tray_drop::SESSION) || live.contains(k));
         }
+        crate::tray_drop::merge(&mut order, &mut overflow_order, bar, flyout);
+        let text = crate::tray_order::encode(&order, &overflow_order);
+        if !write_text(PCWSTR(HSTRING::from(crate::tray_order::VALUE).as_ptr()), &text) {
+            return Err(format!("could not write {}", crate::tray_order::VALUE));
+        }
+        (self.order, self.overflow_order) = (order, overflow_order);
+        Ok(())
     }
 
     pub fn set_promoted(&mut self, icon: &Icon, value: bool) -> bool {
@@ -302,14 +327,8 @@ fn set_value(key: PCWSTR, name: PCWSTR, kind: u32, data: &[u8], create: bool) ->
     }
 }
 
-fn read_order(name: PCWSTR) -> Vec<String> {
-    string(HKEY_CURRENT_USER, PRIVATE, name)
-        .map_or_else(Vec::new, |s| s.lines().map(str::to_owned).collect())
-}
-
-fn write_order(name: PCWSTR, order: &[String]) -> bool {
-    let bytes: Vec<u8> = order
-        .join("\n")
+fn write_text(name: PCWSTR, text: &str) -> bool {
+    let bytes: Vec<u8> = text
         .encode_utf16()
         .chain([0])
         .flat_map(u16::to_le_bytes)

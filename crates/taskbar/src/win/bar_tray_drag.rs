@@ -22,7 +22,8 @@ pub(super) struct TrayDrag {
     temporary_flyout: bool,
     target: Option<Drop>,
     last: POINT,
-    x: f32,
+    /// The pointer's bar x while it drags a bar icon over the bar's icons.
+    x: Option<f32>,
 }
 
 impl Bar {
@@ -48,7 +49,7 @@ impl Bar {
             temporary_flyout: false,
             target: None,
             last: start,
-            x: 0.0,
+            x: None,
         });
         self.effects.push(Effect::CaptureWindow(hwnd));
         self.animate();
@@ -96,8 +97,13 @@ impl Bar {
         let y = (point.y - rect.top) as f32 / scale;
         let l = &self.side.layout;
         let hit = (0.0..BAR_H).contains(&y).then(|| l.hit(x, y)).flatten();
+        // A flyout opened before the drag has no cell for a bar icon: the hover reopens it with one.
+        if is_visible && self.side.flyout.as_ref().is_some_and(|f| f.room == 0) {
+            self.side.close_flyout();
+        }
         // Windows opens the flyout when a bar icon is dragged over the chevron or just above the
         // notification area, so it can be dropped among the hidden icons.
+        let l = &self.side.layout;
         if is_visible
             && self.side.flyout.is_none()
             && (hit == Some(Hit::Chevron)
@@ -112,6 +118,7 @@ impl Bar {
                     theme: &self.theme,
                 },
                 false,
+                1,
             );
             movement.temporary_flyout |= self.side.flyout.is_some();
         }
@@ -136,18 +143,9 @@ impl Bar {
         let bar_hit = if on_bar { tray_drop::bar_hit(from, exact, x, &l.icons, (zone_left, l.quick.0)) } else { exact };
         let overflow_len = self.side.flyout.as_ref().map_or(self.side.tray.overflow().len(), |f| f.icons.len());
         movement.target = tray_drop::target(from, bar_hit, in_flyout, overflow_len);
-        if let Some(Drop { area: Area::Bar, slot }) = movement.target {
-            let (left, right) = self.side.layout.icons.get(slot).copied().unwrap_or((
-                self.side.layout.quick.0 - TRAY_SLOT,
-                self.side.layout.quick.0,
-            ));
-            // On an icon the dragged one follows the pointer; elsewhere it shows at its slot.
-            movement.x = if matches!(hit, Some(Hit::Icon(_))) {
-                x
-            } else {
-                (left + right) / 2.0
-            };
-        }
+        // Along the bar the dragged icon follows the pointer; from the flyout it shows in the
+        // slot the incumbents open for it (`tray_visual`).
+        movement.x = if from == Area::Bar && matches!(hit, Some(Hit::Icon(_))) { Some(x) } else { None };
         let cells = match movement.target {
             Some(Drop { area: Area::Overflow, slot }) => Some((i, slot)),
             _ => None,
@@ -183,7 +181,9 @@ impl Bar {
                 && let Some(to) = movement.target
             {
                 let from = if self.side.tray.tray.icons[i].promoted { Area::Bar } else { Area::Overflow };
-                self.side.tray.relocate(i, to);
+                if let Err(e) = self.side.tray.relocate(i, to) {
+                    super::log::line(&format!("tray drop not saved: {e}"));
+                }
                 // A reorder inside the flyout leaves it open with the new order, like Windows;
                 // an icon leaving or joining it closes it.
                 if from == Area::Overflow && to.area == Area::Overflow && !movement.temporary_flyout {
@@ -317,18 +317,21 @@ impl Bar {
         Some(self.side.tray.tray.icons[i].hicon)
     }
 
+    /// The bar during a drag onto it, from the drop's own orders (`tray_drop::bar_preview`): the
+    /// incumbents in the slots the drop leaves them, a gap at the drop slot.
     pub(super) fn tray_visual(&self) -> Option<TrayDragView> {
         let drag = self.tray_drag.as_ref().filter(|d| d.active)?;
         let Some(Drop { area: Area::Bar, slot: to }) = drag.target else {
             return None;
         };
         let i = self.tray_registration(drag.from)?;
-        let visible = self.side.tray.visible();
-        let from = visible.iter().position(|&slot| slot == i);
+        let p = tray_drop::bar_preview(&self.side.tray.visible(), &self.side.tray.overflow(), i, to);
+        let l = self.side.layout_for(p.icons, p.chevron);
+        let gap = l.icons.get(p.dragged).copied().unwrap_or((l.quick.0 - TRAY_SLOT, l.quick.0));
         Some(TrayDragView {
-            from,
-            to,
-            x: drag.x,
+            slots: p.slots.iter().map(|s| s.and_then(|k| l.icons.get(k).copied())).collect(),
+            chevron: l.chevron,
+            x: drag.x.unwrap_or((gap.0 + gap.1) / 2.0),
             icon: self.side.tray.tray.icons[i].hicon,
         })
     }

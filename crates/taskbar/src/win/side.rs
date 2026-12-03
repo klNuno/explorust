@@ -226,17 +226,19 @@ impl Side {
     /// Shell_NotifyIconGetRect: one corner of the icon's screen rect as MAKELONG(x, y), 0 when
     /// the icon is unknown.
     fn icon_rect(&mut self, data: &[u8], cx: &Ctx) -> isize {
+        use tray_rect::AnswerKey;
         let now = self.started.elapsed().as_millis() as u64;
-        let hex: String = data.iter().take(64).map(|b| format!("{b:02x}")).collect();
+        let hex = || data.iter().take(64).map(|b| format!("{b:02x}")).collect::<String>();
         let Some(q) = tray_rect::parse(data) else {
-            if let Some(skipped) = self.rect_log.admit(&hex, "unreadable", now) {
-                log::line(&format!("icon rect: unreadable payload of {} bytes: {hex}{}", data.len(), repeats(skipped)));
+            if let Some(skipped) = self.rect_log.admit(&AnswerKey::Unreadable(data.iter().take(64).copied().collect()), None, now) {
+                log::line(&format!("icon rect: unreadable payload of {} bytes: {}{}", data.len(), hex(), repeats(skipped)));
             }
             return 0;
         };
         let Some(i) = tray_rect::find(&self.tray.tray.icons, &q) else {
-            if let Some(skipped) = self.rect_log.admit(&hex, "no icon", now) {
-                log::line(&format!("icon rect {:?}: no icon for {} bytes {hex}{}", q.corner, data.len(), repeats(skipped)));
+            let ids = q.candidates[0];
+            if let Some(skipped) = self.rect_log.admit(&AnswerKey::icon(ids.guid, ids.hwnd, ids.uid, q.corner), None, now) {
+                log::line(&format!("icon rect {:?}: no icon for {} bytes {}{}", q.corner, data.len(), hex(), repeats(skipped)));
             }
             return 0;
         };
@@ -248,19 +250,20 @@ impl Side {
         let cell = self.flyout.as_ref().and_then(|f| f.icons.iter().position(|&v| v == i).map(|c| f.cell_rect(c)));
         let chevron = layout.chevron.map(on_bar);
         let icon = &self.tray.tray.icons[i];
-        let key = format!("{:?} {:#x}/{}", q.corner, icon.hwnd, icon.uid);
-        let Some(r) = tray_rect::anchor(promoted, cell, chevron) else {
-            if let Some(skipped) = self.rect_log.admit(&key, "not shown", now) {
-                log::line(&format!("icon rect {key}: not shown{}", repeats(skipped)));
+        let key = AnswerKey::icon(icon.guid, icon.hwnd, icon.uid, q.corner);
+        let r = tray_rect::anchor(promoted, cell, chevron);
+        let value = r.map(|r| tray_rect::answer(r, q.corner));
+        if let Some(skipped) = self.rect_log.admit(&key, value, now) {
+            let name = format!("{:?} {:#x}/{}", q.corner, icon.hwnd, icon.uid);
+            match r {
+                None => log::line(&format!("icon rect {name}: not shown{}", repeats(skipped))),
+                Some(r) => {
+                    let from = if promoted.is_some() { "bar" } else if cell.is_some() { "flyout" } else { "chevron" };
+                    log::line(&format!("icon rect {name} ({} bytes): {},{},{},{} from {from}{}", data.len(), r.left, r.top, r.right, r.bottom, repeats(skipped)));
+                }
             }
-            return 0;
-        };
-        let from = if promoted.is_some() { "bar" } else if cell.is_some() { "flyout" } else { "chevron" };
-        let value = format!("{},{},{},{} from {from}", r.left, r.top, r.right, r.bottom);
-        if let Some(skipped) = self.rect_log.admit(&key, &value, now) {
-            log::line(&format!("icon rect {key} ({} bytes): {value}{}", data.len(), repeats(skipped)));
         }
-        tray_rect::answer(r, q.corner)
+        value.unwrap_or(0)
     }
 
     /// The work area the taskbar and the AppBars leave.
@@ -448,17 +451,18 @@ impl Side {
         if self.flyout_closed.is_some_and(|t| t.elapsed().as_millis() < 300) {
             return None;
         }
-        self.open_flyout(cx, true)
+        self.open_flyout(cx, true, 0)
     }
 
-    pub fn open_flyout(&mut self, cx: &Ctx, activate: bool) -> Option<(HWND, usize)> {
+    /// Opens the flyout, with `room` empty cells for an icon dragged in from the bar.
+    pub fn open_flyout(&mut self, cx: &Ctx, activate: bool, room: usize) -> Option<(HWND, usize)> {
         if self.flyout.is_some() {
             return None;
         }
         let icons = self.tray.overflow();
         let x = self.layout.chevron.map_or(self.layout.left() - crate::right::TRAY_SLOT / 2.0, |(a, b)| (a + b) / 2.0);
         let anchor = cx.screen_x(x);
-        self.flyout = Flyout::open(icons.clone(), anchor, cx.popup_top(), cx.scale, cx.theme);
+        self.flyout = Flyout::open(icons.clone(), room, anchor, cx.popup_top(), cx.scale, cx.theme);
         let Some(f) = self.flyout.as_mut() else {
             log::line("flyout: not created");
             return None;
@@ -479,13 +483,14 @@ impl Side {
         }
     }
 
-    /// Draws an open flyout as a drag would leave it: icon `item` in cell `slot` (or the cell
-    /// highlighted when the icon comes from the bar), or as it is with `None`.
+    /// Draws an open flyout as a drag would leave it: icon `item` dropped at cell `slot`, the
+    /// others making room for it (`tray_drop::preview`, the order the drop commits), or as it is
+    /// with `None`. An icon from the bar takes a cell only when the flyout has room for it.
     pub fn preview_flyout(&mut self, drag: Option<(usize, usize)>, theme: &Theme) {
         let Some(f) = self.flyout.as_mut() else { return };
         let cells = match drag {
-            Some((item, slot)) => crate::tray_drop::preview(&f.icons, item, slot),
-            None => f.icons.clone(),
+            Some((item, slot)) if f.icons.contains(&item) || f.room > 0 => crate::tray_drop::preview(&f.icons, item, slot),
+            _ => f.icons.clone(),
         };
         let hover = drag.map(|(_, slot)| slot).filter(|&slot| slot < cells.len());
         if f.preview == (drag.is_some(), cells.clone()) && f.hover == hover {
@@ -494,7 +499,20 @@ impl Side {
         f.preview = (drag.is_some(), cells.clone());
         f.hover = hover;
         let hicons: Vec<isize> = cells.iter().map(|&i| self.tray.tray.icons[i].hicon).collect();
+        let px = f.icon_px();
+        for h in &hicons {
+            if !f.has_bitmap(*h) {
+                f.set_bitmap(*h, trayhost::icon_image(*h, px));
+            }
+        }
         f.draw(theme, &hicons);
+    }
+
+    /// The right side laid out with `icons` promoted icons and the chevron or not: the bar a drop
+    /// would leave, for the drag preview.
+    pub fn layout_for(&self, icons: usize, chevron: bool) -> Layout {
+        let (width, clock_right, clock_w) = self.metrics;
+        Layout::new(width, clock_right, clock_w, icons, chevron, self.glyphs().len())
     }
 
     /// Redraws an open flyout after the icons changed.
