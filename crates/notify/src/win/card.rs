@@ -3,7 +3,7 @@
 
 use crate::model::{self, Toast, geo};
 use render::text::{Align, Text};
-use render::style::{self, Material, Part, WindowStyle};
+use render::style::{self, Part, WindowStyle};
 use render::{Surface, rgba};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
@@ -24,7 +24,6 @@ pub struct Card {
     pub hover_close: bool,
     /// On screen (a card waits hidden while Windows' own popup may show instead).
     pub shown: bool,
-    dark: bool,
     surface: Surface,
     text: Text,
     icon: Option<ID2D1Bitmap1>,
@@ -74,7 +73,7 @@ impl Card {
         let icon = shelldata::items::apps_folder_item(&toast.aumid)
             .and_then(|item| shelldata::icons::icon_for_item(&item, icon_px))
             .and_then(|img| surface.bitmap(img.width, img.height, &img.to_premultiplied_bgra()).ok());
-        let card = Card { hwnd, toast, scale, height_dip, hover: false, hover_close: false, shown: false, dark, surface, text: Text::new()?, icon };
+        let card = Card { hwnd, toast, scale, height_dip, hover: false, hover_close: false, shown: false, surface, text: Text::new()?, icon };
         card.paint();
         Ok(card)
     }
@@ -87,8 +86,10 @@ impl Card {
 
     fn draw(&self) -> Result<()> {
         let ctx = &self.surface.ctx;
-        let material = style::current(Part::Notifications).material;
-        let dark = self.dark || matches!(material, Material::Oled | Material::Mica);
+        // One appearance for the backdrop and the text, read at each paint: a theme change
+        // while the card is up repaints both ([`render::style::material::surface_dark`]).
+        let plan = style::plan(Part::Notifications);
+        let dark = plan.dark;
         let (primary, secondary) = if dark {
             (rgba(255, 255, 255, 1.0), rgba(255, 255, 255, 0.79))
         } else {
@@ -101,7 +102,10 @@ impl Card {
         let body = self.format("Segoe UI Variable Text", 14.0)?;
         let glyphs = self.text.format("Segoe Fluent Icons", 10.0, DWRITE_FONT_WEIGHT_NORMAL, Align::Center)?;
         self.surface.begin();
-        style::paint_base(ctx, Part::Notifications);
+        if let Some(base) = style::plan_base(&plan) {
+            // SAFETY: between begin and end on our device context.
+            unsafe { ctx.Clear(Some(&base)) };
+        }
         // SAFETY: drawing calls between begin and end on our device context.
         unsafe {
             if let Some(icon) = &self.icon {

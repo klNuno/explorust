@@ -5,7 +5,7 @@ use std::sync::{Mutex, Once, OnceLock};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Direct2D::ID2D1DeviceContext;
 use windows::Win32::Graphics::Dwm::*;
-use windows::Win32::Graphics::Gdi::InvalidateRect;
+use windows::Win32::Graphics::Gdi::{COLOR_WINDOW, GetSysColor, InvalidateRect};
 use windows::Win32::Storage::FileSystem::*;
 use windows::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
 use windows::Win32::UI::Controls::MARGINS;
@@ -13,9 +13,10 @@ use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindow
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetPropW, PostMessageW, RegisterWindowMessageW, RemovePropW, SendMessageW, SetPropW,
+    GetPropW, PostMessageW, RegisterWindowMessageW, RemovePropW, SYSTEM_PARAMETERS_INFO_ACTION,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageW, SetPropW, SystemParametersInfoW,
     WM_DWMCOMPOSITIONCHANGED, WM_NCACTIVATE, WM_NCDESTROY, WM_POWERBROADCAST, WM_SETTINGCHANGE,
-    WM_THEMECHANGED,
+    WM_SYSCOLORCHANGE, WM_THEMECHANGED,
 };
 use windows_core::{HSTRING, PCWSTR, w};
 
@@ -61,6 +62,8 @@ struct State {
     styles: [Style; Part::ALL.len()],
     windows: Vec<(isize, Part)>,
     env: Env,
+    /// A part whose last DWM call failed paints the solid colour ([`material::settle`]).
+    failed: [bool; Part::ALL.len()],
 }
 
 impl State {
@@ -76,6 +79,7 @@ fn state() -> &'static Mutex<State> {
             styles: Part::ALL.map(Part::defaults),
             windows: Vec::new(),
             env: read_env(),
+            failed: [false; Part::ALL.len()],
         })
     })
 }
@@ -83,6 +87,17 @@ fn state() -> &'static Mutex<State> {
 pub fn current(part: Part) -> Style {
     start_watch();
     state().lock().unwrap().styles[part as usize]
+}
+
+/// Records whether DWM took the last plan of a window of `part`.
+fn set_applied(part: Part, applied: bool) {
+    state().lock().unwrap().failed[part as usize] = !applied;
+}
+
+/// A window whose own frame call failed (Files' `DwmExtendFrameIntoClientArea`): the part paints
+/// the solid colour until a later apply succeeds.
+pub fn report_failure(part: Part) {
+    set_applied(part, false);
 }
 
 fn current_with_env(part: Part) -> (Style, Env) {
@@ -109,7 +124,37 @@ fn read_env() -> Env {
     let mut power = SYSTEM_POWER_STATUS::default();
     // SAFETY: fills a local struct.
     let battery_saver = unsafe { GetSystemPowerStatus(&mut power) }.is_ok() && power.SystemStatusFlag & 1 != 0;
-    Env { dark: !light, transparency, battery_saver }
+    Env { dark: !light, transparency, battery_saver, high_contrast: high_contrast() }
+}
+
+/// `HIGHCONTRASTW`, declared here so the crate needs no accessibility feature.
+#[repr(C)]
+struct HighContrast {
+    size: u32,
+    flags: u32,
+    scheme: *mut u16,
+}
+
+/// The system window colour while High Contrast is on.
+fn high_contrast() -> Option<(u8, u8, u8)> {
+    const SPI_GETHIGHCONTRAST: u32 = 0x0042;
+    const HCF_HIGHCONTRASTON: u32 = 1;
+    let mut hc = HighContrast { size: size_of::<HighContrast>() as u32, flags: 0, scheme: std::ptr::null_mut() };
+    // SAFETY: fills a local struct of the size it states.
+    let read = unsafe {
+        SystemParametersInfoW(
+            SYSTEM_PARAMETERS_INFO_ACTION(SPI_GETHIGHCONTRAST),
+            hc.size,
+            Some((&raw mut hc).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    if read.is_err() || hc.flags & HCF_HIGHCONTRASTON == 0 {
+        return None;
+    }
+    // SAFETY: a plain colour query; COLORREF is 0x00BBGGRR.
+    let c = unsafe { GetSysColor(COLOR_WINDOW) };
+    Some(((c & 0xFF) as u8, (c >> 8 & 0xFF) as u8, (c >> 16 & 0xFF) as u8))
 }
 
 /// Re-reads the environment; on a change every bound window applies its material again.
@@ -127,12 +172,21 @@ fn refresh_env() {
 /// The plan of a surface for its current style and Windows' state.
 pub fn plan(part: Part) -> Plan {
     let (style, env) = current_with_env(part);
-    plan_for(part, style, env)
+    let failed = state().lock().unwrap().failed[part as usize];
+    material::settle(plan_for(part, style, env), !failed)
+}
+
+/// Applies the plan; when DWM refuses it, applies the solid colour instead and records it.
+fn apply_settled(hwnd: HWND, part: Part, window: WindowStyle, plan: Plan) {
+    let applied = apply_plan(hwnd, window, plan);
+    if !applied {
+        let _ = apply_plan(hwnd, window, material::settle(plan, false));
+    }
+    set_applied(part, applied);
 }
 
 fn plan_for(part: Part, style: Style, env: Env) -> Plan {
-    let env = Env { dark: material::surface_dark(part, style.material, !env.dark), ..env };
-    material::plan(style.material, style.opacity, material::kind(part), env)
+    material::resolve(part, style, env)
 }
 
 fn start_watch() {
@@ -257,7 +311,7 @@ pub fn bind_with_repaint(hwnd: HWND, part: Part, window: WindowStyle, repaint: O
             (*existing).window = window;
             (*existing).applied = applied;
             (*existing).repaint = repaint;
-            apply_plan(hwnd, window, plan_for(part, applied.0, applied.1));
+            apply_settled(hwnd, part, window, plan_for(part, applied.0, applied.1));
             return;
         }
         let mut binding = Box::new(Binding {
@@ -281,7 +335,7 @@ pub fn bind_with_repaint(hwnd: HWND, part: Part, window: WindowStyle, repaint: O
         }
         let applied = binding.applied;
         let _ = Box::into_raw(binding);
-        apply_plan(hwnd, window, plan_for(part, applied.0, applied.1));
+        apply_settled(hwnd, part, window, plan_for(part, applied.0, applied.1));
     }
     start_watch();
 }
@@ -310,7 +364,10 @@ unsafe extern "system" fn subclass(
             if plan_for(binding.part, binding.applied.0, binding.applied.1).keep_active {
                 return DefSubclassProc(hwnd, msg, WPARAM(1), lp);
             }
-        } else if matches!(msg, WM_SETTINGCHANGE | WM_THEMECHANGED | WM_DWMCOMPOSITIONCHANGED | WM_POWERBROADCAST) {
+        } else if matches!(
+            msg,
+            WM_SETTINGCHANGE | WM_THEMECHANGED | WM_SYSCOLORCHANGE | WM_DWMCOMPOSITIONCHANGED | WM_POWERBROADCAST
+        ) {
             refresh_env();
         } else if msg == message() && msg != 0 {
             let binding = &mut *(raw as *mut Binding);
@@ -318,7 +375,7 @@ unsafe extern "system" fn subclass(
             if new != binding.applied {
                 binding.applied = new;
                 let (window, repaint) = (binding.window, binding.repaint);
-                apply_plan(hwnd, window, plan_for(binding.part, new.0, new.1));
+                apply_settled(hwnd, binding.part, window, plan_for(binding.part, new.0, new.1));
                 if let Some(repaint) = repaint {
                     repaint(hwnd);
                 } else {
@@ -335,22 +392,27 @@ unsafe extern "system" fn subclass(
 /// Files' rules for a framed window and the shell popups' rules otherwise.
 pub fn apply(hwnd: HWND, frame: WindowStyle, style: Style) {
     let part = if frame.popup { Part::Start } else { Part::Files };
-    apply_plan(hwnd, frame, plan_for(part, style, read_env()));
+    let plan = plan_for(part, style, read_env());
+    if !apply_plan(hwnd, frame, plan) {
+        let _ = apply_plan(hwnd, frame, material::settle(plan, false));
+    }
 }
 
 /// Accent policies and system backdrops are mutually exclusive: the unused one is cleared on
-/// each change so a live switch never leaves both on.
-fn apply_plan(hwnd: HWND, frame: WindowStyle, plan: Plan) {
+/// each change so a live switch never leaves both on. False when DWM refused the material (the
+/// backdrop attribute, the popup's frame extension or the accent policy).
+fn apply_plan(hwnd: HWND, frame: WindowStyle, plan: Plan) -> bool {
     let (backdrop, accent, gradient) = match plan.route {
         Route::SystemAcrylic => (DWMSBT_TRANSIENTWINDOW, 0, 0),
         Route::SystemMica => (DWMSBT_MAINWINDOW, 0, 0),
         Route::AccentClear => {
             let (r, g, b) = plan.base;
-            let alpha = material::accent_alpha(current_opacity(hwnd));
+            let alpha = plan.accent;
             (DWMSBT_NONE, 2, u32::from(alpha) << 24 | u32::from(b) << 16 | u32::from(g) << 8 | u32::from(r))
         }
         Route::Solid => (DWMSBT_NONE, 0, 0),
     };
+    let mut applied = true;
     let system = matches!(plan.route, Route::SystemAcrylic | Route::SystemMica);
     // SAFETY: DWM attributes on our own window.
     unsafe {
@@ -362,26 +424,22 @@ fn apply_plan(hwnd: HWND, frame: WindowStyle, plan: Plan) {
             // A system backdrop draws under the whole client only where the frame extends.
             let margin = if system { -1 } else { 0 };
             let m = MARGINS { cxLeftWidth: margin, cxRightWidth: margin, cyTopHeight: margin, cyBottomHeight: margin };
-            let _ = DwmExtendFrameIntoClientArea(hwnd, &m);
+            applied &= DwmExtendFrameIntoClientArea(hwnd, &m).is_ok() || !system;
         }
         if accent == 0 {
-            backdrop::accent(hwnd, 0, 0);
+            let _ = backdrop::accent(hwnd, 0, 0);
         }
-        let _ = DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, (&raw const backdrop).cast(), 4);
+        let set = DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, (&raw const backdrop).cast(), 4);
+        applied &= set.is_ok() || !system;
         if accent != 0 {
-            backdrop::accent(hwnd, accent, gradient);
+            applied &= backdrop::accent(hwnd, accent, gradient);
         }
         if plan.keep_active {
             // Never-activated popups (the taskbar) would otherwise show the inactive colour.
             SendMessageW(hwnd, WM_NCACTIVATE, Some(WPARAM(1)), Some(LPARAM(0)));
         }
     }
-}
-
-fn current_opacity(hwnd: HWND) -> u8 {
-    // SAFETY: the binding lives while its window does; this runs on the window's thread.
-    let raw = unsafe { GetPropW(hwnd, PROPERTY) }.0.cast::<Binding>();
-    if raw.is_null() { 100 } else { unsafe { (*raw).applied.0.opacity } }
+    applied
 }
 
 /// The layer a surface paints first over its backdrop: the tint at the opacity for Acrylic and
@@ -394,7 +452,12 @@ pub fn paint_base(ctx: &ID2D1DeviceContext, part: Part) {
 
 /// The base layer's colour, for surfaces that fill a shape instead of the whole target.
 pub fn base_color(part: Part) -> Option<crate::Color> {
-    let plan = plan(part);
+    plan_base(&plan(part))
+}
+
+/// The base layer of a plan the caller already resolved, so a surface paints its backdrop and
+/// its foreground from one appearance ([`Plan::dark`]).
+pub fn plan_base(plan: &Plan) -> Option<crate::Color> {
     let (r, g, b) = plan.base;
     (plan.alpha > 0.0).then(|| rgba(r, g, b, plan.alpha))
 }
