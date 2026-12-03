@@ -13,7 +13,7 @@ use super::{context, fullscreen, jumplist, menu, popup, settings, trayhost, wind
 use crate::icon_order;
 use super::taskband::{self as band, Taskband};
 use crate::settings::{self as S, Settings};
-use super::thumbs::ThumbFlyout;
+use super::thumbs::{ButtonEvent, ThumbFlyout};
 use crate::jump;
 use crate::right::Hit;
 use super::{task_lookup, tasks};
@@ -62,7 +62,7 @@ mod drag;
 #[path = "bar_tray_drag.rs"]
 mod tray_drag;
 
-const WM_MOUSELEAVE: u32 = 0x02A3;
+pub(super) const WM_MOUSELEAVE: u32 = 0x02A3;
 /// Coalesced repaint after the model changed.
 const WM_APP_DIRTY: u32 = WM_APP + 1;
 /// A WinEvent, forwarded from the hook callback: wParam = hwnd, lParam = event.
@@ -73,6 +73,10 @@ const WM_APP_STATUS: u32 = WM_APP + 3;
 const WM_APP_CLOSE_FLYOUT: u32 = WM_APP + 4;
 const WM_APP_EMBEDDED: u32 = WM_APP + 7;
 const WM_APP_AUDIO_OUTPUT: u32 = WM_APP + 8;
+/// One of the shell's own windows (Start, search) took the foreground.
+const WM_APP_SURFACE: u32 = WM_APP + 9;
+/// Applies the taskband messages that arrived while the bar was busy.
+const WM_APP_TASKBAND: u32 = WM_APP + 11;
 const WM_COPYGLOBALDATA: u32 = 0x0049;
 const TIMER_ANIM: usize = 1;
 const TIMER_CLOCK: usize = 2;
@@ -86,6 +90,8 @@ const TIMER_HIDE: usize = 8;
 const TIMER_PROGRESS: usize = 9;
 const TIMER_REVEAL: usize = 10;
 const TIMER_THUMB_PEEK: usize = 11;
+/// Looks at the foreground again after a foreground event that read null (auto-hide reveal).
+const TIMER_SURFACE: usize = 12;
 const THUMB_PEEK_MS: u32 = 400;
 const REVEAL_CHECK_MS: u32 = 50;
 const HSHELL_RUDEAPPACTIVATED: usize = 0x8004;
@@ -97,6 +103,8 @@ thread_local! {
     static BAR: RefCell<Option<Bar>> = const { RefCell::new(None) };
     static BAR_HWND: Cell<isize> = const { Cell::new(0) };
     static PANICKED: Cell<bool> = const { Cell::new(false) };
+    /// Taskband messages read while the bar was busy, applied once it is free.
+    static TASKBAND: RefCell<crate::taskband::Pending<band::Incoming>> = const { RefCell::new(crate::taskband::Pending::new()) };
 }
 
 enum Effect {
@@ -234,6 +242,7 @@ fn teardown() {
         bar.scene = None;
         drop(bar.work.take());
     }
+    TASKBAND.with(|q| q.borrow_mut().clear());
     BAR_HWND.with(|h| h.set(0));
 }
 
@@ -544,7 +553,7 @@ fn run_effect(e: Effect) {
             let at = with_bar(|b| {
                 b.set_menu_up(true);
                 let (l, _, _, _) = b.row().slot_rect(0);
-                let wr = b.window_rect();
+                let wr = b.shown_rect();
                 (b.hwnd, wr.left + (l * b.scale()).round() as i32, wr.top)
             });
             if let Some((owner, x, y)) = at {
@@ -609,6 +618,10 @@ unsafe extern "system" fn on_winevent(_: HWINEVENTHOOK, event: u32, hwnd: HWND, 
     }
     // The Files frame is in our process and needs the same lifecycle events as other apps.
     if tasks::is_internal(hwnd) {
+        if event == EVENT_SYSTEM_FOREGROUND {
+            // SAFETY: posts to our own window; Start must reveal an auto-hidden bar.
+            let _ = unsafe { PostMessageW(Some(bar), WM_APP_SURFACE, WPARAM(0), LPARAM(0)) };
+        }
         return;
     }
     // SAFETY: posts to our own window; handled in order with the shell hook messages.
@@ -654,6 +667,7 @@ impl Bar {
         self.task_lookup.forget(id);
         self.exes.remove(&id);
         self.win_icons.remove(&id);
+        TASKBAND.with(|q| q.borrow_mut().forget(id));
         let band_changed = self.taskband.forget(id);
         if self.model.remove(id) || band_changed {
             self.dirty();
@@ -861,7 +875,8 @@ impl Bar {
         if a.work_area {
             self.effects.push(Effect::WorkArea);
         }
-        if let Some(c) = a.post {
+        // TaskbarSd off: the far corner no longer shows the desktop.
+        if let Some(c) = a.post.filter(|c| self.settings.show_desktop || !matches!(c, bus::Command::ShowDesktop)) {
             self.effects.push(Effect::Post(c));
         }
         if let Some(t) = a.topmost {
@@ -934,7 +949,7 @@ impl Bar {
         for (i, g) in self.groups.iter().enumerate() {
             let (x_offset, dragged) = self.center_drag.drawing(i + 1);
             let progress = g.wins.iter().find_map(|w| self.taskband.progress.get(w).filter(|p| p.shown()).copied());
-            let overlay = g.wins.iter().rev().find(|w| self.taskband.overlays.contains_key(w)).copied();
+            let overlay = g.wins.iter().rev().find(|w| self.settings.badges && self.taskband.overlays.contains_key(w)).copied();
             slots.push(Slot {
                 progress: progress.map(|p| (p, phase)),
                 overlay,
@@ -942,7 +957,7 @@ impl Bar {
                 pinned: g.pin.is_some(),
                 running: !g.wins.is_empty(),
                 active: self.model.is_active(g),
-                flashing: g.flashing,
+                flashing: g.flashing && self.settings.flashing,
                 hover: self.hover_v[i + 1],
                 press: self.press_v[i + 1],
                 focused: focus == Some(i + 1),
@@ -978,10 +993,16 @@ impl Bar {
         }
     }
 
-    /// A taskband message (`crate::taskband`); None when `msg` is not one.
-    fn on_taskband(&mut self, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
-        let px = (band::OVERLAY * self.scale()).round() as i32;
-        match self.taskband.on_message(msg, wp, lp, px)? {
+    /// Applies the taskband messages read so far, in their order.
+    fn drain_taskband(&mut self) {
+        while let Some(m) = TASKBAND.with(|q| q.borrow_mut().pop()) {
+            self.on_taskband(m);
+        }
+    }
+
+    /// One taskband message (`crate::taskband`), read by `band::read`.
+    fn on_taskband(&mut self, m: band::Incoming) {
+        match self.taskband.apply(m) {
             band::Change::None => {}
             band::Change::Redraw => self.dirty(),
             band::Change::Overlay(h, img) => {
@@ -991,8 +1012,16 @@ impl Bar {
                 self.dirty();
             }
             band::Change::Active(h) => self.set_active(HWND(h as _)),
+            band::Change::ThumbBar(h) => {
+                let bar = self.taskband.thumbbars.get(&h);
+                if let Some(f) = self.thumbs.as_mut()
+                    && !f.set_bar(h, bar, &self.theme)
+                {
+                    let slot = f.slot;
+                    self.open_thumbs(slot);
+                }
+            }
         }
-        Some(LRESULT(0))
     }
 
     /// Auto-hide: starts sliding the bar in or out.
@@ -1051,6 +1080,42 @@ impl Bar {
         }
     }
 
+    /// Auto-hide: Start, search, quick settings or the notification center came to the front, so
+    /// the bar slides in and stays while it is there, as on Windows 11.
+    /// `event` is the window a foreground event named: quick settings can take the foreground
+    /// while `GetForegroundWindow` still reads null, so that window counts too. A null foreground
+    /// gets one more look shortly after.
+    fn surface_reveal(&mut self, event: Option<HWND>) {
+        // SAFETY: a plain query.
+        let current = unsafe { GetForegroundWindow() };
+        let (autohide, shown, cached) = (self.settings.autohide, self.want_shown, self.side.appbars.fullscreen);
+        if !autohide || shown {
+            return;
+        }
+        // Only a foreground event arms the second look, so a lasting null foreground polls once.
+        let from_event = event.is_some();
+        // SAFETY: a visibility read on a window handle (a stale one reads false).
+        let event = event.filter(|h| !h.is_invalid() && unsafe { IsWindowVisible(*h) }.as_bool());
+        let surface = crate::surfaces::surface_window(event, (!current.is_invalid()).then_some(current), tasks::holds_bar);
+        let (fg, holds) = (surface.unwrap_or(current), surface.is_some());
+        if !holds && from_event && current.is_invalid() {
+            log::line(&format!("autohide: foreground reads null (event {:?}), looking again", event.map(|h| h.0)));
+            // SAFETY: a timer on our own window.
+            unsafe { SetTimer(Some(self.hwnd), TIMER_SURFACE, 150, None) };
+        }
+        // Start over a fullscreen app: the cached state is the app's, so read the surface's own.
+        let refresh = || {
+            self.fullscreen_changed(fg);
+            self.side.appbars.fullscreen
+        };
+        if !crate::surfaces::reveal(autohide, shown, holds, cached, refresh) {
+            return;
+        }
+        log::line("autohide: a shell surface holds the bar");
+        self.effects.push(Effect::Topmost(true));
+        self.slide_to(true);
+    }
+
     /// One slide frame; false once it arrived.
     fn slide_step(&mut self) -> bool {
         let dt = self.slide_at.elapsed().as_secs_f32() * 1000.0;
@@ -1068,7 +1133,9 @@ impl Bar {
 
     fn place_slide(&self) {
         let k = if self.want_shown { S::ease_out(self.shown) } else { 1.0 - S::ease_out(1.0 - self.shown) };
-        let top = if self.settings.autohide { S::slide_top(self.monitor.bottom, self.h_px, k) } else { self.monitor.bottom - self.h_px };
+        // Auto-hide just turned off still slides the bar back in.
+        let sliding = self.settings.autohide || self.shown < 1.0;
+        let top = if sliding { S::slide_top(self.monitor.bottom, self.h_px, k) } else { self.monitor.bottom - self.h_px };
         let visibility = if self.settings.autohide && !self.want_shown && self.shown == 0.0 {
             SWP_HIDEWINDOW
         } else {
@@ -1088,7 +1155,7 @@ impl Bar {
         let cursor_read = unsafe { GetCursorPos(&mut pt) }.is_ok();
         // SAFETY: reads the foreground window.
         let fg = unsafe { GetForegroundWindow() };
-        let held_open = self.thumbs.is_some() || self.side.flyout.is_some() || fg == self.hwnd;
+        let held_open = self.thumbs.is_some() || self.side.flyout.is_some() || fg == self.hwnd || tasks::holds_bar(fg);
         let bar = super::appbars::to_rect(self.window_rect());
         if !cursor_read || !S::should_hide(bar, pt.x, pt.y, held_open) {
             // SAFETY: a timer on our own window.
@@ -1107,12 +1174,18 @@ impl Bar {
         let autohide_changed = s.autohide != self.settings.autohide;
         self.settings = s;
         if autohide_changed {
-            self.want_shown = !s.autohide;
-            self.shown = if s.autohide { 0.0 } else { 1.0 };
-            // SAFETY: the new setting starts from a settled position.
+            let switch = S::autohide_switched(s.autohide, self.shown);
+            self.shown = switch.from;
+            self.want_shown = switch.show;
+            self.slide_at = Instant::now();
+            log::line(&format!("autohide: switched {} ({switch:?})", if s.autohide { "on" } else { "off" }));
+            // SAFETY: timers on our own window; the slide runs from where the bar is now.
             unsafe {
                 let _ = KillTimer(Some(self.hwnd), TIMER_HIDE);
                 let _ = KillTimer(Some(self.hwnd), TIMER_SLIDE);
+                if switch.slide {
+                    SetTimer(Some(self.hwnd), TIMER_SLIDE, 8, None);
+                }
             }
             self.sync_reveal_timer();
         }
@@ -1262,10 +1335,17 @@ impl Bar {
                 // SAFETY: recheck even when the last foreground window closes without a successor.
                 self.fullscreen_changed(unsafe { GetForegroundWindow() });
             }
-            HSHELL_WINDOWACTIVATED => self.set_active(h),
+            HSHELL_WINDOWACTIVATED => {
+                self.set_active(h);
+                self.surface_reveal(None);
+            }
             HSHELL_GETMINRECT => return self.min_rect(lp),
+            HSHELL_APPCOMMAND => return self.app_command(lp),
             _ => match code {
-                HSHELL_RUDEAPPACTIVATED => self.set_active(h),
+                HSHELL_RUDEAPPACTIVATED => {
+                    self.set_active(h);
+                    self.surface_reveal(None);
+                }
                 HSHELL_FLASH => {
                     if !self.model.contains(lp.0) {
                         self.refresh(h);
@@ -1279,6 +1359,20 @@ impl Bar {
             },
         }
         LRESULT(0)
+    }
+
+    /// HSHELL_APPCOMMAND: media and volume keys the foreground app left unhandled. TRUE when taken.
+    fn app_command(&mut self, lp: LPARAM) -> LRESULT {
+        use crate::appcommand::{Action, action};
+        let taken = match action(lp.0) {
+            Some(Action::Media(key)) => {
+                super::media_keys::send(key);
+                true
+            }
+            Some(Action::Volume(key)) => self.side.volume_key(key),
+            None => false,
+        };
+        LRESULT(taken as isize)
     }
 
     /// HSHELL_GETMINRECT: the button's screen rect, where the minimize animation lands.
@@ -1317,6 +1411,13 @@ impl Bar {
         // SAFETY: reads our own window's rect.
         let _ = unsafe { GetWindowRect(self.hwnd, &mut wr) };
         wr
+    }
+
+    /// The bar's rect once shown: popups anchor on it, even while the auto-hide slide moves it.
+    fn shown_rect(&self) -> RECT {
+        let wr = self.window_rect();
+        let top = crate::anchor::shown_top(self.monitor.bottom, wr.top, wr.bottom);
+        RECT { top, bottom: top + (wr.bottom - wr.top), ..wr }
     }
 
     /// The icon of a group in Windows' order (`icon_order`): its pin; its AppsFolder entry when
@@ -1447,10 +1548,11 @@ impl Bar {
         let wins: Vec<HWND> = g.wins.iter().map(|h| HWND(*h as _)).collect();
         let k = self.scale();
         let icon = self.group_image(&g, (16.0 * k).round() as i32);
-        let wr = self.window_rect();
+        let wr = self.shown_rect();
         let anchor = wr.left + (row.cx(i) * k).round() as i32;
         let t = Instant::now();
-        match ThumbFlyout::open(i, wins, icon, anchor, wr.top, k, &self.theme) {
+        let bars = g.wins.iter().map(|h| self.taskband.thumbbars.get(h).cloned()).collect();
+        match ThumbFlyout::open(i, wins, bars, icon, anchor, wr.top, k, &self.theme) {
             Ok(f) => {
                 let mut r = RECT::default();
                 // SAFETY: reads the flyout's rect.
@@ -1472,6 +1574,20 @@ impl Bar {
             unsafe {
                 let _ = TrackMouseEvent(&mut tme);
                 let _ = KillTimer(Some(hwnd), TIMER_THUMB_CLOSE);
+            }
+        }
+        match f.button_mouse(msg, x, y, &self.theme) {
+            ButtonEvent::NotMine => {}
+            ButtonEvent::Handled => return,
+            ButtonEvent::Clicked { window, id, dismiss } => {
+                let wp = crate::thumbbar::click_wparam(id);
+                // SAFETY: tells the app its thumbnail button was clicked, as Explorer does; a stale handle only fails.
+                let ok = unsafe { PostMessageW(Some(window), WM_COMMAND, WPARAM(wp), LPARAM(0)) }.is_ok();
+                log::line(&format!("thumbnail button click {:?}: id {id}, WM_COMMAND {wp:#x} posted {ok}, dismiss {dismiss}", window.0));
+                if dismiss {
+                    self.close_thumbs();
+                }
+                return;
             }
         }
         match msg {
@@ -1552,7 +1668,9 @@ impl Bar {
         let id = self.ids.get(g.app_key()).cloned().unwrap_or_else(|| g.app_key().to_owned());
         let exe = g.wins.first().and_then(|h| self.exes.get(h)).cloned().unwrap_or_else(|| g.app_key().to_owned());
         let t = Instant::now();
-        let recent = if g.key.contains('\\') { Vec::new() } else { jumplist::recent(&id, 10) };
+        // Start_TrackDocs off (Settings > Start) also empties the jump lists' recent items.
+        let track_docs = reg_dword(w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"), w!("Start_TrackDocs")).unwrap_or(1) != 0;
+        let recent = if g.key.contains('\\') || !track_docs { Vec::new() } else { jumplist::recent(&id, 10) };
         let app = match pinned {
             Some(pin) if !pin.name.is_empty() => pin.name.clone(),
             _ => jumplist::app_name(&id, &exe),
@@ -1588,7 +1706,7 @@ impl Bar {
             .collect::<Vec<_>>();
         log::line(&format!("jump list {i} {} (app id {id}): {} recent, {} entries in {} ms", g.app_key(), recent.len(), nodes.len(), t.elapsed().as_millis()));
         let k = self.scale();
-        let wr = self.window_rect();
+        let wr = self.shown_rect();
         let x = wr.left + (self.row().cx(i) * k).round() as i32;
         let pin_request = if let Some(pin) = g.pin {
             let pidl = self.pins[pin].source.and_then(|slot| self.native_pins.get(slot))?;
@@ -1824,8 +1942,17 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         return with_bar(|b| b.on_shellhook(wp.0, lp));
     }
     if (crate::taskband::MSG_ACTIVE_ALT..=crate::taskband::MSG_TAB_PROPERTIES).contains(&msg) {
-        if let Some(r) = with_bar(|b| b.on_taskband(msg, wp, lp)).flatten() {
-            return Some(r);
+        // Read now: the sender's shared block and icon copy last only until this returns.
+        // SAFETY: a DPI read on our own window.
+        let px = (band::OVERLAY * unsafe { GetDpiForWindow(hwnd) }.max(96) as f32 / 96.0).round() as i32;
+        if let Some(m) = band::read(msg, wp, lp, px) {
+            TASKBAND.with(|q| q.borrow_mut().push(m.window(), m));
+            if with_bar(|b| b.drain_taskband()).is_none() {
+                log::line(&format!("taskband {msg:#x}: bar busy, applied once free"));
+                // SAFETY: posts to our own window.
+                let _ = unsafe { PostMessageW(Some(hwnd), WM_APP_TASKBAND, WPARAM(0), LPARAM(0)) };
+            }
+            return Some(LRESULT(0));
         }
     }
     match msg {
@@ -1894,7 +2021,7 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                 let wr = b.window_rect();
                 let x = wr.left + (lp.0 & 0xffff) as i16 as i32;
                 if (wr.left..wr.right).contains(&x) && (0..wr.bottom - wr.top).contains(&((lp.0 >> 16) as i16 as i32)) {
-                    b.effects.push(Effect::Context(context::Kind::Taskbar, x, wr.top));
+                    b.effects.push(Effect::Context(context::Kind::Taskbar, x, b.shown_rect().top));
                 }
             }
             let (hw, m, k) = b.ctx();
@@ -1909,6 +2036,10 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             b.dirty_posted = false;
             b.rebuild();
             b.paint();
+            LRESULT(0)
+        }),
+        WM_APP_TASKBAND => with_bar(|b| {
+            b.drain_taskband();
             LRESULT(0)
         }),
         WM_APP_EMBEDDED => with_bar(|b| {
@@ -1930,6 +2061,10 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             b.receive_tasks();
             LRESULT(0)
         }),
+        WM_APP_SURFACE => with_bar(|b| {
+            b.surface_reveal(None);
+            LRESULT(0)
+        }),
         WM_APP_EVENT => with_bar(|b| {
             let h = HWND(wp.0 as _);
             match lp.0 as u32 {
@@ -1937,6 +2072,7 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                     b.set_active(h);
                     // SAFETY: the queued event may describe a window that has already lost focus.
                     b.fullscreen_changed(unsafe { GetForegroundWindow() });
+                    b.surface_reveal(Some(h));
                 }
                 EVENT_OBJECT_LOCATIONCHANGE => {
                     // SAFETY: a queued event can outlive the window's foreground activation.
@@ -2085,6 +2221,11 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                     }
                     b.paint();
                 }
+                TIMER_SURFACE => {
+                    // SAFETY: our own timer.
+                    let _ = unsafe { KillTimer(Some(hwnd), TIMER_SURFACE) };
+                    b.surface_reveal(None);
+                }
                 TIMER_SLIDE => {
                     if !b.slide_step() {
                         // SAFETY: our own timer.
@@ -2219,7 +2360,7 @@ fn popup_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT
                         _ => false,
                     };
                     if !handled && let Some((sx, _)) = b.side.flyout_mouse(msg, x, y, &b.theme) {
-                        let y = b.window_rect().top;
+                        let y = b.shown_rect().top;
                         b.effects.push(Effect::Context(context::Kind::Explorust, sx, y));
                     }
                 }

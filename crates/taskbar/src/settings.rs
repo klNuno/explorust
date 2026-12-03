@@ -1,7 +1,9 @@
-//! The bar's settings as Windows keeps them (read only; explorust never writes them):
+//! The bar's settings as Windows keeps them (the bar only reads them):
 //! `HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced` (TaskbarAl, TaskbarGlomLevel,
-//! MMTaskbarEnabled, MMTaskbarMode, MMTaskbarGlomLevel, TaskbarSmallIcons, IconSizePreference) and
-//! `...\Explorer\StuckRects3` `Settings` (auto-hide at byte 8, the edge at byte 12).
+//! MMTaskbarEnabled, MMTaskbarMode, MMTaskbarGlomLevel, TaskbarSmallIcons, IconSizePreference,
+//! TaskbarBadges, TaskbarFlashing, TaskbarSd) and `...\Explorer\StuckRects3` `Settings`
+//! (auto-hide at byte 8, the edge at byte 12). explorust-settings writes them like Windows'
+//! Settings and broadcasts WM_SETTINGCHANGE "TraySettings"; the bar rereads them then.
 
 use crate::appbar::Rect;
 
@@ -52,6 +54,12 @@ pub struct Settings {
     pub all_displays: bool,
     pub multi_mode: MultiMode,
     pub combine_other: Combine,
+    /// TaskbarBadges (default on): overlay badges on buttons.
+    pub badges: bool,
+    /// TaskbarFlashing (default on): a window asking for attention flashes its button.
+    pub flashing: bool,
+    /// TaskbarSd (default on): the far right corner shows the desktop.
+    pub show_desktop: bool,
 }
 
 /// The raw values, None where Windows has no value (its default applies).
@@ -65,6 +73,9 @@ pub struct Raw {
     pub small_icons: Option<u32>,
     pub icon_size: Option<u32>,
     pub stuck_rects: Option<Vec<u8>>,
+    pub badges: Option<u32>,
+    pub flashing: Option<u32>,
+    pub show_desktop: Option<u32>,
 }
 
 impl Settings {
@@ -81,6 +92,9 @@ impl Settings {
                 _ => MultiMode::All,
             },
             combine_other: Combine::from_dword(r.mm_glom.or(r.glom)),
+            badges: r.badges.unwrap_or(1) != 0,
+            flashing: r.flashing.unwrap_or(1) != 0,
+            show_desktop: r.show_desktop.unwrap_or(1) != 0,
         }
     }
 
@@ -93,6 +107,24 @@ impl Settings {
 /// StuckRects3 `Settings`: byte 8 holds the auto-hide bit (3 with auto-hide, 2 without).
 pub fn autohide_bit(b: &[u8]) -> bool {
     b.get(8).is_some_and(|v| v & 1 != 0)
+}
+
+/// Auto-hide switched while the bar runs: where the bar slides from and to.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Switch {
+    /// Slide position to start from (0 hidden, 1 shown).
+    pub from: f32,
+    /// True when the bar heads to shown.
+    pub show: bool,
+    /// False when the bar is already where it heads.
+    pub slide: bool,
+}
+
+/// Like Windows: turning auto-hide on slides the shown bar out, turning it off slides it back in.
+pub fn autohide_switched(now_on: bool, shown: f32) -> Switch {
+    let from = shown.clamp(0.0, 1.0);
+    let show = !now_on;
+    Switch { from, show, slide: from != if show { 1.0 } else { 0.0 } }
 }
 
 /// Pointer distance from the bottom that wakes a hidden taskbar.
@@ -156,6 +188,10 @@ mod tests {
     fn from_raw() {
         let s = Settings::from_raw(&Raw::default());
         assert!(!s.align_left && !s.autohide && !s.small && !s.all_displays);
+        assert!(s.badges && s.flashing && s.show_desktop);
+        let off = Raw { badges: Some(0), flashing: Some(0), show_desktop: Some(0), ..Default::default() };
+        let off = Settings::from_raw(&off);
+        assert!(!off.badges && !off.flashing && !off.show_desktop);
         assert_eq!(s.combine, Combine::Always);
         let r = Raw { taskbar_al: Some(0), glom: Some(2), mm_enabled: Some(1), mm_mode: Some(2), stuck_rects: Some(vec![0x30, 0, 0, 0, 0xfe, 0xff, 0xff, 0xff, 3]), ..Default::default() };
         let s = Settings::from_raw(&r);
@@ -163,6 +199,14 @@ mod tests {
         assert_eq!(s.combine, Combine::Never);
         assert_eq!(s.combine_other, Combine::Never);
         assert_eq!(s.multi_mode, MultiMode::WhereOpen);
+    }
+
+    #[test]
+    fn autohide_switch_slides_like_windows() {
+        assert_eq!(autohide_switched(true, 1.0), Switch { from: 1.0, show: false, slide: true });
+        assert_eq!(autohide_switched(false, 0.0), Switch { from: 0.0, show: true, slide: true });
+        assert_eq!(autohide_switched(false, 0.4), Switch { from: 0.4, show: true, slide: true });
+        assert_eq!(autohide_switched(false, 1.0), Switch { from: 1.0, show: true, slide: false });
     }
 
     #[test]

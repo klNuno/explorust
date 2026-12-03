@@ -127,6 +127,35 @@ pub fn raw_value(completed: u64, total: u64) -> u32 {
     }
 }
 
+/// Taskband messages read while the bar was busy, in arrival order, each with the window it is
+/// about. A window the bar forgets loses its pending messages, and a torn-down bar leaves none
+/// to the next one.
+pub struct Pending<T> {
+    items: std::collections::VecDeque<(isize, T)>,
+}
+
+impl<T> Pending<T> {
+    pub const fn new() -> Self {
+        Self { items: std::collections::VecDeque::new() }
+    }
+
+    pub fn push(&mut self, window: isize, m: T) {
+        self.items.push_back((window, m));
+    }
+
+    pub fn pop(&mut self) -> Option<T> {
+        self.items.pop_front().map(|(_, m)| m)
+    }
+
+    pub fn forget(&mut self, window: isize) {
+        self.items.retain(|(w, _)| *w != window);
+    }
+
+    pub fn clear(&mut self) {
+        self.items.clear();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -161,5 +190,19 @@ mod tests {
     fn strings() {
         assert_eq!(wide_string(&[0x48, 0x69, 0, 0x41]), "Hi");
         assert_eq!(wide_string(&[0x48]), "H");
+    }
+
+    #[test]
+    fn a_forgotten_window_loses_its_pending_messages_and_teardown_leaves_none() {
+        let mut q = Pending::new();
+        q.push(7, "tooltip 7");
+        q.push(8, "progress 8");
+        q.push(7, "overlay 7");
+        q.forget(7);
+        assert_eq!(q.pop(), Some("progress 8"), "a removed window's tooltip came back");
+        assert_eq!(q.pop(), None);
+        q.push(9, "tooltip 9");
+        q.clear();
+        assert_eq!(q.pop(), None, "a new bar applied the old bar's message");
     }
 }

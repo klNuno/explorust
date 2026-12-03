@@ -1,4 +1,5 @@
 use super::*;
+use settings::options::{self, Kind};
 
 impl Window {
     fn point(&self, lp: LPARAM) -> (f32, f32) {
@@ -31,7 +32,37 @@ impl Window {
                 self.model.page = page;
                 self.model.scroll = 0.0;
                 self.model.dropdown = None;
+                self.model.menu = None;
             }
+            Action::Option(id) => {
+                let item = view::shell::item(id)?;
+                let raw = self.model.values.get(id as usize).copied().flatten();
+                match item.kind {
+                    Kind::Toggle => {
+                        self.model.menu = None;
+                        self.set_option(id, options::flipped(raw, item.default));
+                        return None;
+                    }
+                    Kind::Choices(list) => {
+                        self.model.menu = if self.model.menu == Some(id) { None } else { Some(id) };
+                        if self.model.menu.is_some() {
+                            let i = options::choice_index(list, raw, item.default);
+                            self.model.focused = Some(Action::Pick(id, i as u8));
+                        }
+                    }
+                }
+            }
+            Action::Pick(id, i) => {
+                self.model.menu = None;
+                self.model.focused = Some(Action::Option(id));
+                if let Some(Kind::Choices(list)) = view::shell::item(id).map(|item| item.kind) {
+                    if let Some(c) = list.get(i as usize) {
+                        self.set_option(id, c.0);
+                        return None;
+                    }
+                }
+            }
+            Action::Info(_) => {}
             Action::Choose(part) => {
                 self.model.dropdown = if self.model.dropdown == Some(part) {
                     None
@@ -81,21 +112,23 @@ impl Window {
     }
 
     fn scroll(&mut self, delta: f32) {
-        if self.model.page != Page::Appearance {
+        if !view::scrolls(self.model.page) {
             return;
         }
         self.model.dropdown = None;
-        self.model.scroll = (self.model.scroll + delta).clamp(0.0, view::max_scroll(self.height()));
+        self.model.menu = None;
+        self.model.scroll = (self.model.scroll + delta).clamp(0.0, view::max_scroll(self.model.page, self.height()));
         self.redraw();
     }
 
     fn tab(&mut self, back: bool) {
-        let popup = self.model.dropdown.is_some();
+        let popup = self.model.dropdown.is_some() || self.model.menu.is_some();
         let controls: Vec<Hit> = self
             .hits
             .iter()
             .copied()
-            .filter(|h| popup == matches!(h.action, Action::Material(_)))
+            .filter(|h| !matches!(h.action, Action::Info(_)))
+            .filter(|h| popup == matches!(h.action, Action::Material(_) | Action::Pick(..)))
             .collect();
         if controls.is_empty() {
             return;
@@ -131,8 +164,12 @@ impl Window {
             if let Some(part) = self.model.dropdown.take() {
                 self.model.focused = Some(Action::Choose(part));
             }
+            if let Some(id) = self.model.menu.take() {
+                self.model.focused = Some(Action::Option(id));
+            }
             self.redraw();
-        } else if key == VK_TAB || (self.model.dropdown.is_some() && matches!(key, VK_DOWN | VK_UP))
+        } else if key == VK_TAB
+            || ((self.model.dropdown.is_some() || self.model.menu.is_some()) && matches!(key, VK_DOWN | VK_UP))
         {
             let back =
                 key == VK_UP || (key == VK_TAB && unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0);
@@ -245,12 +282,16 @@ pub(super) unsafe extern "system" fn window_proc(
                 let capture = with(|ui| {
                     let (x, y) = ui.point(lp);
                     let hit = ui.hit(x, y);
-                    if ui.model.dropdown.is_some()
+                    if (ui.model.dropdown.is_some() || ui.model.menu.is_some())
                         && !hit.is_some_and(|h| {
-                            matches!(h.action, Action::Material(_) | Action::Choose(_))
+                            matches!(
+                                h.action,
+                                Action::Material(_) | Action::Choose(_) | Action::Pick(..) | Action::Option(_)
+                            )
                         })
                     {
                         ui.model.dropdown = None;
+                        ui.model.menu = None;
                         ui.redraw();
                         return false;
                     }
@@ -300,6 +341,9 @@ pub(super) unsafe extern "system" fn window_proc(
             }
             WM_KEYDOWN => {
                 launch(with(|ui| ui.key(VIRTUAL_KEY(wp.0 as u16))).flatten());
+            }
+            WM_SETTINGCHANGE | WM_ACTIVATEAPP => {
+                with(Window::reload_values);
             }
             WM_TIMER if wp.0 == TIMER_SAVE => {
                 with(Window::flush_opacity);

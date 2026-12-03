@@ -29,6 +29,8 @@ static STATE: Mutex<(isize, isize)> = Mutex::new((0, 0));
 /// Installed, a helper that is missing or refused by Windows is a problem: the in-process hook
 /// would quietly lose the keys over elevated windows.
 pub fn start() {
+    // Shortcut keys of .lnk files launch apps, so they live here, never in the UI access helper.
+    keys::shortcut_host::spawn(log::line);
     match installed_dir() {
         Some(dir) => {
             let exe = dir.join(EXE);

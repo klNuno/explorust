@@ -73,7 +73,7 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
 }
 
 pub(crate) fn run(command: bus::Command, window: isize) {
-    use bus::Command::{Activate, Minimize, Restore};
+    use bus::Command::{Activate, Minimize, Restore, WinA};
     let h = HWND(window as _);
     match command {
         Activate => {
@@ -105,6 +105,7 @@ pub(crate) fn run(command: bus::Command, window: isize) {
                 "{action} {:?} ({}) for show desktop: {ok}", title(h), class(h)
             ));
         }
+        WinA => crate::hook::send_win_a(),
         _ => {}
     }
 }

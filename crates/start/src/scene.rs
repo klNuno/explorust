@@ -292,6 +292,20 @@ impl Start {
         self.dirty = true;
     }
 
+    /// Drops the file rows of Recommended when `Start_TrackDocs` is off (`tracked` false).
+    pub fn gate_files(&mut self, tracked: bool) -> bool {
+        if !crate::recommendations::gate_files(&mut self.recs, tracked, |r| matches!(r.kind, RecKind::File(_))) {
+            return false;
+        }
+        for hit in [&mut self.focus, &mut self.hover] {
+            if matches!(*hit, Hit::Rec(_)) {
+                *hit = Hit::None;
+            }
+        }
+        self.dirty = true;
+        true
+    }
+
     /// Indices into `apps` of the pins whose app is installed, in pin order.
     pub fn pinned(&self) -> Vec<usize> {
         self.pins

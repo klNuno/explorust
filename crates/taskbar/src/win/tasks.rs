@@ -41,6 +41,23 @@ fn pid_of(hwnd: HWND) -> u32 {
     pid
 }
 
+/// True when `hwnd` is a shell surface that keeps an auto-hidden bar shown (`crate::surfaces`).
+pub fn holds_bar(hwnd: HWND) -> bool {
+    if hwnd.is_invalid() {
+        return false;
+    }
+    let class = class_name(hwnd);
+    // Only a CoreWindow needs its process name, read through a process handle.
+    let exe = if class == "Windows.UI.Core.CoreWindow" {
+        let pid = pid_of(hwnd);
+        let path = (pid != 0).then(|| shelldata::items::process_path(pid)).flatten().unwrap_or_default();
+        path.rsplit(['\\', '/']).next().unwrap_or("").to_string()
+    } else {
+        String::new()
+    };
+    crate::surfaces::holds_bar(&class, &exe)
+}
+
 pub fn is_internal(hwnd: HWND) -> bool {
     let shell_pid = std::process::id();
     pid_of(hwnd) == shell_pid && task_windows::classify(&class_name(hwnd), shell_pid, shell_pid).is_none()

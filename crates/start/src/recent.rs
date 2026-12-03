@@ -11,7 +11,8 @@ use windows::Win32::UI::Shell::{
     FOLDERID_Recent, IShellItemImageFactory, IShellLinkW, KF_FLAG_DEFAULT, SHCreateItemFromParsingName,
     SHGetKnownFolderPath, ShellLink,
 };
-use windows_core::{HSTRING, Interface, PCWSTR};
+use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+use windows_core::{HSTRING, Interface, PCWSTR, w};
 
 pub struct Recent {
     pub name: String,
@@ -22,7 +23,30 @@ pub struct Recent {
     pub when: i64,
 }
 
+/// Settings > Start "Show recommended files..." (`Start_TrackDocs`, on when missing): read at every
+/// load, before Start draws its cached rows, and on WM_SETTINGCHANGE.
+pub fn tracked() -> bool {
+    let mut v = 1u32;
+    let mut len = 4u32;
+    // SAFETY: reads one DWORD into a local.
+    let read = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"),
+            w!("Start_TrackDocs"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut v as *mut u32 as _),
+            Some(&mut len),
+        )
+    };
+    read.is_err() || v != 0
+}
+
 pub fn load(icon_px: i32, max: usize, dismissed: &Dismissals) -> Vec<Recent> {
+    if !tracked() {
+        return Vec::new();
+    }
     // SAFETY: known folder lookup, the string freed by take_pwstr.
     let dir = match unsafe { SHGetKnownFolderPath(&FOLDERID_Recent, KF_FLAG_DEFAULT, None) } {
         Ok(p) => PathBuf::from(take_pwstr(p)),

@@ -1,4 +1,4 @@
-//! Reads the bar's settings from Windows' own registry values (never writes them).
+//! Reads the bar's settings from Windows' own registry values (the bar never writes them).
 
 use super::log;
 use crate::settings::{Raw, Settings};
@@ -37,6 +37,9 @@ pub fn read() -> Settings {
         mm_glom: dword(ADVANCED, w!("MMTaskbarGlomLevel")),
         small_icons: dword(ADVANCED, w!("TaskbarSmallIcons")),
         icon_size: dword(ADVANCED, w!("IconSizePreference")),
+        badges: dword(ADVANCED, w!("TaskbarBadges")),
+        flashing: dword(ADVANCED, w!("TaskbarFlashing")),
+        show_desktop: dword(ADVANCED, w!("TaskbarSd")),
         stuck_rects: binary(w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\StuckRects3"), w!("Settings")),
     };
     let s = Settings::from_raw(&raw);

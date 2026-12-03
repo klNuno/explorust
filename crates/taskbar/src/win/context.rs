@@ -37,7 +37,7 @@ type Entry = (&'static str, &'static str, Action, char);
 
 const TASKBAR: &[Entry] = &[
     ("Task Manager", "Gestionnaire des tâches", Open("taskmgr.exe"), '\u{E9D9}'),
-    ("Taskbar settings", "Paramètres de la barre des tâches", Open("ms-settings:taskbar"), '\u{E713}'),
+    ("Taskbar settings", "Paramètres de la barre des tâches", Settings, '\u{E713}'),
 ];
 const CLOCK: &[Entry] = &[
     ("Adjust date and time", "Ajuster la date et l’heure", Open("ms-settings:dateandtime"), '\u{E823}'),
@@ -97,8 +97,10 @@ pub fn show(owner: HWND, x: i32, y: i32, kind: Kind) {
             }
         }
         Settings => {
-            if let Some(path) = installed("explorust-settings.exe") {
-                actions::launch(Launch::Path(path));
+            // Windows' own Taskbar page talks to explorer.exe: explorust's settings open on theirs.
+            match installed("explorust-settings.exe") {
+                Some(path) => actions::launch(Launch::Path(path)),
+                None => actions::launch(Launch::Path("ms-settings:taskbar".into())),
             }
         }
         Separator => {}
