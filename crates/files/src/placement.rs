@@ -29,6 +29,45 @@ pub fn centered(work: Rect, size: (i32, i32)) -> Rect {
     Rect { left, top, right: left + width, bottom: top + height }
 }
 
+/// How a Files window is placed when it is shown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Placement {
+    /// A torn-off tab: created at the point it was dropped at, and kept there.
+    At(i32, i32),
+    /// A new window: centered on the work area of the monitor that was current when it was asked
+    /// for (its handle, captured with the request before the folder resolves).
+    Center(Option<isize>),
+    /// A window the shell's restart reopens: the cascade of the restored set, so several restored
+    /// windows never cover one another.
+    Restored,
+}
+
+impl Placement {
+    /// The point the hidden window is created at, `cascade` being the next cascade step.
+    pub fn origin(self, cascade: (i32, i32)) -> (i32, i32) {
+        match self {
+            Self::At(x, y) => (x, y),
+            _ => cascade,
+        }
+    }
+
+    /// The launch monitor to center on when the window is shown, or None to keep its origin.
+    pub fn center_on(self) -> Option<Option<isize>> {
+        match self {
+            Self::At(..) => None,
+            Self::Center(monitor) => Some(monitor),
+            Self::Restored => None,
+        }
+    }
+}
+
+/// The work area a new window centers on: its launch monitor's, read when the window is shown
+/// (a taskbar may have moved meanwhile), while that monitor still exists; else the monitor
+/// Windows would pick `now`.
+pub fn launch_work_area<M>(launch: Option<M>, work_of: impl Fn(&M) -> Option<Rect>, now: impl FnOnce() -> M) -> Option<Rect> {
+    launch.as_ref().and_then(&work_of).or_else(|| work_of(&now()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -55,5 +94,31 @@ mod tests {
         assert_eq!(r, Rect { left: 0, top: 68, right: 1024, bottom: 748 });
         let tiny = Rect { left: 100, top: 0, right: 900, bottom: 500 };
         assert_eq!(centered(tiny, (1100, 680)), tiny);
+    }
+
+    #[test]
+    fn restored_windows_keep_their_cascade_and_never_stack() {
+        let a = Placement::Restored.origin((60, 30));
+        let b = Placement::Restored.origin((88, 58));
+        assert_ne!(a, b);
+        assert_eq!(Placement::Restored.center_on(), None, "a restored window was recentered over the others");
+        assert_eq!(Placement::At(500, 400).origin((60, 30)), (500, 400));
+        assert_eq!(Placement::At(500, 400).center_on(), None);
+        assert_eq!(Placement::Center(Some(7)).center_on(), Some(Some(7)));
+    }
+
+    #[test]
+    fn a_new_window_centers_on_the_monitor_it_was_asked_from() {
+        let second = Rect { left: 1920, top: 0, right: 4480, bottom: 1392 };
+        let work = |m: &u8| match m {
+            1 => Some(PRIMARY),
+            2 => Some(second),
+            _ => None,
+        };
+        // Asked from the primary, focus moved to the second monitor while the folder resolved.
+        assert_eq!(launch_work_area(Some(1u8), work, || 2), Some(PRIMARY), "the window followed the focus");
+        // The launch monitor was unplugged meanwhile: Windows' pick now.
+        assert_eq!(launch_work_area(Some(9u8), work, || 2), Some(second));
+        assert_eq!(launch_work_area(None, work, || 1), Some(PRIMARY));
     }
 }

@@ -25,6 +25,7 @@ mod view_state;
 mod views;
 
 use crate::handover;
+use crate::placement::Placement;
 use std::cell::RefCell;
 use std::sync::{Arc, Mutex, Weak};
 use views::{Destination, Open, Windows};
@@ -64,7 +65,7 @@ pub fn reopen_folders(folders: Vec<String>) {
     let windows = RUNNING.lock().unwrap().upgrade();
     if let Some(windows) = windows {
         for path in folders {
-            windows.open(Open { destination: Destination::Path(path, false), position: None, requested: Instant::now(), queued_ms: 0 });
+            windows.open(Open { destination: Destination::Path(path, false), placement: Placement::Restored, requested: Instant::now(), queued_ms: 0 });
         }
     }
 }
@@ -86,7 +87,8 @@ pub fn ui_language() -> String {
 fn request_open(destination: Destination, requested: Instant, queued_ms: u32) {
     VIEWS.with(|views| {
         if let Some(views) = views.borrow().as_ref() {
-            views.open(Open { destination, position: None, requested, queued_ms });
+            // The monitor is read now: resolving a slow folder must not follow a later focus change.
+            views.open(Open { destination, placement: Placement::Center(Some(place::launch_monitor())), requested, queued_ms });
         }
     });
 }

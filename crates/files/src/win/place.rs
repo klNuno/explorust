@@ -1,5 +1,5 @@
-//! Moves a new Files window to the center of the work area of the monitor Windows would pick
-//! for it: the foreground window's, else the cursor's.
+//! Moves a new Files window to the center of the work area of the monitor Windows picks for it:
+//! the foreground window's, else the cursor's, read when the window is asked for.
 
 use crate::placement::{self, Rect};
 use windows::Win32::Foundation::{HWND, POINT, RECT};
@@ -13,6 +13,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 fn rect(r: RECT) -> Rect {
     Rect { left: r.left, top: r.top, right: r.right, bottom: r.bottom }
+}
+
+/// The monitor a window asked for now opens on, as a handle value carried with the request.
+pub fn launch_monitor() -> isize {
+    target_monitor(HWND::default()).0 as isize
 }
 
 fn target_monitor(hwnd: HWND) -> HMONITOR {
@@ -40,10 +45,12 @@ fn window_rect(hwnd: HWND) -> Option<Rect> {
     unsafe { GetWindowRect(hwnd, &mut r) }.ok().map(|()| rect(r))
 }
 
-/// Centers `hwnd`, still hidden, at its current size. A move to a monitor of another scale makes
-/// Windows resize it (WM_DPICHANGED), so the second pass centers the resized window.
-pub fn center(hwnd: HWND) -> Option<Rect> {
-    let work = work_area(target_monitor(hwnd))?;
+/// Centers `hwnd`, still hidden, at its current size on the work area of `launch` (the monitor
+/// of the request), or of the monitor Windows picks now when there is none or it is gone. A move
+/// to a monitor of another scale makes Windows resize it (WM_DPICHANGED), so the second pass
+/// centers the resized window.
+pub fn center(hwnd: HWND, launch: Option<isize>) -> Option<Rect> {
+    let work = placement::launch_work_area(launch, |&m| work_area(HMONITOR(m as _)), || target_monitor(hwnd).0 as isize)?;
     let mut placed = None;
     for _ in 0..2 {
         let now = window_rect(hwnd)?;
