@@ -34,6 +34,8 @@ pub mod theme;
 pub mod thumbbar;
 pub mod thumbs;
 pub mod tray;
+pub mod deferred;
+pub mod flyout_cells;
 pub mod tray_commit;
 pub mod tray_drag_flyout;
 pub mod tray_drop;

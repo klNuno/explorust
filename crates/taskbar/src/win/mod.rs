@@ -21,6 +21,7 @@ mod pin_order;
 mod popup;
 mod scene;
 mod side;
+mod sources;
 mod status;
 mod settings;
 mod taskband;

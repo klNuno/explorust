@@ -6,7 +6,7 @@
 //! - posted messages that carry only values wait in `Kept` and are replayed once the holder returns;
 //! - what can be neither answered nor kept is counted for the log (`Dropped`).
 
-use std::cell::{RefCell, RefMut};
+use std::cell::{Cell, RefCell, RefMut};
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
@@ -131,8 +131,16 @@ pub fn answer<S, A: Merge, R>(side: &Shared<S>, later: &Later<A>, f: impl FnOnce
     Ok((r, later.add(asks)))
 }
 
+/// Refreshes side state from a source whose read can wait (status and audio COM calls, which
+/// dispatch incoming sent messages): the read runs with the side free, so a tray call nested in
+/// it is answered, then `store` takes the value in one statement. `store`'s result is returned.
+pub fn refresh<S, V, R>(side: &Shared<S>, read: impl FnOnce() -> V, store: impl FnOnce(&mut S, V) -> R) -> R {
+    let v = read();
+    store(&mut side.get(), v)
+}
+
 /// Posted messages kept while the bar was lent, replayed in order once it is free.
-pub struct Kept<M>(RefCell<VecDeque<M>>);
+pub struct Kept<M>(RefCell<VecDeque<M>>, Cell<bool>);
 
 impl<M> Default for Kept<M> {
     fn default() -> Self {
@@ -140,9 +148,33 @@ impl<M> Default for Kept<M> {
     }
 }
 
+/// Ends a drain, also when its handler unwinds.
+struct Draining<'a>(&'a Cell<bool>);
+
+impl Drop for Draining<'_> {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
+}
+
 impl<M> Kept<M> {
     pub const fn new() -> Self {
-        Self(RefCell::new(VecDeque::new()))
+        Self(RefCell::new(VecDeque::new()), Cell::new(false))
+    }
+
+    /// Hands the kept messages to `handle` in order while `free()`: one active drainer per
+    /// thread. A handler that drains again (the bar's own `with_bar` does after each message)
+    /// returns at once, and the outer loop takes what it kept, so a backlog costs no stack.
+    pub fn drain(&self, free: impl Fn() -> bool, mut handle: impl FnMut(M)) {
+        if self.1.replace(true) {
+            return;
+        }
+        let _end = Draining(&self.1);
+        while free()
+            && let Some(m) = self.next()
+        {
+            handle(m);
+        }
     }
 
     pub fn keep(&self, m: M) {
@@ -282,6 +314,60 @@ mod tests {
             }
         }
         assert_eq!(seen, [1, 2, 3, 4]);
+        assert!(kept.is_empty());
+    }
+
+    #[test]
+    fn a_tray_add_nested_in_a_status_read_is_answered() {
+        // WM_APP_STATUS: the bar is lent, the status read waits on COM, which dispatches a NIM_ADD.
+        let (bar, side) = thread();
+        let later = Later::new();
+        let (nested, changed) = bar
+            .with(|b| {
+                let mut nested = None;
+                let changed = refresh(&b.side, || {
+                    nested = Some(add(&side, &later, 100));
+                    7u32
+                }, |s, v| {
+                    let changed = s.icons.len() as u32 != v;
+                    s.icons.push(v);
+                    changed
+                });
+                (nested, changed)
+            })
+            .unwrap();
+        assert_eq!(nested, Some(Ok((1, true))), "the nested NIM_ADD is answered TRUE");
+        assert!(changed);
+        assert_eq!(side.get().icons, [100, 7]);
+    }
+
+    /// The bar's replay: each kept message runs through `with_bar`, which drains again after it.
+    fn replay(kept: &Kept<u32>, depth: &Cell<u32>, max: &Cell<u32>, seen: &RefCell<Vec<u32>>) {
+        kept.drain(|| true, |m| {
+            depth.set(depth.get() + 1);
+            max.set(max.get().max(depth.get()));
+            seen.borrow_mut().push(m);
+            if m == 3 {
+                kept.keep(100_000);
+            }
+            replay(kept, depth, max, seen);
+            depth.set(depth.get() - 1);
+        });
+    }
+
+    #[test]
+    fn a_large_backlog_is_replayed_by_one_drainer_without_recursion() {
+        let kept = Kept::new();
+        for m in 0..50_000 {
+            kept.keep(m);
+        }
+        let (depth, max, seen) = (Cell::new(0), Cell::new(0), RefCell::new(Vec::new()));
+        replay(&kept, &depth, &max, &seen);
+        assert_eq!(max.get(), 1, "one handler on the stack at a time");
+        let seen = seen.into_inner();
+        assert_eq!(seen.len(), 50_001);
+        assert_eq!(seen[..4], [0, 1, 2, 3]);
+        assert_eq!(*seen.last().unwrap(), 100_000, "kept during the replay, replayed last");
         assert!(kept.is_empty());
     }
 

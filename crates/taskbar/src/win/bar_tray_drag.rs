@@ -319,7 +319,7 @@ impl Bar {
         let (x, y) = drag::point(lp);
         let side = self.side();
         let f = side.flyout.as_ref().filter(|f| f.popup.hwnd == hwnd)?;
-        f.icons.get(f.hit(x, y)?).copied().filter(|&i| side.tray.tray.icons.get(i).is_some())
+        f.icons.get(&side.tray.tray.icons, f.hit(x, y)?)
     }
 
     fn tray_registration(&self, key: Registration) -> Option<usize> {

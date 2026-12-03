@@ -6,9 +6,10 @@
 use super::appbars::{AppBarHost, to_rect};
 use super::{context, fullscreen, log, menu, tips};
 use super::popup::{self, Flyout, Popup};
-use super::status::{Status, Watch};
+use super::status::Status;
 use super::trayhost::{self, TrayHost};
 use crate::appbar::Rect;
+use crate::flyout_cells::Cells;
 use crate::right::{Hit, Layout, Quick, Tip};
 use crate::theme::Theme;
 use crate::tray_rect;
@@ -72,8 +73,7 @@ impl Place {
 pub struct Side {
     pub tray: TrayHost,
     pub appbars: AppBarHost,
-    watch: Option<Watch>,
-    wheel: crate::volume::Wheel,
+    /// The last status the bar read (`sources`): the glyphs and their tip.
     pub status: Status,
     pub layout: Layout,
     /// Bar width, clock right edge and clock width of the last layout, in DIPs.
@@ -82,6 +82,9 @@ pub struct Side {
     pub pressed: Option<Hit>,
     pub flyout: Option<Flyout>,
     flyout_closed: Option<Instant>,
+    /// The open flyout's generation, which a deferred close names (`deferred::closes`).
+    flyout_gen: u32,
+    generations: crate::deferred::Generations,
     tip: Option<Popup>,
     tip_hover: Option<Tip>,
     /// The tray icon told NIN_POPUPOPEN, to tell it NIN_POPUPCLOSE.
@@ -121,9 +124,7 @@ impl Ctx<'_> {
 }
 
 impl Side {
-    pub fn new(hwnd: HWND, status_msg: u32, output_msg: u32) -> Side {
-        let watch = Watch::new(hwnd, status_msg, output_msg);
-        let status = watch.read();
+    pub fn new(hwnd: HWND, status: Status) -> Side {
         log::line(&format!("status: {status:?}"));
         let mut tray = TrayHost::new();
         let logo = context::Logo::new(hwnd);
@@ -136,8 +137,6 @@ impl Side {
         Side {
             tray,
             appbars: AppBarHost::new(),
-            watch: Some(watch),
-            wheel: Default::default(),
             status,
             layout: Layout::new(1280.0, 1261.0, 60.0, 0, false, 2),
             metrics: (1280.0, 1261.0, 60.0),
@@ -145,6 +144,8 @@ impl Side {
             pressed: None,
             flyout: None,
             flyout_closed: None,
+            flyout_gen: 0,
+            generations: Default::default(),
             tip: None,
             tip_hover: None,
             popup_open: None,
@@ -154,35 +155,14 @@ impl Side {
         }
     }
 
-    pub fn refresh_status(&mut self) -> bool {
-        let Some(w) = &self.watch else { return false };
-        let s = w.read();
+    /// Takes a status the bar read with the side free (`lent::refresh`); true when it changed.
+    pub fn set_status(&mut self, s: Status) -> bool {
         let changed = s != self.status;
         if changed {
             log::line(&format!("status: {s:?}"));
             self.status = s;
         }
         changed
-    }
-
-    pub fn output_changed(&mut self) {
-        self.wheel = Default::default();
-        if let Some(audio) = self.watch.as_mut().and_then(|watch| watch.audio.as_mut()) {
-            audio.rebind();
-        }
-    }
-
-    pub fn volume_wheel(&mut self, delta: i16) {
-        let steps = self.wheel.push(delta);
-        if steps != 0 && let Some(audio) = self.watch.as_ref().and_then(|watch| watch.audio.as_ref()) {
-            audio.step(steps);
-        }
-    }
-
-    /// A volume key the foreground app left to the shell. False with no audio watch.
-    pub fn volume_key(&self, key: crate::appcommand::Volume) -> bool {
-        let audio = self.watch.as_ref().and_then(|watch| watch.audio.as_ref());
-        audio.inspect(|audio| audio.key(key)).is_some()
     }
 
     pub fn refresh_status_tip(&mut self, cx: &Ctx) {
@@ -280,7 +260,8 @@ impl Side {
         // The icons may have changed since the last paint: lay them out now, without painting.
         let layout = self.fresh_layout();
         let promoted = self.tray.visible().iter().position(|&v| v == i).and_then(|slot| layout.icons.get(slot).copied()).map(on_bar);
-        let cell = self.flyout.as_ref().and_then(|f| f.icons.iter().position(|&v| v == i).map(|c| f.cell_rect(c)));
+        // The cell painted now, which a redraw deferred past a removal has not closed up yet.
+        let cell = self.flyout.as_ref().and_then(|f| f.icons.position(&self.tray.tray.icons, i).map(|c| f.cell_rect(c)));
         let chevron = layout.chevron.map(on_bar);
         let icon = &self.tray.tray.icons[i];
         let key = AnswerKey::icon(icon.guid, icon.hwnd, icon.uid, q.corner);
@@ -495,11 +476,13 @@ impl Side {
         let icons = self.tray.overflow();
         let x = self.layout.chevron.map_or(self.layout.left() - crate::right::TRAY_SLOT / 2.0, |(a, b)| (a + b) / 2.0);
         let anchor = cx.screen_x(x);
-        self.flyout = Flyout::open(icons.clone(), room, anchor, cx.popup_top(), cx.scale, cx.theme);
+        let cells = Cells::of(&self.tray.tray.icons, &icons);
+        self.flyout = Flyout::open(cells, room, anchor, cx.popup_top(), cx.scale, cx.theme);
         let Some(f) = self.flyout.as_mut() else {
             log::line("flyout: not created");
             return None;
         };
+        self.flyout_gen = self.generations.next();
         let hicons: Vec<isize> = icons.iter().map(|&i| self.tray.tray.icons[i].hicon).collect();
         let px = f.icon_px();
         for h in &hicons {
@@ -522,17 +505,21 @@ impl Side {
     pub fn preview_flyout(&mut self, drag: Option<(usize, crate::tray_drop::Drop)>, theme: &Theme) {
         use crate::tray_drop::{Area, flyout_preview};
         let Some(f) = self.flyout.as_mut() else { return };
+        let all = &self.tray.tray.icons;
+        // The icons still registered, in their painted order: a removed one's cell closes up here.
+        let live = f.icons.live(all);
         let cells = match drag {
             // A bar icon needs a free cell to show in the flyout.
-            Some((item, to)) if to.area == Area::Overflow && !f.icons.contains(&item) && f.room == 0 => f.icons.clone(),
-            Some((item, to)) => flyout_preview(&f.icons, item, to),
-            None => f.icons.clone(),
+            Some((item, to)) if to.area == Area::Overflow && !live.contains(&item) && f.room == 0 => live,
+            Some((item, to)) => flyout_preview(&live, item, to),
+            None => live,
         };
         let hover = drag.filter(|(_, to)| to.area == Area::Overflow).map(|(_, to)| to.slot).filter(|&slot| slot < cells.len());
-        if f.preview == (drag.is_some(), cells.clone()) && f.hover == hover {
+        let painted = Cells::of(all, &cells);
+        if f.preview == (drag.is_some(), painted.clone()) && f.hover == hover {
             return;
         }
-        f.preview = (drag.is_some(), cells.clone());
+        f.preview = (drag.is_some(), painted);
         f.hover = hover;
         let hicons: Vec<isize> = cells.iter().map(|&i| self.tray.tray.icons[i].hicon).collect();
         let px = f.icon_px();
@@ -559,7 +546,7 @@ impl Side {
             self.flyout = None;
             return;
         }
-        f.icons = icons.clone();
+        f.icons = Cells::of(&self.tray.tray.icons, &icons);
         let hicons: Vec<isize> = icons.iter().map(|&i| self.tray.tray.icons[i].hicon).collect();
         let px = f.icon_px();
         for h in &hicons {
@@ -574,6 +561,20 @@ impl Side {
         self.flyout.as_ref().is_some_and(|f| f.popup.hwnd == h)
     }
 
+    /// The generation of the open flyout when `h` is its window.
+    pub fn flyout_generation(&self, h: HWND) -> Option<u32> {
+        self.is_flyout(h).then_some(self.flyout_gen)
+    }
+
+    /// A deferred close of flyout generation `asked`: a flyout opened since stays.
+    pub fn close_flyout_of(&mut self, asked: u32) {
+        if crate::deferred::closes(self.flyout.is_some().then_some(self.flyout_gen), asked) {
+            self.close_flyout();
+        } else if self.flyout.is_some() {
+            log::line(&format!("flyout close for generation {asked} skipped: generation {} is open", self.flyout_gen));
+        }
+    }
+
     pub fn close_flyout(&mut self) {
         if self.flyout.take().is_some() {
             self.flyout_closed = Some(Instant::now());
@@ -585,11 +586,13 @@ impl Side {
     pub fn flyout_mouse(&mut self, msg: u32, x: i32, y: i32, theme: &Theme) -> Option<(i32, i32)> {
         use windows::Win32::UI::WindowsAndMessaging::{WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP};
         let f = self.flyout.as_mut()?;
+        let all = &self.tray.tray.icons;
+        // A removed icon's cell stays painted empty until the deferred redraw.
+        let painted = |f: &Flyout| -> Vec<isize> { f.icons.resolved(all).iter().map(|i| i.map_or(0, |i| all[i].hicon)).collect() };
         let cell = f.hit(x, y);
-        let Some(i) = cell.and_then(|c| f.icons.get(c).copied()) else {
+        let Some(i) = cell.and_then(|c| f.icons.get(all, c)) else {
             if f.hover.take().is_some() {
-                let h: Vec<isize> = f.icons.iter().map(|&i| self.tray.tray.icons[i].hicon).collect();
-                f.draw(theme, &h);
+                f.draw(theme, &painted(f));
             }
             return None;
         };
@@ -599,8 +602,7 @@ impl Side {
             WM_MOUSEMOVE => {
                 if f.hover != cell {
                     f.hover = cell;
-                    let h: Vec<isize> = f.icons.iter().map(|&i| self.tray.tray.icons[i].hicon).collect();
-                    f.draw(theme, &h);
+                    f.draw(theme, &painted(f));
                 }
                 Event::Move
             }

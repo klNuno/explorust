@@ -9,6 +9,8 @@ use super::pin_changes::{self, Request as PinRequest};
 use super::pin_worker::{self, PinData, Update};
 use super::scene::{RightView, Scene, Slot};
 use super::side::{self, Asks, Ctx, Place, Side};
+use super::sources::Sources;
+use crate::deferred;
 use crate::lent::{self, Dropped, Kept, Later, Lent, Refused, Shared};
 use super::{context, fullscreen, jumplist, menu, popup, settings, trayhost, window_icon, winx};
 use crate::icon_order;
@@ -80,6 +82,8 @@ const WM_APP_SURFACE: u32 = WM_APP + 9;
 const WM_APP_TASKBAND: u32 = WM_APP + 11;
 /// Does the bar work tray and AppBar calls asked for (`LATER`): a repaint, the work area.
 const WM_APP_ASKS: u32 = WM_APP + 12;
+/// Applies the setting changes kept while the bar was lent (`SETTINGS_KEPT`).
+const WM_APP_SETTING: u32 = WM_APP + 13;
 const WM_COPYGLOBALDATA: u32 = 0x0049;
 const TIMER_ANIM: usize = 1;
 const TIMER_CLOCK: usize = 2;
@@ -112,6 +116,10 @@ thread_local! {
     /// Posted messages that arrived while the bar was lent: (message, wParam, lParam).
     static KEPT: Kept<(u32, usize, isize)> = const { Kept::new() };
     static DROPPED: Dropped = Dropped::default();
+    /// The bar's captures, and one lost while it was lent (`deferred`).
+    static CAPTURES: deferred::Captures = deferred::Captures::default();
+    /// WM_SETTINGCHANGEs that arrived while the bar was lent.
+    static SETTINGS_KEPT: deferred::SettingChanges = deferred::SettingChanges::default();
     /// What the command window and the shell hook need without the bar.
     static CMD_HWND: Cell<isize> = const { Cell::new(0) };
     static SHELLHOOK: Cell<u32> = const { Cell::new(0) };
@@ -183,6 +191,8 @@ struct Bar {
     effects: Vec<Effect>,
     /// Also reached without the bar by tray and AppBar calls (`SIDE`): one statement at a time.
     side: Shared<Side>,
+    /// The status and audio sources, outside the side: their COM waits leave it free.
+    sources: Sources,
     embedded: Embedded,
     thumbs: Option<ThumbFlyout>,
     /// The slot whose hover delay runs.
@@ -244,6 +254,7 @@ fn teardown() {
     PIN_CHANGES.with(|p| p.borrow_mut().take());
     LATER.with(|l| l.take());
     while KEPT.with(|k| k.next()).is_some() {}
+    SETTINGS_KEPT.with(|s| s.clear());
     if let Some(mut bar) = bar {
         *TASKBAR_PINS.lock().unwrap() = Default::default();
         for h in bar.hooks.drain(..) {
@@ -408,7 +419,8 @@ fn create(class: &HSTRING) -> windows_core::Result<()> {
             t0.elapsed().as_millis()
         ));
         let pin_inbox = pin_worker::Inbox::default();
-        let side = Shared::new(Side::new(hwnd, WM_APP_STATUS, WM_APP_AUDIO_OUTPUT));
+        let sources = Sources::new(hwnd, WM_APP_STATUS, WM_APP_AUDIO_OUTPUT);
+        let side = Shared::new(Side::new(hwnd, sources.read()));
         SIDE.with(|s| s.set(Some(side.clone())));
         CMD_HWND.with(|c| c.set(cmd.0 as isize));
         SHELLHOOK.with(|c| c.set(shellhook));
@@ -450,6 +462,7 @@ fn create(class: &HSTRING) -> windows_core::Result<()> {
             dirty_posted: false,
             effects: Vec::new(),
             side,
+            sources,
             embedded,
             thumbs: None,
             thumb_want: None,
@@ -509,6 +522,10 @@ fn with_bar<R>(f: impl FnOnce(&mut Bar) -> R) -> Option<R> {
         .with(|b| {
             b.with(|bar| {
                 let r = f(bar);
+                // A capture lost while the bar was lent: cancel the drag that held it.
+                if CAPTURES.with(|c| c.take_cancel()) && bar.cancel_drag() {
+                    log::line("drag cancelled: its capture was lost while the bar was busy");
+                }
                 (r, std::mem::take(&mut bar.effects), bar.place())
             })
         })
@@ -521,13 +538,27 @@ fn with_bar<R>(f: impl FnOnce(&mut Bar) -> R) -> Option<R> {
     Some(r)
 }
 
+/// A `WM_SETTINGCHANGE` of `action` for area `name`; None when the bar was lent.
+fn setting_change(action: usize, name: &str) -> Option<()> {
+    with_bar(|b| {
+        if name == "ImmersiveColorSet" {
+            b.theme = current_theme();
+            style_bar(b.hwnd, &b.theme);
+            b.effects.push(Effect::Reposition);
+        } else if action as u32 == SPI_SETWORKAREA.0 {
+            b.effects.push(Effect::WorkArea);
+        } else if b.reload_settings() {
+            b.effects.push(Effect::Reposition);
+        }
+    })
+}
+
 /// Handles the messages kept while the bar was lent, once it is free, in their order.
+/// One drainer at a time (`Kept::drain`): the `with_bar` of a replayed message returns here.
 fn replay_kept() {
-    while !BAR.with(|b| b.busy())
-        && let Some((msg, wp, lp)) = KEPT.with(|k| k.next())
-    {
+    KEPT.with(|k| k.drain(|| !BAR.with(|b| b.busy()), |(msg, wp, lp)| {
         let _ = handle(bar_hwnd(), msg, WPARAM(wp), LPARAM(lp));
-    }
+    }));
 }
 
 /// What a message that arrives while the bar is lent becomes.
@@ -560,12 +591,15 @@ fn when_busy(on_bar: bool, msg: u32, wp: WPARAM) -> WhenBusy {
     }
     match msg {
         WM_WTSSESSION_CHANGE | WM_APP_STATUS | WM_APP_AUDIO_OUTPUT | WM_POWERBROADCAST | WM_APP_CLOSE_FLYOUT | WM_APP_DIRTY
-        | WM_APP_TASKBAND | WM_APP_EMBEDDED | WM_APP_SURFACE | WM_APP_EVENT | WM_APP_ASKS | WM_SIZE | WM_DISPLAYCHANGE | WM_DPICHANGED => {
+        | WM_APP_TASKBAND | WM_APP_EMBEDDED | WM_APP_SURFACE | WM_APP_EVENT | WM_APP_ASKS | WM_APP_SETTING | WM_SIZE | WM_DISPLAYCHANGE | WM_DPICHANGED => {
             WhenBusy::Keep
         }
         pin_worker::MESSAGE | task_lookup::MESSAGE => WhenBusy::Keep,
+        WM_ACTIVATE if (wp.0 & 0xffff) as u32 == WA_INACTIVE => WhenBusy::Keep,
+        // Queued by its handler with the copied area name (`deferred::SettingChanges`).
+        WM_SETTINGCHANGE => WhenBusy::Pass,
         WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MOUSEMOVE | WM_MOUSELEAVE | WM_MOUSEWHEEL | WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_LBUTTONUP
-        | WM_MBUTTONUP | WM_KEYDOWN | WM_CANCELMODE | WM_CAPTURECHANGED | WM_TIMER | WM_SETTINGCHANGE => WhenBusy::Lose,
+        | WM_MBUTTONUP | WM_KEYDOWN | WM_CANCELMODE | WM_CAPTURECHANGED | WM_TIMER => WhenBusy::Lose,
         _ => WhenBusy::Pass,
     }
 }
@@ -627,12 +661,16 @@ fn run_effect(e: Effect) {
         // SAFETY: capture of our own window.
         Effect::Capture(on) => unsafe {
             if on {
+                CAPTURES.with(|c| c.taken());
                 SetCapture(hwnd);
             } else {
                 let _ = ReleaseCapture();
             }
         },
-        Effect::CaptureWindow(hwnd) => unsafe { SetCapture(hwnd); },
+        Effect::CaptureWindow(hwnd) => unsafe {
+            CAPTURES.with(|c| c.taken());
+            SetCapture(hwnd);
+        },
         Effect::FocusBar => {
             let ok = actions::activate(hwnd);
             log::line(&format!("focus the bar: {ok}"));
@@ -1497,7 +1535,7 @@ impl Bar {
                 super::media_keys::send(key);
                 true
             }
-            Some(Action::Volume(key)) => self.side().volume_key(key),
+            Some(Action::Volume(key)) => self.sources.volume_key(key),
             None => false,
         };
         LRESULT(taken as isize)
@@ -2047,6 +2085,10 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                 return Some(LRESULT(0));
             }
             WhenBusy::Lose => {
+                if matches!(msg, WM_CANCELMODE | WM_CAPTURECHANGED) {
+                    // The drag that held the capture is cancelled once the bar is free.
+                    CAPTURES.with(|c| c.lost_while_busy());
+                }
                 if let Some(n) = DROPPED.with(|d| d.count(msg)) {
                     log::line(&format!("message {msg:#x} ({:#x}) lost: the bar was busy ({n} so far)", wp.0));
                 }
@@ -2122,9 +2164,12 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         }),
         WM_APP_STATUS | WM_APP_AUDIO_OUTPUT | WM_POWERBROADCAST => with_bar(|b| {
             if msg == WM_APP_AUDIO_OUTPUT {
-                b.side().output_changed();
+                b.sources.output_changed();
             }
-            if b.side().refresh_status() {
+            // The status read waits on COM with the side free: a tray call nested in it is answered.
+            let sources = &b.sources;
+            let changed = lent::refresh(&b.side, || sources.read(), |s, v| s.set_status(v));
+            if changed {
                 b.paint();
                 let (hwnd, monitor, scale) = b.ctx();
                 b.side().refresh_status_tip(&Ctx { hwnd, monitor, scale, theme: &b.theme });
@@ -2133,10 +2178,17 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         }),
         WM_APP_CLOSE_FLYOUT => with_bar(|b| {
             if b.tray_drag.is_none() {
-                b.side().close_flyout();
+                b.side().close_flyout_of(wp.0 as u32);
             }
             LRESULT(0)
         }),
+        WM_APP_SETTING => {
+            while let Some((action, name)) = SETTINGS_KEPT.with(|s| s.next()) {
+                log::line(&format!("setting change {action:#x} [{name}] applied after the bar was busy"));
+                setting_change(action, &name);
+            }
+            Some(LRESULT(0))
+        }
         WM_RBUTTONDOWN => with_bar(|b| {
             let h = b.right_hit(lp);
             if b.side().on_down(h, TrayEvent::RightDown) {
@@ -2274,7 +2326,7 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             let y = (((lp.0 >> 16) as i16 as i32 - rect.top) as f32) / b.scale();
             let over_speaker = b.side().layout.speaker_at(x, y);
             over_speaker.then(|| {
-                b.side().volume_wheel((wp.0 >> 16) as i16);
+                b.sources.volume_wheel((wp.0 >> 16) as i16);
                 LRESULT(0)
             })
         }).flatten(),
@@ -2430,17 +2482,10 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             let area = PCWSTR(lp.0 as *const u16);
             // SAFETY: lParam of WM_SETTINGCHANGE is null or a NUL-terminated string.
             let name = if area.is_null() { String::new() } else { unsafe { area.to_string() }.unwrap_or_default() };
-            with_bar(|b| {
-                if name == "ImmersiveColorSet" {
-                    b.theme = current_theme();
-                    style_bar(b.hwnd, &b.theme);
-                    b.effects.push(Effect::Reposition);
-                } else if wp.0 as u32 == SPI_SETWORKAREA.0 {
-                    b.effects.push(Effect::WorkArea);
-                } else if b.reload_settings() {
-                    b.effects.push(Effect::Reposition);
-                }
-            });
+            if setting_change(wp.0, &name).is_none() && BAR.with(|b| b.busy()) && SETTINGS_KEPT.with(|s| s.keep(wp.0, name)) {
+                // Replayed once the bar is free, in order: a live Settings change is one broadcast.
+                KEPT.with(|k| k.keep((WM_APP_SETTING, 0, 0)));
+            }
             Some(LRESULT(0))
         }
         WM_SIZE => with_bar(|b| {
@@ -2511,8 +2556,10 @@ fn popup_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT
         WM_KEYDOWN if wp.0 as u16 == VK_ESCAPE.0 => with_bar(|b| b.cancel_drag()).filter(|h| *h).map(|_| LRESULT(0)),
         WM_ACTIVATE => {
             // SAFETY: a plain post to the bar.
-            if (wp.0 & 0xffff) as u32 == WA_INACTIVE && with_bar(|b| b.side().is_flyout(hwnd)) == Some(true) {
-                let _ = unsafe { PostMessageW(Some(bar_hwnd()), WM_APP_CLOSE_FLYOUT, WPARAM(0), LPARAM(0)) };
+            // Read from the side's own cell, also while the bar is lent; the close names this flyout.
+            let generation = SIDE.with(|s| s.read(Shared::clone)).ok().and_then(|side| side.try_get().ok().and_then(|s| s.flyout_generation(hwnd)));
+            if (wp.0 & 0xffff) as u32 == WA_INACTIVE && let Some(g) = generation {
+                let _ = unsafe { PostMessageW(Some(bar_hwnd()), WM_APP_CLOSE_FLYOUT, WPARAM(g as usize), LPARAM(0)) };
             }
             None
         }
