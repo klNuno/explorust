@@ -12,6 +12,7 @@ pub mod appbar;
 pub mod geom;
 pub mod jump;
 pub mod model;
+pub mod quick;
 #[cfg(any(target_os = "windows", test))]
 mod reorder;
 #[cfg(any(target_os = "windows", test))]
@@ -20,6 +21,7 @@ mod pins;
 mod pin_updates;
 pub mod right;
 pub mod settings;
+pub mod surfaces;
 pub mod taskband;
 #[cfg(any(windows, test))]
 mod task_windows;

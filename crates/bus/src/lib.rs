@@ -92,6 +92,10 @@ pub enum Command {
     TaskbarNthRecent = 31,
     /// Alt released: commit a transient switcher.
     SwitcherAltUp = 32,
+    /// Send Win+A as input (lParam 0), for quick settings when notify does not open it. Answered
+    /// by explorust-keys.exe, whose UI access gets the keys past UIPI over an elevated foreground
+    /// window, where the shell's own SendInput is dropped.
+    WinA = 33,
 }
 
 impl Command {
@@ -130,6 +134,7 @@ impl Command {
             30 => TaskbarNthNew,
             31 => TaskbarNthRecent,
             32 => SwitcherAltUp,
+            33 => WinA,
             _ => return None,
         })
     }
@@ -146,7 +151,7 @@ impl Command {
             FilesOpen => Owner::Files,
             ShowDesktop | DesktopMinimize | DesktopRestore => Owner::Desktop,
             ShellAction => Owner::Shell,
-            Activate | Minimize | Restore => Owner::Keys,
+            Activate | Minimize | Restore | WinA => Owner::Keys,
             // Sent to each owner with `post_to`.
             Shutdown => Owner::Taskbar,
         }
@@ -252,7 +257,8 @@ mod win {
     use super::*;
     use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{
-        ChangeWindowMessageFilterEx, FindWindowExW, HWND_MESSAGE, MSGFLT_ALLOW, PostMessageW,
+        ChangeWindowMessageFilterEx, FindWindowExW, HWND_MESSAGE, MSGFLT_ALLOW, PostMessageW, SMTO_ABORTIFHUNG,
+        SMTO_BLOCK, SendMessageTimeoutW,
     };
     use windows::core::HSTRING;
 
@@ -284,6 +290,23 @@ mod win {
         let Some(h) = target(owner) else { return false };
         // SAFETY: posting to a window found above; a stale handle only makes the call fail.
         unsafe { PostMessageW(Some(h), MSG_COMMAND, WPARAM(cmd as usize), LPARAM(arg)) }.is_ok()
+    }
+
+    /// Sends `cmd` to its owner and waits at most `timeout_ms` for its reply: `None` when no
+    /// component has a command window, it hangs or the send fails. Never from a UI thread whose
+    /// stall would show: the owner's window may sit on a busy thread.
+    pub fn send(cmd: Command, arg: isize, timeout_ms: u32) -> Option<isize> {
+        let owner = cmd.owner();
+        if owner == Owner::Keys {
+            return None;
+        }
+        let h = target(owner)?;
+        let mut result = 0usize;
+        // SAFETY: a bounded send to a window found above; a stale handle only makes it fail.
+        let ok = unsafe {
+            SendMessageTimeoutW(h, MSG_COMMAND, WPARAM(cmd as usize), LPARAM(arg), SMTO_ABORTIFHUNG | SMTO_BLOCK, timeout_ms, Some(&mut result))
+        };
+        (ok.0 != 0).then_some(result as isize)
     }
 
     /// Lets a lower-integrity process (the shell, when a dev exe runs elevated) post commands here.
@@ -378,12 +401,12 @@ mod tests {
 
     #[test]
     fn every_command_round_trips() {
-        for v in 1..=32 {
+        for v in 1..=33 {
             let c = Command::from_u32(v).unwrap();
             assert_eq!(c as u32, v);
         }
         assert!(Command::from_u32(0).is_none());
-        assert!(Command::from_u32(33).is_none());
+        assert!(Command::from_u32(34).is_none());
         assert_eq!(Command::DesktopMinimize.owner(), Owner::Desktop);
         assert_eq!(Command::DesktopRestore.owner(), Owner::Desktop);
         assert_eq!(Command::TaskbarNthNew.owner(), Owner::Taskbar);
@@ -392,6 +415,7 @@ mod tests {
         assert_eq!(Command::Activate.owner(), Owner::Keys);
         assert_eq!(Command::Minimize.owner(), Owner::Keys);
         assert_eq!(Command::Restore.owner(), Owner::Keys);
+        assert_eq!(Command::WinA.owner(), Owner::Keys);
         assert_eq!(class_of(Owner::Keys), "explorust.keys");
     }
 

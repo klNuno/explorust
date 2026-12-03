@@ -44,8 +44,6 @@ const MSG_REGRANT: u32 = 0x8000 + 0x101;
 
 /// Unassigned virtual key, sent before a swallowed Win up so Windows never sees a bare Win tap.
 const VK_MASK: u16 = 0xE8;
-/// dwExtraInfo of the keys the hook injects, so it lets them pass.
-const OWN_INPUT: usize = 0x6578_706C;
 
 pub(crate) fn log_line(msg: &str) {
     log(msg);
@@ -270,6 +268,28 @@ fn release_masked(released: u32, extended: bool) -> bool {
         return false;
     }
     true
+}
+
+/// Sends Win+A for the shell (`bus::Command::WinA`), marked as the hook's own input, so the hook
+/// passes it on without touching its Win state (its Win up only queues a foreground grant). From
+/// this UI-access process the keys reach Windows' quick settings host over an elevated window.
+pub(crate) fn send_win_a() {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY,
+    };
+    let inputs = WIN_A.map(|(vk, up)| {
+        let mut flags = if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) };
+        if vk == VK_LWIN {
+            flags |= KEYEVENTF_EXTENDEDKEY;
+        }
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VIRTUAL_KEY(vk as u16), dwFlags: flags, dwExtraInfo: OWN_INPUT, ..Default::default() } },
+        }
+    });
+    // SAFETY: SendInput reads the four INPUTs from a live array.
+    let sent = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
+    log(&format!("Win+A for the shell: {sent} of 4 events sent"));
 }
 
 /// Posts a command, first letting its part take the foreground: the key went to the hook, not to

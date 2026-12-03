@@ -481,20 +481,35 @@ impl Side {
     }
 }
 
-/// Opens Windows' quick settings: the notify part when it answers the bus, else Win+A, which
-/// Windows' own host answers without explorer (`.agents/research/twinui.md`).
+/// Opens Windows' quick settings like a click on Windows 11's network, volume or battery icons:
+/// the notify part when it replies that it handled the command, else Win+A, which Windows' own
+/// host answers without explorer (`.agents/research/twinui.md`). Win+A comes from
+/// explorust-keys.exe when it takes the request (its UI access reaches past an elevated
+/// foreground window, where this process's SendInput is dropped), else from here. On a thread of
+/// its own: the reply is a cross-thread send the bar must not wait on.
 fn quick_settings() {
-    if bus::post(bus::Command::QuickSettings, 0) {
-        log::line("quick settings: bus QuickSettings posted");
-        return;
-    }
-    let key = |vk: VIRTUAL_KEY, up: bool| INPUT {
-        r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, dwFlags: if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) }, ..Default::default() } },
-    };
-    let a = VIRTUAL_KEY(0x41);
-    let inputs = [key(VK_LWIN, false), key(a, false), key(a, true), key(VK_LWIN, true)];
-    // SAFETY: four keyboard events.
-    let n = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
-    log::line(&format!("quick settings: Win+A sent ({n} events)"));
+    let _ = std::thread::Builder::new().name("quick-settings".into()).spawn(|| {
+        let sent = bus::send(bus::Command::QuickSettings, 0, 500);
+        let answer = crate::quick::answer(sent);
+        match crate::quick::route(answer, || bus::post(bus::Command::WinA, 0)) {
+            crate::quick::Route::Notify => {
+                log::line("quick settings: notify handled it");
+                return;
+            }
+            crate::quick::Route::KeysHost => {
+                log::line(&format!("quick settings: notify {answer:?}, Win+A requested from the keys host"));
+                return;
+            }
+            crate::quick::Route::Local => {}
+        }
+        let key = |vk: VIRTUAL_KEY, up: bool| INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, dwFlags: if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) }, ..Default::default() } },
+        };
+        let a = VIRTUAL_KEY(0x41);
+        let inputs = [key(VK_LWIN, false), key(a, false), key(a, true), key(VK_LWIN, true)];
+        // SAFETY: four keyboard events.
+        let n = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
+        log::line(&format!("quick settings: notify {answer:?}, no keys host, Win+A sent ({n} events)"));
+    });
 }

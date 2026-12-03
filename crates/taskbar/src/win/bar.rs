@@ -72,6 +72,8 @@ const WM_APP_STATUS: u32 = WM_APP + 3;
 const WM_APP_CLOSE_FLYOUT: u32 = WM_APP + 4;
 const WM_APP_EMBEDDED: u32 = WM_APP + 7;
 const WM_APP_AUDIO_OUTPUT: u32 = WM_APP + 8;
+/// One of the shell's own windows (Start, search) took the foreground.
+const WM_APP_SURFACE: u32 = WM_APP + 9;
 const WM_COPYGLOBALDATA: u32 = 0x0049;
 const TIMER_ANIM: usize = 1;
 const TIMER_CLOCK: usize = 2;
@@ -85,6 +87,8 @@ const TIMER_HIDE: usize = 8;
 const TIMER_PROGRESS: usize = 9;
 const TIMER_REVEAL: usize = 10;
 const TIMER_THUMB_PEEK: usize = 11;
+/// Looks at the foreground again after a foreground event that read null (auto-hide reveal).
+const TIMER_SURFACE: usize = 12;
 const THUMB_PEEK_MS: u32 = 400;
 const REVEAL_CHECK_MS: u32 = 50;
 const HSHELL_RUDEAPPACTIVATED: usize = 0x8004;
@@ -601,6 +605,10 @@ unsafe extern "system" fn on_winevent(_: HWINEVENTHOOK, event: u32, hwnd: HWND, 
     }
     // The Files frame is in our process and needs the same lifecycle events as other apps.
     if tasks::is_internal(hwnd) {
+        if event == EVENT_SYSTEM_FOREGROUND {
+            // SAFETY: posts to our own window; Start must reveal an auto-hidden bar.
+            let _ = unsafe { PostMessageW(Some(bar), WM_APP_SURFACE, WPARAM(0), LPARAM(0)) };
+        }
         return;
     }
     // SAFETY: posts to our own window; handled in order with the shell hook messages.
@@ -1020,6 +1028,42 @@ impl Bar {
         }
     }
 
+    /// Auto-hide: Start, search, quick settings or the notification center came to the front, so
+    /// the bar slides in and stays while it is there, as on Windows 11.
+    /// `event` is the window a foreground event named: quick settings can take the foreground
+    /// while `GetForegroundWindow` still reads null, so that window counts too. A null foreground
+    /// gets one more look shortly after.
+    fn surface_reveal(&mut self, event: Option<HWND>) {
+        // SAFETY: a plain query.
+        let current = unsafe { GetForegroundWindow() };
+        let (autohide, shown, cached) = (self.settings.autohide, self.want_shown, self.side.appbars.fullscreen);
+        if !autohide || shown {
+            return;
+        }
+        // Only a foreground event arms the second look, so a lasting null foreground polls once.
+        let from_event = event.is_some();
+        // SAFETY: a visibility read on a window handle (a stale one reads false).
+        let event = event.filter(|h| !h.is_invalid() && unsafe { IsWindowVisible(*h) }.as_bool());
+        let surface = crate::surfaces::surface_window(event, (!current.is_invalid()).then_some(current), tasks::holds_bar);
+        let (fg, holds) = (surface.unwrap_or(current), surface.is_some());
+        if !holds && from_event && current.is_invalid() {
+            log::line(&format!("autohide: foreground reads null (event {:?}), looking again", event.map(|h| h.0)));
+            // SAFETY: a timer on our own window.
+            unsafe { SetTimer(Some(self.hwnd), TIMER_SURFACE, 150, None) };
+        }
+        // Start over a fullscreen app: the cached state is the app's, so read the surface's own.
+        let refresh = || {
+            self.fullscreen_changed(fg);
+            self.side.appbars.fullscreen
+        };
+        if !crate::surfaces::reveal(autohide, shown, holds, cached, refresh) {
+            return;
+        }
+        log::line("autohide: a shell surface holds the bar");
+        self.effects.push(Effect::Topmost(true));
+        self.slide_to(true);
+    }
+
     /// One slide frame; false once it arrived.
     fn slide_step(&mut self) -> bool {
         let dt = self.slide_at.elapsed().as_secs_f32() * 1000.0;
@@ -1057,7 +1101,7 @@ impl Bar {
         let cursor_read = unsafe { GetCursorPos(&mut pt) }.is_ok();
         // SAFETY: reads the foreground window.
         let fg = unsafe { GetForegroundWindow() };
-        let held_open = self.thumbs.is_some() || self.side.flyout.is_some() || fg == self.hwnd;
+        let held_open = self.thumbs.is_some() || self.side.flyout.is_some() || fg == self.hwnd || tasks::holds_bar(fg);
         let bar = super::appbars::to_rect(self.window_rect());
         if !cursor_read || !S::should_hide(bar, pt.x, pt.y, held_open) {
             // SAFETY: a timer on our own window.
@@ -1226,10 +1270,16 @@ impl Bar {
                 // SAFETY: recheck even when the last foreground window closes without a successor.
                 self.fullscreen_changed(unsafe { GetForegroundWindow() });
             }
-            HSHELL_WINDOWACTIVATED => self.set_active(h),
+            HSHELL_WINDOWACTIVATED => {
+                self.set_active(h);
+                self.surface_reveal(None);
+            }
             HSHELL_GETMINRECT => return self.min_rect(lp),
             _ => match code {
-                HSHELL_RUDEAPPACTIVATED => self.set_active(h),
+                HSHELL_RUDEAPPACTIVATED => {
+                    self.set_active(h);
+                    self.surface_reveal(None);
+                }
                 HSHELL_FLASH => {
                     if !self.model.contains(lp.0) {
                         self.refresh(h);
@@ -1862,6 +1912,10 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             b.receive_tasks();
             LRESULT(0)
         }),
+        WM_APP_SURFACE => with_bar(|b| {
+            b.surface_reveal(None);
+            LRESULT(0)
+        }),
         WM_APP_EVENT => with_bar(|b| {
             let h = HWND(wp.0 as _);
             match lp.0 as u32 {
@@ -1869,6 +1923,7 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                     b.set_active(h);
                     // SAFETY: the queued event may describe a window that has already lost focus.
                     b.fullscreen_changed(unsafe { GetForegroundWindow() });
+                    b.surface_reveal(Some(h));
                 }
                 EVENT_OBJECT_LOCATIONCHANGE => {
                     // SAFETY: a queued event can outlive the window's foreground activation.
@@ -2016,6 +2071,11 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                         let _ = unsafe { KillTimer(Some(hwnd), TIMER_ANIM) };
                     }
                     b.paint();
+                }
+                TIMER_SURFACE => {
+                    // SAFETY: our own timer.
+                    let _ = unsafe { KillTimer(Some(hwnd), TIMER_SURFACE) };
+                    b.surface_reveal(None);
                 }
                 TIMER_SLIDE => {
                     if !b.slide_step() {
