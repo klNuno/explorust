@@ -105,6 +105,15 @@ fn material_label(material: Material, fr: bool) -> &'static str {
     }
 }
 
+/// What the opacity slider does for a material: an extra tint over Windows' own Acrylic or
+/// Mica (0 leaves the material untouched), the tint over what is behind for Transparent.
+fn tint_label(material: Material, fr: bool) -> &'static str {
+    match material {
+        Material::Transparent => tr(fr, "Tint", "Teinte"),
+        _ => tr(fr, "Extra tint", "Teinte ajoutée"),
+    }
+}
+
 pub fn available(part: Part) -> bool {
     part != Part::QuickSettings
 }
