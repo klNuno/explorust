@@ -320,7 +320,7 @@ impl Start {
     }
 
     fn tiles_on_page(&self) -> usize {
-        self.pinned().len().saturating_sub(self.page * L::PER_PAGE).min(L::PER_PAGE)
+        self.pinned().len().saturating_sub(self.page * self.geometry.per_page()).min(self.geometry.per_page())
     }
 
     /// Tab order of the current view.
@@ -473,12 +473,12 @@ impl Start {
     }
 
     pub fn pages(&self) -> usize {
-        L::pages(self.pinned().len())
+        self.pinned().len().div_ceil(self.geometry.per_page()).max(1)
     }
 
     /// The app under a tile of the current page.
     pub fn tile_app(&self, slot: usize) -> Option<usize> {
-        self.pinned().get(self.page * L::PER_PAGE + slot).copied()
+        self.pinned().get(self.page * self.geometry.per_page() + slot).copied()
     }
 
     /// (top, height, line) of All apps' lines, before scrolling.
@@ -513,7 +513,7 @@ impl Start {
 
     pub fn hit(&self, x: f32, y: f32) -> Hit {
         if self.view == View::Main {
-            let on_page = self.pinned().len().saturating_sub(self.page * L::PER_PAGE).min(L::PER_PAGE);
+            let on_page = self.pinned().len().saturating_sub(self.page * self.geometry.per_page()).min(self.geometry.per_page());
             return self.geometry.hit_main(x, y, on_page, self.pages(), self.recs.len());
         }
         if L::SEARCH.contains(x, y) {
@@ -645,8 +645,8 @@ impl Start {
         self.txt(&self.header, s.pinned, L::HEADER_X, 400.0, self.geometry.pinned_baseline(), WHITE);
         self.header_button(self.geometry.pinned_baseline(), L::ALL_BTN_W, s.all, false, self.hot(Hit::AllApps));
         let pinned = self.pinned();
-        let first = self.page * L::PER_PAGE;
-        for (slot, &ai) in pinned.iter().skip(first).take(L::PER_PAGE).enumerate() {
+        let first = self.page * self.geometry.per_page();
+        for (slot, &ai) in pinned.iter().skip(first).take(self.geometry.per_page()).enumerate() {
             let t = self.geometry.tile(slot);
             if self.hot(Hit::Tile(slot)) {
                 self.fill(&Rect::new(t.x + 2.0, t.y + 2.0, t.w - 4.0, t.h - 4.0), 4.0, HOVER);
@@ -665,6 +665,13 @@ impl Start {
                 unsafe { self.surface.ctx.FillEllipse(&e, self.color(c)) };
             }
         }
+        if L::RECOMMENDED {
+            self.draw_recommended();
+        }
+    }
+
+    fn draw_recommended(&self) {
+        let s = self.s;
         self.txt(&self.header, s.recommended, L::HEADER_X, 400.0, self.geometry.rec_baseline(), WHITE);
         if self.recs.is_empty() && self.loaded {
             let f = &self.label_left;

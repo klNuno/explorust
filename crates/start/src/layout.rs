@@ -1,6 +1,6 @@
 //! Start's geometry in DIPs (scaled by the monitor's DPI when drawn), after Windows 11's dark Start
-//! at 100%: 642x726, search box on top, a 6x3 pinned grid per page, Recommended in two columns,
-//! the user and power buttons in the bottom band.
+//! at 100%: 642x726, search box on top, the pinned grid down to the bottom band (6 columns, 6 rows
+//! at full height, no Recommended section), the user and power buttons in the bottom band.
 
 mod viewport;
 #[cfg(any(windows, test))]
@@ -82,6 +82,10 @@ pub fn page_dot(p: usize, n: usize) -> (f32, f32) {
     let top = mid - (n as f32 - 1.0) * 6.5;
     (W - 16.0, top + p as f32 * 13.0)
 }
+
+/// Start shows the Recommended section. Off: the owner asked for it gone, and the pinned grid takes
+/// its space as Windows 11 does with Recommended hidden (Start_TrackDocs only gates its files).
+pub const RECOMMENDED: bool = false;
 
 pub const REC_BASELINE: f32 = 440.0;
 pub const REC_COLS: usize = 2;
@@ -180,7 +184,7 @@ mod tests {
         assert_eq!(hit_main(t.x + 10.0, t.y + 10.0, 7, 1, 0), Hit::None);
         assert_eq!(hit_main(SEARCH.x + 5.0, SEARCH.y + 5.0, 0, 1, 0), Hit::Search);
         assert_eq!(hit_main(POWER.x + 5.0, POWER.y + 5.0, 0, 1, 0), Hit::Power);
-        let (cx, cy) = page_dot(1, 2);
+        let (cx, cy) = Geometry::default().page_dot(1, 2);
         assert_eq!(hit_main(cx, cy, 18, 2, 0), Hit::PageDot(1));
         let r = rec(3);
         assert_eq!(hit_main(r.x + 1.0, r.y + 1.0, 0, 1, 6), Hit::Rec(3));
@@ -236,6 +240,20 @@ mod tests {
         assert_eq!(start_bottom(1008, 1080, Some(72)), 1008);
         // No taskbar on that monitor.
         assert_eq!(start_bottom(1080, 1080, None), 1080);
+    }
+
+    #[test]
+    fn pinned_rows_take_the_space_recommended_left() {
+        for (geometry, rows) in [(Geometry::default(), 6), (fit_work_area(0, 0, 1280, 740, 1.25).geometry, 5)] {
+            assert_eq!(geometry.pin_rows(), rows);
+            assert_eq!(geometry.per_page(), COLS * rows);
+            let last = geometry.tile(geometry.per_page() - 1);
+            assert!(last.bottom() <= geometry.band().y - 8.0, "{last:?} under {:?}", geometry.band());
+            let (_, low) = geometry.page_dot(1, 2);
+            let (_, high) = geometry.page_dot(0, 2);
+            let mid = (geometry.tile(0).y + last.bottom()) / 2.0;
+            assert!(((low + high) / 2.0 - mid).abs() < 1.0, "page dots centred on the grid");
+        }
     }
 
     #[test]

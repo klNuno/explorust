@@ -3,6 +3,8 @@
 use super::*;
 
 const COMPACT_H: f32 = 574.0;
+/// Space kept between the last pinned row and the band.
+const PIN_BAND_GAP: f32 = 8.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Geometry {
@@ -32,9 +34,27 @@ impl Geometry {
         rect
     }
 
+    /// Pinned rows on a page. Start shows no Recommended section: the grid takes its space, down
+    /// to the band, as Windows 11 does with Recommended hidden.
+    pub fn pin_rows(self) -> usize {
+        if RECOMMENDED {
+            return ROWS;
+        }
+        let first = self.tile(0);
+        let step = self.tile(COLS).y - first.y;
+        let room = self.band().y - PIN_BAND_GAP - first.y;
+        ((room + (step - first.h)) / step).floor().max(1.0) as usize
+    }
+
+    pub fn per_page(self) -> usize {
+        COLS * self.pin_rows()
+    }
+
+    /// Page dots on the right of the grid, centred on its rows.
     pub fn page_dot(self, i: usize, pages: usize) -> (f32, f32) {
-        let (x, y) = page_dot(i, pages);
-        (x, y - self.reduction(44.0))
+        let (x, _) = page_dot(i, pages);
+        let mid = (self.tile(0).y + self.tile(self.per_page() - 1).bottom()) / 2.0;
+        (x, mid - (pages as f32 - 1.0) * 6.5 + i as f32 * 13.0)
     }
 
     #[cfg(windows)]

@@ -74,7 +74,8 @@ fn load() {
             let t = Instant::now();
             let apps = com.then(|| apps::load(icon_px)).flatten();
             let apps_ms = t.elapsed().as_millis();
-            let recents = recent::load(icon_px, L::REC_COLS * L::REC_ROWS, &dismissed);
+            // With no Recommended section (`L::RECOMMENDED`), no recent file is read for it.
+            let recents = if L::RECOMMENDED { recent::load(icon_px, L::REC_COLS * L::REC_ROWS, &dismissed) } else { Vec::new() };
             if let Some(apps) = &apps {
                 log::line(&format!(
                     "apps: {} from shell:AppsFolder in {apps_ms} ms ({} with icons), {} recent files",
@@ -146,7 +147,9 @@ pub(super) fn apply() {
             let list = list.borrow();
             recents.retain(|file| !list.contains(&file.key));
         });
-        s.set_recommended(recents, now);
+        if L::RECOMMENDED {
+            s.set_recommended(recents, now);
+        }
         // A load that began before recommended files were turned off still carries them.
         s.gate_files(recent::tracked());
         if first {
