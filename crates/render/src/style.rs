@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 pub mod material;
+pub mod settled;
 #[cfg(windows)]
 mod win;
 #[cfg(windows)]

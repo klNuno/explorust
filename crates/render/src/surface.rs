@@ -12,6 +12,8 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows_core::Result;
 
 pub struct Surface {
+    /// The window it draws into: its settled plan gives the base and High Contrast's colours.
+    pub hwnd: HWND,
     pub ctx: ID2D1DeviceContext,
     pub factory: ID2D1Factory1,
     swap: SwapChain,
@@ -57,7 +59,7 @@ impl Surface {
             swap.attach(&visual)?;
             dev.check(dtarget.SetRoot(&visual))?;
             dev.check(dcomp.Commit())?;
-            Ok(Self { ctx, factory, swap, size: Cell::new((width.max(1), height.max(1))), _dcomp: dcomp, _target: dtarget, _visual: visual })
+            Ok(Self { hwnd, ctx, factory, swap, size: Cell::new((width.max(1), height.max(1))), _dcomp: dcomp, _target: dtarget, _visual: visual })
         }
     }
 
@@ -128,7 +130,20 @@ impl Surface {
         })())
     }
 
+    /// A brush of `c` in the window's colours: High Contrast's system colours while it is on
+    /// ([`crate::style::ink`]).
     pub fn brush(&self, c: D2D1_COLOR_F) -> Result<ID2D1SolidColorBrush> {
+        let c = self.ink(c);
         self.swap.check(unsafe { self.ctx.CreateSolidColorBrush(&c, None) })
+    }
+
+    /// `c` in the window's colours ([`crate::style::ink`]), for a brush the caller recolours.
+    pub fn ink(&self, c: D2D1_COLOR_F) -> D2D1_COLOR_F {
+        crate::style::ink(self.hwnd, c)
+    }
+
+    /// The base layer of the window's own settled plan ([`crate::style::paint_base`]).
+    pub fn paint_base(&self, part: crate::style::Part) {
+        crate::style::paint_base(&self.ctx, self.hwnd, part);
     }
 }

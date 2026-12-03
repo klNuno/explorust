@@ -41,9 +41,31 @@ pub struct Env {
     pub transparency: bool,
     /// Energy saver on: Windows drops its materials for the solid colour.
     pub battery_saver: bool,
-    /// High Contrast on (`SPI_GETHIGHCONTRAST`): the system window colour (`COLOR_WINDOW`),
-    /// which every surface uses as an opaque fill, as Windows does.
-    pub high_contrast: Option<(u8, u8, u8)>,
+    /// High Contrast on (`SPI_GETHIGHCONTRAST`): the system colours every custom surface paints
+    /// with, as Windows does.
+    pub high_contrast: Option<Contrast>,
+}
+
+/// High Contrast's system colours (`GetSysColor`): the background and foreground pair, and the
+/// selection pair.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Contrast {
+    /// `COLOR_WINDOW`: every surface's opaque fill.
+    pub window: (u8, u8, u8),
+    /// `COLOR_WINDOWTEXT`: text, glyphs and lines.
+    pub text: (u8, u8, u8),
+    /// `COLOR_HIGHLIGHT`: accents, selection and focus marks.
+    pub highlight: (u8, u8, u8),
+    /// `COLOR_HIGHLIGHTTEXT`: text on the highlight.
+    pub highlight_text: (u8, u8, u8),
+}
+
+impl Contrast {
+    /// A dark palette (High Contrast Aquatic, Night sky) asks DWM for its dark frame.
+    pub fn dark(&self) -> bool {
+        let (r, g, b) = self.window;
+        u32::from(r) + u32::from(g) + u32::from(b) < 3 * 128
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -54,10 +76,20 @@ pub struct Plan {
     pub alpha: f32,
     /// Keep the frame drawn active so DWM does not swap the material for its inactive colour.
     pub keep_active: bool,
-    /// DWM dark mode for the backdrop (Mica's and acrylic's dark recipe).
+    /// The surface's dark recipe (light text), and DWM's dark mode for the backdrop (Mica's and
+    /// acrylic's dark recipe). In High Contrast DWM follows the palette ([`Plan::dwm_dark`]).
     pub dark: bool,
     /// The accent policy's gradient alpha byte (Transparent), 0 for the other routes.
     pub accent: u8,
+    /// High Contrast's colours: the surface paints them instead of its own ([`recolor`]).
+    pub contrast: Option<Contrast>,
+}
+
+impl Plan {
+    /// DWM's dark mode for the frame and backdrop.
+    pub fn dwm_dark(&self) -> bool {
+        self.contrast.map_or(self.dark, |hc| hc.dark())
+    }
 }
 
 /// Windows 11's tint and solid colours for the shell's flyouts and Mica (WinUI's
@@ -99,6 +131,7 @@ pub const fn surface_dark(part: Part, material: Material, system_light: bool) ->
 /// The plan once DWM answered for this window: a backdrop or accent call that failed turns
 /// into the solid theme colour, so the surface never paints as if the material were there.
 pub fn settle(plan: Plan, applied: bool) -> Plan {
+    // High Contrast is already the solid system colour.
     if applied || plan.route == Route::Solid {
         return plan;
     }
@@ -116,9 +149,13 @@ pub fn plan(material: Material, opacity: u8, kind: Kind, env: Env) -> Plan {
     let see_through = env.transparency && !env.battery_saver;
     let base = theme_base(env.dark);
     let keep_active = kind == Kind::Popup;
-    let solid = |base| Plan { route: Route::Solid, base, alpha: 1.0, keep_active: false, dark: env.dark, accent: 0 };
+    let solid = |base| Plan { route: Route::Solid, base, alpha: 1.0, keep_active: false, dark: env.dark, accent: 0, contrast: None };
+    if let Some(hc) = env.high_contrast {
+        // No material, tint or OLED black: the system window colour, as Windows paints it. `dark`
+        // stays the surface's own recipe, which [`recolor`] maps; DWM's frame follows the palette.
+        return Plan { contrast: Some(hc), ..solid(hc.window) };
+    }
     match material {
-        _ if env.high_contrast.is_some() => solid(env.high_contrast.unwrap_or(base)),
         Material::Oled => solid((0, 0, 0)),
         _ if !see_through => solid(base),
         // Windows' own material for that surface, with nothing painted over it.
@@ -129,9 +166,10 @@ pub fn plan(material: Material, opacity: u8, kind: Kind, env: Env) -> Plan {
             keep_active,
             dark: env.dark,
             accent: 0,
+            contrast: None,
         },
-        Material::Acrylic => Plan { route: Route::SystemAcrylic, base, alpha: tint_alpha(opacity), keep_active, dark: env.dark, accent: 0 },
-        Material::Mica => Plan { route: Route::SystemMica, base, alpha: tint_alpha(opacity), keep_active, dark: env.dark, accent: 0 },
+        Material::Acrylic => Plan { route: Route::SystemAcrylic, base, alpha: tint_alpha(opacity), keep_active, dark: env.dark, accent: 0, contrast: None },
+        Material::Mica => Plan { route: Route::SystemMica, base, alpha: tint_alpha(opacity), keep_active, dark: env.dark, accent: 0, contrast: None },
         // The accent policy paints the tint itself, the surface paints nothing.
         Material::Transparent => Plan {
             route: Route::AccentClear,
@@ -140,8 +178,47 @@ pub fn plan(material: Material, opacity: u8, kind: Kind, env: Env) -> Plan {
             keep_active: false,
             dark: env.dark,
             accent: accent_alpha(opacity),
+            contrast: None,
         },
     }
+}
+
+/// Transparent's gradient keeps the RGB each surface always sent (its native tint, COLORREF
+/// order 0x00BBGGRR: the menus' #2C2C2C, the taskbar's theme tint) with the planned alpha. The
+/// other routes keep the theme colour of [`plan`].
+pub fn with_native_rgb(plan: Plan, native: u32) -> Plan {
+    if plan.route != Route::AccentClear {
+        return plan;
+    }
+    Plan { base: ((native & 0xFF) as u8, (native >> 8 & 0xFF) as u8, (native >> 16 & 0xFF) as u8), ..plan }
+}
+
+/// A colour a custom surface draws in its own recipe (`dark`: light ink on a dark fill), as High
+/// Contrast paints it. Straight RGBA in 0..1. A faint overlay (hover, pressed, divider, control
+/// fill: alpha below 0.2) is dropped, since no system colour keeps the text over it legible (a
+/// surface that knows its selection paints the selection pair itself); the system colours stay
+/// as they are; a saturated colour (accent, focus line, selection, close button) is the
+/// highlight; a colour near the recipe's own fill is the window colour; any other (text, dimmed
+/// or disabled text, glyphs, lines) is the window text colour, opaque.
+pub fn recolor(c: [f32; 4], hc: &Contrast, dark: bool) -> [f32; 4] {
+    let [r, g, b, a] = c;
+    let opaque = |(r, g, b): (u8, u8, u8)| [f32::from(r) / 255.0, f32::from(g) / 255.0, f32::from(b) / 255.0, 1.0];
+    let close = |s: (u8, u8, u8)| [(r, s.0), (g, s.1), (b, s.2)].iter().all(|&(c, s)| (c * 255.0 - f32::from(s)).abs() < 0.5);
+    if a <= 0.0 {
+        return c;
+    }
+    if a < 0.2 {
+        return [r, g, b, 0.0];
+    }
+    if let Some(&own) = [hc.window, hc.text, hc.highlight, hc.highlight_text].iter().find(|&&s| close(s)) {
+        return opaque(own);
+    }
+    let (max, min) = (r.max(g).max(b), r.min(g).min(b));
+    if max - min > 0.25 {
+        return opaque(hc.highlight);
+    }
+    let fill = f32::from(theme_base(dark).0) / 255.0;
+    if ((r + g + b) / 3.0 - fill).abs() < 0.3 { opaque(hc.window) } else { opaque(hc.text) }
 }
 
 #[cfg(test)]
@@ -220,15 +297,60 @@ mod tests {
         assert_eq!((p.base, p.dark), ((0xF3, 0xF3, 0xF3), false));
     }
 
+    /// High Contrast Desert (light) and Aquatic (dark), Windows 11's own values.
+    const DESERT: Contrast = Contrast { window: (0xFF, 0xFA, 0xEF), text: (0x3D, 0x3D, 0x3D), highlight: (0x90, 0x39, 0x09), highlight_text: (0xFF, 0xF5, 0xE3) };
+    const AQUATIC: Contrast = Contrast { window: (0x20, 0x20, 0x20), text: (0xFF, 0xFF, 0xFF), highlight: (0x8E, 0xE3, 0xF0), highlight_text: (0x26, 0x3B, 0x50) };
+
     #[test]
-    fn high_contrast_fills_every_surface_with_the_system_window_colour() {
-        let hc = Env { high_contrast: Some((0, 0, 0x30)), ..DARK };
-        for m in Material::ALL {
-            for kind in [Kind::Popup, Kind::Framed] {
-                let p = plan(m, 40, kind, hc);
-                assert_eq!((p.route, p.base, p.alpha, p.accent), (Route::Solid, (0, 0, 0x30), 1.0, 0), "{m:?} {kind:?}");
+    fn high_contrast_fills_every_surface_with_the_system_pair_without_tint_or_oled() {
+        for (hc, dark) in [(DESERT, false), (AQUATIC, true)] {
+            let env = Env { high_contrast: Some(hc), ..DARK };
+            for m in Material::ALL {
+                for kind in [Kind::Popup, Kind::Framed] {
+                    let p = plan(m, 40, kind, env);
+                    assert_eq!((p.route, p.base, p.alpha, p.accent), (Route::Solid, hc.window, 1.0, 0), "{m:?} {kind:?}");
+                    assert_eq!((p.contrast, p.dark, p.dwm_dark()), (Some(hc), true, dark), "{m:?} {kind:?}");
+                }
+                assert_eq!(resolve(Part::Menus, Style { material: m, opacity: 100 }, env).contrast, Some(hc));
             }
         }
+        assert_eq!(plan(Material::Acrylic, 40, Kind::Popup, DARK).contrast, None);
+    }
+
+    #[test]
+    fn high_contrast_recolours_text_fills_and_accents_with_the_system_colours() {
+        let rgb = |c: (u8, u8, u8)| [f32::from(c.0) / 255.0, f32::from(c.1) / 255.0, f32::from(c.2) / 255.0, 1.0];
+        let white = [1.0, 1.0, 1.0, 1.0];
+        let accent = [96.0 / 255.0, 205.0 / 255.0, 1.0, 1.0];
+        let hover = [1.0, 1.0, 1.0, 0.0605];
+        let control = [30.0 / 255.0, 30.0 / 255.0, 30.0 / 255.0, 0.85];
+        let black_text = [0.0, 0.0, 0.0, 0.896];
+        for hc in [DESERT, AQUATIC] {
+            // The dark recipe's white text is the window text, on a light palette too.
+            assert_eq!(recolor(white, &hc, true), rgb(hc.text));
+            assert_eq!(recolor(black_text, &hc, false), rgb(hc.text));
+            assert_eq!(recolor(accent, &hc, true), rgb(hc.highlight));
+            assert_eq!(recolor(control, &hc, true), rgb(hc.window));
+            assert_eq!(recolor(hover, &hc, true)[3], 0.0);
+            // Disabled text (36 %) stays readable.
+            assert_eq!(recolor([1.0, 1.0, 1.0, 0.36], &hc, true), rgb(hc.text));
+            // System colours already resolved stay as they are.
+            for c in [hc.window, hc.text, hc.highlight, hc.highlight_text] {
+                assert_eq!(recolor(rgb(c), &hc, true), rgb(c));
+            }
+            assert_eq!(recolor([0.5, 0.5, 0.5, 0.0], &hc, true)[3], 0.0);
+        }
+    }
+
+    #[test]
+    fn transparent_keeps_the_native_rgb_of_each_surface_and_its_planned_alpha() {
+        // The menus' native tint 0xE62C2C2C, the light taskbar's 0xFFEEEEEE, Mica's #202020.
+        for (native, rgb) in [(0xE62C_2C2Cu32, (0x2C, 0x2C, 0x2C)), (0xFFEE_EEEE, (0xEE, 0xEE, 0xEE)), (0x0011_2233, (0x33, 0x22, 0x11))] {
+            let p = with_native_rgb(plan(Material::Transparent, 100, Kind::Popup, DARK), native);
+            assert_eq!((p.route, p.base, p.accent, p.alpha), (Route::AccentClear, rgb, 255, 0.0));
+        }
+        let acrylic = plan(Material::Acrylic, 58, Kind::Popup, DARK);
+        assert_eq!(with_native_rgb(acrylic, 0xE62C_2C2C), acrylic);
     }
 
     #[test]
