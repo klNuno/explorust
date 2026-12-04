@@ -8,6 +8,7 @@
 //! `WM_QUIT`. A panic is caught and logged by the shell, which starts `run()` again.
 
 pub mod layout;
+pub mod peek;
 pub mod toggle;
 pub mod transcoded;
 
