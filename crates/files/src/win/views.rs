@@ -1,6 +1,7 @@
 //! Each Files window has its own STA for native view calls. The bus thread dispatches jobs.
 
-use super::{frame, gfx, inbox::Inbox, log, shell, ui_language};
+use super::{frame, gfx, inbox::Inbox, log, place, shell, ui_language};
+use crate::placement::Placement;
 use crate::start_folder::StartFolder;
 use shell::Pidl;
 use std::cell::RefCell;
@@ -20,7 +21,7 @@ pub enum Destination {
 
 pub struct Open {
     pub destination: Destination,
-    pub position: Option<(i32, i32)>,
+    pub placement: Placement,
     pub requested: Instant,
     pub queued_ms: u32,
 }
@@ -57,7 +58,8 @@ thread_local! {
 pub fn open_folder(place: Pidl, at: Option<(i32, i32)>) {
     OWNER.with(|owner| {
         if let Some(owner) = owner.borrow().upgrade() {
-            owner.open(Open { destination: Destination::Folder(place), position: at, requested: Instant::now(), queued_ms: 0 });
+            let placement = at.map_or_else(|| Placement::Center(Some(place::launch_monitor())), |(x, y)| Placement::At(x, y));
+            owner.open(Open { destination: Destination::Folder(place), placement, requested: Instant::now(), queued_ms: 0 });
         }
     });
 }
@@ -93,7 +95,7 @@ impl Windows {
             if state.spare.as_ref().is_some_and(|spare| spare.spare_for != Some(start)) {
                 state.retire_spare();
             }
-            if request.position.is_none()
+            if matches!(request.placement, Placement::Center(_))
                 && let Some(spare) = state.spare.take_if(|spare| spare.ready.load(Ordering::Acquire))
                 && spare.inbox.send(Job::Show(Open { destination: Destination::Start(start), ..request }))
             {
@@ -101,7 +103,8 @@ impl Windows {
                 return;
             }
         }
-        let at = request.position.unwrap_or_else(|| state.position());
+        let cascade = state.position();
+        let at = request.placement.origin(cascade);
         if let Some(window) = self.spawn(at, Some(request), None) {
             state.open.push(window);
         }
@@ -286,8 +289,12 @@ fn resolve(destination: &Destination) -> Option<(Pidl, Option<Pidl>, String)> {
     }
 }
 
-fn show(hwnd: HWND, place: &Pidl, label: &str, request: &Open, prepared: bool) {
-    frame::show(hwnd, place);
+fn show(hwnd: HWND, folder: &Pidl, label: &str, request: &Open, prepared: bool) {
+    // A tab torn off keeps the point it was dropped at, a restored window its cascade step.
+    if let Some(launch) = request.placement.center_on() && let Some(at) = place::center(hwnd, launch) {
+        log::line(&format!("open {label}: placed at {},{} {}x{}", at.left, at.top, at.width(), at.height()));
+    }
+    frame::show(hwnd, folder);
     let revealed = request.requested.elapsed().as_secs_f64() * 1000.0;
     let origin = if prepared { "prepared window" } else { "new window" };
     log::line(&format!(

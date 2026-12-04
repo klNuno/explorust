@@ -10,6 +10,7 @@ use crate::text::Strings;
 use crate::win::chrome::{self, TabView};
 use crate::win::details::Pane;
 use crate::win::gfx::{Canvas, Shared};
+use crate::completions::Completions;
 use crate::restyle::Restyle;
 use crate::win::shell::{self, Pidl};
 use crate::win::tab::{self, Tab};
@@ -51,6 +52,31 @@ const MSG_MIDDLE: u32 = 0x8000 + 0x125;
 const MSG_HISTORY: u32 = 0x8000 + 0x12D;
 /// A restyle deferred while the frame was borrowed.
 const MSG_RESTYLE: u32 = 0x8000 + 0x131;
+/// A new tab's folder resolved off this window's STA waits in its frame's `new_tabs`.
+const MSG_NEW_TAB: u32 = 0x8000 + 0x132;
+
+/// Resolves `folder` on its own STA and queues it on the frame's `new_tabs` with a payload-free
+/// wake to `hwnd`, so a slow redirected folder never freezes a live window. The frame owns the
+/// result: closing it drops what its window never took.
+fn resolve_new_tab(hwnd: HWND, folder: crate::start_folder::StartFolder, queue: Arc<Completions<Option<Pidl>>>) {
+    let target = hwnd.0 as isize;
+    let spawned = std::thread::Builder::new().name("files-new-tab".into()).spawn(move || {
+        // SAFETY: an STA for this thread's Shell parsing, released before it ends.
+        let ole = unsafe { windows::Win32::System::Ole::OleInitialize(None) }.is_ok();
+        let t = Instant::now();
+        let start = shell::open_start_folder(folder);
+        log::line(&format!("new tab {folder:?} resolved in {:.1} ms off the window thread", t.elapsed().as_secs_f64() * 1000.0));
+        if !queue.push(start, || unsafe { PostMessageW(Some(HWND(target as _)), MSG_NEW_TAB, WPARAM(0), LPARAM(0)) }.is_ok()) {
+            log::line(&format!("new tab {folder:?}: its window closed first"));
+        }
+        if ole {
+            unsafe { windows::Win32::System::Ole::OleUninitialize() };
+        }
+    });
+    if let Err(e) = spawned {
+        log::line(&format!("new tab: no resolver thread: {e}"));
+    }
+}
 const TIMER_SEARCH: usize = 2;
 const TIMER_CLIPBOARD_NOTICE: usize = 3;
 const TIMER_ADDRESS_SCROLL: usize = 4;
@@ -102,6 +128,8 @@ pub struct Frame {
     select: Option<Pidl>,
     /// A tab dragged off the strip, torn into a new window on release.
     tear: Option<usize>,
+    /// New tabs resolved off this window's STA, until the window opens them or closes.
+    new_tabs: Arc<Completions<Option<Pidl>>>,
 }
 
 struct FrameSlot {
@@ -112,6 +140,8 @@ struct FrameSlot {
     operation_wake: Cell<Option<usize>>,
     /// A style change that arrived while the frame was borrowed (a nested menu or COM loop).
     restyle: Restyle,
+    /// A new tab's wake that arrived while the frame was borrowed.
+    new_tab_wake: Cell<bool>,
 }
 
 impl FrameSlot {
@@ -130,6 +160,9 @@ impl FrameSlot {
         }
         if let Some(worker) = self.operation_wake.take() {
             unsafe { let _ = PostMessageW(Some(hwnd), operations::MSG_OPERATION, WPARAM(worker), LPARAM(0)); }
+        }
+        if self.new_tab_wake.replace(false) {
+            unsafe { let _ = PostMessageW(Some(hwnd), MSG_NEW_TAB, WPARAM(0), LPARAM(0)); }
         }
         if self.restyle.borrow_ended() {
             unsafe { let _ = PostMessageW(Some(hwnd), MSG_RESTYLE, WPARAM(0), LPARAM(0)); }
@@ -321,12 +354,14 @@ pub fn create(place: &Pidl, x: i32, y: i32, reload_folder: Arc<Mutex<Option<Stri
             sw_cookie: None,
             select: None,
             tear: None,
+            new_tabs: Arc::default(),
         };
         let rc = Rc::new(FrameSlot {
             frame: RefCell::new(frame), navigation_wake: Cell::new(false), search_wake: Cell::new(false),
             crumb_wake: Cell::new(false),
             operation_wake: Cell::new(None),
             restyle: Restyle::default(),
+            new_tab_wake: Cell::new(false),
         });
         FRAMES.with(|f| f.borrow_mut().push((hwnd, rc.clone())));
         // The frame becomes the whole window except Windows' resize borders.
@@ -1054,12 +1089,28 @@ impl Frame {
     }
 
     fn new_tab(&mut self) {
-        if let Some(home) = shell::home() {
-            if let Err(e) = self.add_tab(&home) {
-                log::line(&format!("new tab failed: {e}"));
-            }
-            self.sync_edit();
+        let folder = shell::new_tab_folder();
+        if folder.may_block() {
+            resolve_new_tab(self.hwnd, folder, Arc::clone(&self.new_tabs));
+        } else if let Some(start) = shell::open_start_folder(folder) {
+            self.open_new_tab(&start);
         }
+    }
+
+    /// Opens the new tabs the resolver queued.
+    fn new_tab_results(&mut self) {
+        while let Some(start) = self.new_tabs.take() {
+            if let Some(start) = start {
+                self.open_new_tab(&start);
+            }
+        }
+    }
+
+    fn open_new_tab(&mut self, start: &Pidl) {
+        if let Err(e) = self.add_tab(start) {
+            log::line(&format!("new tab failed: {e}"));
+        }
+        self.sync_edit();
     }
 
     fn command(&mut self, c: Cmd, k: f32) {
@@ -2051,6 +2102,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 BROWSES.with(|pending| pending.borrow_mut().retain(|(window, _, _)| *window != hwnd));
                 NAVIGATION.with(|pending| pending.borrow_mut().retain(|(window, _, _)| *window != hwnd));
                 if let Some(Some(c)) = with(hwnd, |f| {
+                    f.new_tabs.close();
                     f.operations.take();
                     f.search_worker.take();
                     f.tabs.clear();
@@ -2083,6 +2135,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             MSG_MIDDLE => {
                 with(hwnd, |f| f.middle_open());
+                LRESULT(0)
+            }
+            MSG_NEW_TAB => {
+                if let Some(slot) = find(hwnd) && slot.with(hwnd, Frame::new_tab_results).is_none() {
+                    // A toolbar menu or COM call dispatched it while the frame is borrowed: the
+                    // folder stays queued and the wake comes back once the borrow ends.
+                    slot.new_tab_wake.set(true);
+                }
                 LRESULT(0)
             }
             MSG_HISTORY => {
