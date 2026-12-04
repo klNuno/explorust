@@ -16,7 +16,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::HWND;
 
-const EXPLORER_RESTARTS: usize = 3;
+const EXPLORER_RESTARTS: u32 = 3;
 const EXPLORER_RESTART_WAIT: Duration = Duration::from_secs(15);
 const VERDICT_LIMIT: Duration = Duration::from_secs(
     launch_timing::NATIVE_BUDGET.as_secs()
@@ -66,12 +66,16 @@ pub fn run_worker() -> u32 {
         |cancel| {
             // Windows can restart Explorer while the switch waits (seen twice on his PC right
             // after an install): start over against the new one instead of giving up.
-            for _ in 0..EXPLORER_RESTARTS {
+            for attempt in 1.. {
                 match switch(&worker, &guard, &exe, cancel) {
-                    Ok(Outcome::ExplorerRestarted) => {
+                    Ok(Outcome::ExplorerRestarted) if attempt < EXPLORER_RESTARTS => {
                         log::line("switch: Explorer restarted while waiting; starting over");
                         wait_for_explorer_taskbar(cancel);
+                        if cancel_requested(cancel) {
+                            return Ok(cancelled());
+                        }
                     }
+                    Ok(Outcome::ExplorerRestarted) => break,
                     other => return other,
                 }
             }
@@ -174,7 +178,15 @@ fn switch(
     let Some((tray, pid)) = taskbar::explorer_window() else {
         return Err("no Explorer taskbar in this session".into());
     };
-    let explorer_process = Child::monitor(pid)?;
+    // Explorer can end between reading its taskbar and opening it: that is a restart too.
+    let restarted = |e: String| match taskbar::explorer_window() == Some((tray, pid)) {
+        true => Err(e),
+        false => Ok(Outcome::ExplorerRestarted),
+    };
+    let explorer_process = match Child::monitor(pid) {
+        Ok(process) => process,
+        Err(e) => return restarted(e),
+    };
     let worker_pid = std::process::id();
     let stamp = reopen::guard_stamp(worker_pid)
         .ok_or("could not identify the switch worker for the Files handoff")?;
@@ -190,7 +202,10 @@ fn switch(
         };
         // Just collect the legacy guard's handle. The previous guard still watches Explorer
         // throughout the cancellable preparation, including if a new file operation starts.
-        let previous = previous_guard(pid, guard)?;
+        let previous = match previous_guard(pid, guard) {
+            Ok(previous) => previous,
+            Err(e) => return restarted(e),
+        };
         if !explorer::file_operations() && !cancel_requested(cancel) {
             break (watcher, previous);
         }
