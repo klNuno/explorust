@@ -382,7 +382,8 @@ fn create(class: &HSTRING) -> windows_core::Result<()> {
         let (window, settled) = if settings.autohide {
             // Cloaked, then shown on its park out of sight, or hidden there ([`crate::presence`]).
             let next = presence::presence(true, false, 0.0, || super::presence::park_clear(monitor, h_px));
-            let (now, moved) = super::presence::move_to(hwnd, monitor.left, park(h_px), presence::HIDDEN, next);
+            let left = super::presence::bar_span(monitor, h_px).0;
+            let (now, moved) = super::presence::move_to(hwnd, left, park(h_px), presence::HIDDEN, next);
             (now, presence::settled(now, next, moved))
         } else {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -529,8 +530,9 @@ fn place(hwnd: HWND, monitor: RECT, theme: &Theme, top_for: impl FnOnce(i32) -> 
     unsafe {
         let dpi = GetDpiForWindow(hwnd).max(96);
         let h_px = G::bar_height_px(dpi);
-        let width = monitor.right - monitor.left;
-        SetWindowPos(hwnd, Some(HWND_TOPMOST), monitor.left, top_for(h_px), width, h_px, SWP_NOACTIVATE)?;
+        let (left, right) = super::presence::bar_span(monitor, h_px);
+        let width = right - left;
+        SetWindowPos(hwnd, Some(HWND_TOPMOST), left, top_for(h_px), width, h_px, SWP_NOACTIVATE)?;
         let scene = Scene::new(hwnd, width as u32, h_px as u32, dpi as f32 / 96.0, theme)?;
         Ok((h_px, scene))
     }
@@ -1347,7 +1349,9 @@ impl Bar {
     /// Moves the bar to its slide spot, noting whether the window is now as the slide wants it.
     fn place_slide(&self) {
         let next = self.wanted();
-        let (now, moved) = super::presence::move_to(self.hwnd, self.monitor.left, self.slide_top(self.h_px), self.window.get(), next);
+        // The left `place` gave it, 1 px in from a neighbour monitor's edge (`geom::bar_span`).
+        let left = self.window_rect().left;
+        let (now, moved) = super::presence::move_to(self.hwnd, left, self.slide_top(self.h_px), self.window.get(), next);
         self.window.set(now);
         self.settled.set(presence::settled(now, next, moved));
     }
@@ -1363,7 +1367,7 @@ impl Bar {
         // SAFETY: reads the foreground window.
         let fg = unsafe { GetForegroundWindow() };
         let held_open = self.thumbs.is_some() || self.side().flyout.is_some() || fg == self.hwnd || tasks::holds_bar(fg);
-        let bar = super::appbars::to_rect(self.window_rect());
+        let bar = S::hold_rect(super::appbars::to_rect(self.monitor), super::appbars::to_rect(self.window_rect()));
         if !cursor_read || !S::should_hide(bar, pt.x, pt.y, held_open) {
             // SAFETY: a timer on our own window.
             unsafe { SetTimer(Some(self.hwnd), TIMER_HIDE, S::HIDE_DELAY_MS, None) };

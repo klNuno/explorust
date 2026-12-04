@@ -141,6 +141,12 @@ pub fn at_reveal_edge(monitor: Rect, x: i32, y: i32) -> bool {
     contains(edge, x, y)
 }
 
+/// What keeps the shown bar up under the pointer: its window's rows across its whole monitor, so
+/// the columns `geom::bar_span` keeps off a neighbour monitor hold it like the edge that reveals it.
+pub fn hold_rect(monitor: Rect, window: Rect) -> Rect {
+    Rect::new(monitor.left, window.top, monitor.right, window.bottom)
+}
+
 pub fn should_hide(bar: Rect, x: i32, y: i32, held_open: bool) -> bool {
     !held_open && !contains(bar, x, y)
 }
@@ -245,6 +251,18 @@ mod tests {
         assert!(should_hide(bar, 640, 751, false));
         assert!(should_hide(bar, 1280, 799, false));
         assert!(!should_hide(bar, 640, 751, true));
+    }
+
+    #[test]
+    fn the_columns_kept_off_a_neighbour_monitor_hold_the_bar() {
+        let monitor = Rect::new(0, 0, 3840, 2160);
+        let window = Rect::new(1, 2112, 3839, 2160);
+        assert!(at_reveal_edge(monitor, 0, 2159), "the corner reveals the bar");
+        assert!(should_hide(window, 0, 2159, false), "the window alone would hide it again");
+        let hold = hold_rect(monitor, window);
+        assert!(!should_hide(hold, 0, 2159, false));
+        assert!(!should_hide(hold, 3839, 2159, false));
+        assert!(should_hide(hold, 0, 2111, false));
     }
 
     #[test]

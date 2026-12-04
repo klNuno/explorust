@@ -37,6 +37,20 @@ pub const HOVER_OUT_MS: f32 = 167.0;
 /// Pressed icon scale.
 pub const PRESS_SCALE: f32 = 0.86;
 
+/// The bar's left and right screen x on `monitor`: the monitor's width, less 1 px at each edge
+/// another monitor of `all` shares within the bar's rows (`top` down to the monitor's bottom).
+///
+/// Measured on a three-monitor desktop: a window with a system acrylic backdrop flush against an
+/// edge a neighbour shares shows DWM's flat grey fill instead of its backdrop for a frame each
+/// time a window shows or hides on that neighbour (55 grey frames in 3 s), and none 1 px off it.
+/// Its other edges stay flush, like Windows' bar.
+pub fn bar_span(monitor: crate::appbar::Rect, top: i32, all: &[crate::appbar::Rect]) -> (i32, i32) {
+    let rows = |o: &&crate::appbar::Rect| **o != monitor && o.top < monitor.bottom && o.bottom > top;
+    let left = monitor.left + all.iter().filter(rows).any(|o| o.right == monitor.left) as i32;
+    let right = monitor.right - all.iter().filter(rows).any(|o| o.left == monitor.right) as i32;
+    (left, right)
+}
+
 /// Bar height in physical pixels at `dpi`.
 pub fn bar_height_px(dpi: u32) -> i32 {
     ((BAR_H * dpi as f32) / 96.0).round() as i32
@@ -141,6 +155,22 @@ pub(crate) fn acknowledge_launch(press: &mut f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_bar_keeps_off_an_edge_a_neighbour_shares_within_its_rows() {
+        use crate::appbar::Rect;
+        let primary = Rect::new(0, 0, 3840, 2160);
+        let left = Rect::new(-1440, -263, 0, 2297);
+        let right_high = Rect::new(3840, 481, 6400, 1921);
+        let top = 2160 - 48;
+        assert_eq!(bar_span(primary, top, &[primary]), (0, 3840), "alone: flush");
+        assert_eq!(bar_span(primary, top, &[left, primary, right_high]), (1, 3840), "the right one ends above the bar");
+        let right_low = Rect::new(3840, 1000, 6400, 2440);
+        assert_eq!(bar_span(primary, top, &[primary, right_low]), (0, 3839));
+        assert_eq!(bar_span(primary, top, &[Rect::new(-1920, 0, 0, 1080)]), (0, 3840), "the left one ends above the bar");
+        assert_eq!(bar_span(primary, top, &[Rect::new(-1920, 0, 0, top)]), (0, 3840), "it ends at the bar's top row");
+        assert_eq!(bar_span(primary, top, &[Rect::new(-1920, 2160, 0, 3240)]), (0, 3840), "below, corner to corner");
+    }
 
     #[test]
     fn tray_bounds_use_physical_client_pixels() {
