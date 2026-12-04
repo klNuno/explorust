@@ -17,6 +17,7 @@ pub mod jump;
 pub mod lent;
 pub mod media_queue;
 pub mod model;
+pub mod presence;
 pub mod quick;
 #[cfg(any(target_os = "windows", test))]
 mod reorder;
