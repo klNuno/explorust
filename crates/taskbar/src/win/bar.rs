@@ -376,12 +376,12 @@ fn create(class: &HSTRING) -> windows_core::Result<()> {
         let theme = current_theme();
         style_bar(hwnd);
         let settings = settings::read();
-        let park = |h_px| super::presence::park(monitor, h_px).top;
+        let park = |h_px| S::slide_top(monitor.bottom, h_px, 0.0);
         let (h_px, scene) = place(hwnd, monitor, &theme, |h_px| if settings.autohide { park(h_px) } else { monitor.bottom - h_px })?;
-        let hidden = Presence { visible: false, cloaked: false };
         let window = if settings.autohide {
-            // Cloaked, then shown on its park out of sight ([`crate::presence`]).
-            super::presence::move_to(hwnd, monitor.left, park(h_px), hidden, presence::presence(true, false, 0.0)).0
+            // Cloaked, then shown on its park out of sight, or hidden there ([`crate::presence`]).
+            let next = presence::presence(true, false, 0.0, || super::presence::park_clear(monitor, h_px));
+            super::presence::move_to(hwnd, monitor.left, park(h_px), presence::HIDDEN, next).0
         } else {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             Presence { visible: true, cloaked: false }
@@ -528,7 +528,7 @@ fn place(hwnd: HWND, monitor: RECT, theme: &Theme, top_for: impl FnOnce(i32) -> 
         let dpi = GetDpiForWindow(hwnd).max(96);
         let h_px = G::bar_height_px(dpi);
         let width = monitor.right - monitor.left;
-        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), monitor.left, top_for(h_px), width, h_px, SWP_NOACTIVATE);
+        SetWindowPos(hwnd, Some(HWND_TOPMOST), monitor.left, top_for(h_px), width, h_px, SWP_NOACTIVATE)?;
         let scene = Scene::new(hwnd, width as u32, h_px as u32, dpi as f32 / 96.0, theme)?;
         Ok((h_px, scene))
     }
@@ -1211,16 +1211,16 @@ impl Bar {
 
     /// Auto-hide: starts sliding the bar in or out.
     fn slide_to(&mut self, show: bool) {
-        if !self.settings.autohide || self.want_shown == show {
+        if !presence::rearms(self.settings.autohide, self.want_shown, show, self.window.get().cloaked) {
             return;
         }
         self.want_shown = show;
         self.slide_at = Instant::now();
         log::line(&format!("autohide: {}", if show { "show" } else { "hide" }));
         self.slide_retries = 0;
-        if show && self.shown <= 0.0 {
-            // Uncloaked on its park, out of sight, a slide step before it moves into view.
-            self.place_slide();
+        if show {
+            // Uncloaked where it waits, out of sight, a slide step before it moves into view.
+            self.window.set(super::presence::reveal_first(self.hwnd, self.window.get()));
         }
         // SAFETY: timers on our own window.
         unsafe {
@@ -1233,7 +1233,7 @@ impl Bar {
     fn sync_reveal_timer(&self) {
         // SAFETY: these timers belong to the bar on this thread.
         unsafe {
-            if self.settings.autohide && !self.want_shown {
+            if self.settings.autohide && presence::reveal_due(self.want_shown, self.window.get().cloaked) {
                 SetTimer(Some(self.hwnd), TIMER_REVEAL, REVEAL_CHECK_MS, None);
             } else {
                 let _ = KillTimer(Some(self.hwnd), TIMER_REVEAL);
@@ -1252,7 +1252,7 @@ impl Bar {
     }
 
     fn maybe_reveal(&mut self) {
-        if !self.settings.autohide || self.want_shown {
+        if !self.settings.autohide || !presence::reveal_due(self.want_shown, self.window.get().cloaked) {
             return;
         }
         let mut pt = POINT::default();
@@ -1278,7 +1278,8 @@ impl Bar {
     fn surface_reveal(&mut self, event: Option<HWND>) {
         // SAFETY: a plain query.
         let current = unsafe { GetForegroundWindow() };
-        let (autohide, shown, cached) = (self.settings.autohide, self.want_shown, self.side().proto.get().appbars.fullscreen);
+        let shown = !presence::reveal_due(self.want_shown, self.window.get().cloaked);
+        let (autohide, cached) = (self.settings.autohide, self.side().proto.get().appbars.fullscreen);
         if !autohide || shown {
             return;
         }
@@ -1322,28 +1323,37 @@ impl Bar {
         let more = presence::keep_sliding(at_target, settled, self.slide_retries);
         if at_target && !settled {
             self.slide_retries += 1;
-            if !more {
+            let want = self.wanted();
+            if !more && presence::needs_recovery(self.window.get(), want) {
+                self.window.set(super::presence::recover(self.hwnd, self.monitor.left, self.slide_top(self.h_px), self.window.get()));
+                self.sync_reveal_timer();
+            } else if !more {
                 log::line(&format!("autohide: gave up, the bar is {:?}", self.window.get()));
             }
         }
         more
     }
 
-    /// Where the slide has the bar, `h_px` tall: its park out of sight, on the slide or in place.
+    /// Where the slide has the bar, `h_px` tall: right under its monitor out of sight, on the
+    /// slide or in place.
     fn slide_top(&self, h_px: i32) -> i32 {
-        let shown_top = self.monitor.bottom - h_px;
         // Auto-hide just turned off still slides the bar back in.
         if !self.settings.autohide && self.shown >= 1.0 {
-            return shown_top;
+            return self.monitor.bottom - h_px;
         }
         let k = if self.want_shown { S::ease_out(self.shown) } else { 1.0 - S::ease_out(1.0 - self.shown) };
-        let park = super::presence::park(self.monitor, h_px);
-        presence::top(park, shown_top, S::slide_top(self.monitor.bottom, h_px, k), k)
+        S::slide_top(self.monitor.bottom, h_px, k)
+    }
+
+    /// The window state the slide wants now; out of sight, cloaked only on a park clear of every
+    /// monitor at this moment.
+    fn wanted(&self) -> Presence {
+        presence::presence(self.settings.autohide, self.want_shown, self.shown, || super::presence::park_clear(self.monitor, self.h_px))
     }
 
     /// Moves the bar to its slide spot; true once the window is as the slide wants it.
     fn place_slide(&self) -> bool {
-        let next = presence::presence(self.settings.autohide, self.want_shown, self.shown);
+        let next = self.wanted();
         let (now, moved) = super::presence::move_to(self.hwnd, self.monitor.left, self.slide_top(self.h_px), self.window.get(), next);
         self.window.set(now);
         presence::settled(now, next, moved)
