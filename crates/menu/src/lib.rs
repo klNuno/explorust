@@ -11,6 +11,7 @@
 //! A part calls [`hook`] with each shell view it creates: right-click, the menu key and
 //! Shift+F10 on that view then show this menu instead of the classic one.
 
+pub mod base;
 pub mod keys;
 pub mod model;
 pub use model::CommandItem;

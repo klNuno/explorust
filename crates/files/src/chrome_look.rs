@@ -38,6 +38,24 @@ pub fn layer(material: Material, base: Option<Rgba>, row: Rgba, contrast: bool) 
     }
 }
 
+/// What a chrome row paints, as the canvas brush takes it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Paint {
+    /// Already the colour of its role (High Contrast's window colour): drawn as it is.
+    Resolved(Rgba),
+    /// A colour of the surface's own recipe, which the window's roles may still recolour.
+    Recipe(Rgba),
+}
+
+/// A row as [`layer`] lays it, marked for the brush. In High Contrast the row is the window's
+/// own colour: recoloured again as a recipe colour, a light palette's window colour would read
+/// as text (white in the dark recipe) and paint the row in the text colour, under text of that
+/// same colour.
+pub fn row(material: Material, base: Option<Rgba>, row: Rgba, contrast: bool) -> Paint {
+    let out = layer(material, base, row, contrast);
+    if contrast && base.is_some() { Paint::Resolved(out) } else { Paint::Recipe(out) }
+}
+
 /// `top` over `under`, straight alpha.
 fn over(top: Rgba, under: Rgba) -> Rgba {
     let a = top.a + under.a * (1.0 - top.a);
@@ -85,6 +103,40 @@ mod tests {
         assert_eq!(solid.a, 1.0);
         assert_eq!(layer(Material::Oled, None, ROW, false), Rgba { r: 0.0, g: 0.0, b: 0.0, a: 1.0 });
         assert_eq!(layer(Material::Transparent, None, ROW, false).a, 0.0);
+    }
+
+    /// The brush's mapping ([`crate::win::gfx::Canvas`]): a recipe colour goes through the roles.
+    fn painted(p: Paint, roles: &render::style::roles::Roles) -> Rgba {
+        match p {
+            Paint::Resolved(c) => c,
+            Paint::Recipe(c) => {
+                let [r, g, b, a] = roles.ink([c.r, c.g, c.b, c.a]);
+                Rgba { r, g, b, a }
+            }
+        }
+    }
+
+    #[test]
+    fn a_light_high_contrast_palette_paints_its_rows_in_the_window_colour_not_the_text_colour() {
+        use render::style::material::{Contrast, Plan, Route};
+        use render::style::roles::Roles;
+        // Desert, and the palette g1 showed with the High Contrast flag on and Windows' normal
+        // colours (window white, text black, highlight #0078D4), and Night sky.
+        let desert = Contrast { window: (0xFF, 0xFA, 0xEF), text: (0x3D, 0x3D, 0x3D), highlight: (0x90, 0x39, 0x09), highlight_text: (0xFF, 0xF5, 0xE3) };
+        let normal = Contrast { window: (0xFF, 0xFF, 0xFF), text: (0, 0, 0), highlight: (0x00, 0x78, 0xD4), highlight_text: (0xFF, 0xFF, 0xFF) };
+        let night = Contrast { window: (0, 0, 0), text: (0xFF, 0xFF, 0xFF), highlight: (0xD6, 0xB4, 0xFD), highlight_text: (0x2B, 0x2B, 0x2B) };
+        for hc in [desert, normal, night] {
+            let plan = Plan { route: Route::Solid, base: hc.window, alpha: 1.0, keep_active: false, dark: true, accent: 0, contrast: Some(hc) };
+            let roles = Roles::of(&plan);
+            let (r, g, b) = hc.window;
+            let window = Rgba { r: f32::from(r) / 255.0, g: f32::from(g) / 255.0, b: f32::from(b) / 255.0, a: 1.0 };
+            for m in [Material::Windows, Material::Acrylic, Material::Mica, Material::Transparent, Material::Oled] {
+                assert_eq!(painted(row(m, Some(window), ROW, true), &roles), window, "{m:?} window {:?}", hc.window);
+            }
+        }
+        // Outside High Contrast the row stays a recipe colour, unchanged by the roles.
+        let own = Roles::recipe(true);
+        assert_eq!(painted(row(Material::Mica, None, ROW, false), &own), ROW);
     }
 
     #[test]

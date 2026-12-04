@@ -344,7 +344,14 @@ pub(super) unsafe extern "system" fn window_proc(
                 launch(with(|ui| ui.key(VIRTUAL_KEY(wp.0 as u16))).flatten());
             }
             WM_SETTINGCHANGE | WM_ACTIVATEAPP => {
+                if msg == WM_SETTINGCHANGE {
+                    with(Window::restyle);
+                }
                 with(Window::reload_values);
+            }
+            WM_THEMECHANGED | WM_SYSCOLORCHANGE | WM_DWMCOMPOSITIONCHANGED | WM_POWERBROADCAST => {
+                with(Window::restyle);
+                return DefWindowProcW(hwnd, msg, wp, lp);
             }
             WM_TIMER if wp.0 == TIMER_SAVE => {
                 with(Window::flush_opacity);

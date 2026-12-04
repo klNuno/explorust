@@ -430,13 +430,16 @@ unsafe extern "system" fn subclass(
 }
 
 /// Applies `style` to a window that is not bound to a surface (Settings' own window), with
-/// Files' rules for a framed window and the shell popups' rules otherwise.
-pub fn apply(hwnd: HWND, frame: WindowStyle, style: Style) {
+/// Files' rules for a framed window and the shell popups' rules otherwise, in Windows' state
+/// now. Returns the plan the window paints with: the solid one when DWM refused the material.
+pub fn apply(hwnd: HWND, frame: WindowStyle, style: Style) -> Plan {
     let part = if frame.popup { Part::Start } else { Part::Files };
     let plan = material::with_native_rgb(plan_for(part, style, read_env()), native_rgb(frame.native));
-    if !apply_plan(hwnd, frame, plan) {
+    let applied = apply_plan(hwnd, frame, plan);
+    if !applied {
         let _ = apply_plan(hwnd, frame, material::settle(plan, false));
     }
+    material::settle(plan, applied)
 }
 
 /// Accent policies and system backdrops are mutually exclusive: the unused one is cleared on

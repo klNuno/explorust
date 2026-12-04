@@ -43,6 +43,24 @@ struct Window {
     pending_opacity: Option<(Part, u8)>,
     tracking: bool,
     exe: PathBuf,
+    /// The opaque fill under the layers while no material is drawn ([`settings::backdrop::fill`]).
+    base: Option<[f32; 4]>,
+}
+
+/// Settings' own material (Mica with the shell popups' rules) in Windows' state now, and the
+/// fill it paints under its layers when DWM draws none. Called again when that state changes.
+fn apply_material(hwnd: HWND) -> Option<[f32; 4]> {
+    let plan = style::apply(
+        hwnd,
+        style::WindowStyle {
+            native: style::Native::Mica,
+            border: DWMWA_COLOR_DEFAULT,
+            corner: DWMWCP_ROUND,
+            popup: true,
+        },
+        Part::Files.defaults(),
+    );
+    settings::backdrop::fill(&plan)
 }
 
 fn with<R>(f: impl FnOnce(&mut Window) -> R) -> Option<R> {
@@ -164,16 +182,7 @@ pub fn run() -> Result<()> {
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
         }
-        style::apply(
-            hwnd,
-            style::WindowStyle {
-                native: style::Native::Mica,
-                border: DWMWA_COLOR_DEFAULT,
-                corner: DWMWCP_ROUND,
-                popup: true,
-            },
-            Part::Files.defaults(),
-        );
+        let base = apply_material(hwnd);
         let scale = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
         let px = client_size(hwnd);
         let surface = render::Surface::new(hwnd, px.cx.max(1) as u32, px.cy.max(1) as u32)?;
@@ -205,6 +214,7 @@ pub fn run() -> Result<()> {
                 pending_opacity: None,
                 tracking: false,
                 exe,
+                base,
             })
         });
         with(Window::redraw);
@@ -250,10 +260,17 @@ impl Window {
         if self.px.cx > 0 && self.px.cy > 0 {
             // A resize or a reload can shorten the page: clamp against the layout drawn now.
             self.model.scroll = self.scene.clamp_scroll(&self.model, self.width(), self.height());
-            if let Ok(hits) = self.scene.draw(&self.model, self.width(), self.height()) {
+            if let Ok(hits) = self.scene.draw(&self.model, self.width(), self.height(), self.base) {
                 self.hits = hits;
             }
         }
+    }
+
+    /// Transparency, energy saver, High Contrast, the theme or composition changed: the
+    /// material is applied again and the window repainted with its new fill.
+    fn restyle(&mut self) {
+        self.base = apply_material(self.hwnd);
+        self.redraw();
     }
 
     fn resized(&mut self) {
