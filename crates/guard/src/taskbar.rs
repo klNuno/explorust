@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WPARAM};
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, GetShellWindow, GetWindowThreadProcessId, SMTO_ABORTIFHUNG, SMTO_BLOCK, SendMessageTimeoutW, WM_NULL,
+    FindWindowExW, GetShellWindow, GetWindowThreadProcessId, IsWindowVisible, SMTO_ABORTIFHUNG, SMTO_BLOCK, SendMessageTimeoutW, WM_NULL,
 };
 use windows::core::{PWSTR, w};
 
@@ -129,9 +129,87 @@ pub fn desktop_owner() -> Option<u32> {
     desktop_window_owner().or_else(|| trays().first().map(|&(_, pid)| pid))
 }
 
+/// True while Explorer runs a file operation the switch or the uninstall must wait for
+/// (`policy::file_operation_blocks`). When each hidden window was first seen is shared by every
+/// explorust process of the user (`operations.txt`), so the switch worker, its watcher and the
+/// guard agree on its age. Each window is logged once when seen and once when it stops counting.
 pub fn explorer_file_operations() -> bool {
-    // SAFETY: this is only a lookup on the current desktop.
-    unsafe { FindWindowExW(None, None, w!("OperationStatusWindow"), None).is_ok() }
+    static LOGGED: std::sync::Mutex<Vec<(usize, bool)>> = std::sync::Mutex::new(Vec::new());
+    let now = unix_ms();
+    let path = crate::log::dir().join("operations.txt");
+    // One process at a time reads, observes and writes, or one could restore an age another cleared.
+    // Without the lock nothing is written and every Explorer window counts, hidden or not.
+    let lock = crate::install::operations_lock();
+    let windows = operation_windows();
+    let before = std::fs::read_to_string(&path).map(|text| hidden_parse(&text)).unwrap_or_default();
+    let mut hidden: Vec<(usize, u32, u64)> = Vec::new();
+    let mut logged = LOGGED.lock().unwrap_or_else(|e| e.into_inner());
+    logged.retain(|&(h, _)| windows.iter().any(|&(w, ..)| w == h));
+    let mut blocks = false;
+    for (hwnd, pid, visible) in windows {
+        let explorer = is_explorer(pid);
+        let since = if visible {
+            now
+        } else {
+            let since = before.iter().find(|&&(h, p, _)| h == hwnd && p == pid).map_or(now, |&(.., t)| t);
+            hidden.push((hwnd, pid, since));
+            since
+        };
+        let counts = if lock.is_some() { crate::policy::file_operation_blocks(explorer, visible, Duration::from_millis(now.saturating_sub(since))) } else { explorer };
+        match logged.iter_mut().find(|(h, _)| *h == hwnd) {
+            None => {
+                crate::log::line(&format!("file operation window {hwnd:#x}: pid {pid}, explorer {explorer}, visible {visible}, waited for {counts}"));
+                logged.push((hwnd, counts));
+            }
+            Some((_, last)) if *last && !counts && explorer => {
+                crate::log::line(&format!("file operation window {hwnd:#x}: hidden too long, not waited for"));
+                *last = counts;
+            }
+            Some((_, last)) => *last = counts,
+        }
+        blocks |= counts;
+    }
+    if lock.is_some() && hidden != before {
+        let text: String = hidden.iter().map(|(h, p, t)| format!("{h} {p} {t}\n")).collect();
+        let temp = path.with_extension(format!("{}.tmp", std::process::id()));
+        if std::fs::write(&temp, text).is_ok() && std::fs::rename(&temp, &path).is_err() {
+            let _ = std::fs::remove_file(&temp);
+        }
+    }
+    blocks
+}
+
+/// `operations.txt`: one hidden progress window per line, `hwnd pid first_seen_unix_ms`.
+fn hidden_parse(text: &str) -> Vec<(usize, u32, u64)> {
+    text.lines()
+        .filter_map(|line| {
+            let mut parts = line.split(' ');
+            Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
+        })
+        .collect()
+}
+
+fn unix_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
+/// Every `OperationStatusWindow` of this desktop: handle, owner pid, shown.
+fn operation_windows() -> Vec<(usize, u32, bool)> {
+    let mut out = Vec::new();
+    let mut after: Option<HWND> = None;
+    // SAFETY: window lookups; a stale handle only fails them.
+    unsafe {
+        while let Ok(h) = FindWindowExW(None, after, w!("OperationStatusWindow"), None) {
+            if h.is_invalid() {
+                break;
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(h, Some(&mut pid));
+            out.push((h.0 as usize, pid, IsWindowVisible(h).as_bool()));
+            after = Some(h);
+        }
+    }
+    out
 }
 
 pub enum Start {

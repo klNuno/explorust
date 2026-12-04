@@ -202,6 +202,18 @@ pub const RETIRING_EXPLORER_ATTEMPTS: u8 = 3;
 /// answers it, or forever when the error box is not shown.
 pub const RETIRING_EXPLORER_GRACE: Duration = Duration::from_secs(10);
 
+/// Explorer creates a copy's progress window hidden and shows it once the copy lasts. A hidden one
+/// past this age shows nothing to wait for: on his PC one sat hidden for 30 s after an install, with
+/// no copy running, and held the switch on "waiting for file operations" until Explorer died.
+pub const HIDDEN_OPERATION_GRACE: Duration = Duration::from_secs(5);
+
+/// Whether an `OperationStatusWindow` is a file operation the switch and the uninstall must wait
+/// for: only Explorer's (Exit Explorer ends no other process's copy), shown, or hidden for less
+/// than [`HIDDEN_OPERATION_GRACE`].
+pub fn file_operation_blocks(owner_is_explorer: bool, visible: bool, hidden_for: Duration) -> bool {
+    owner_is_explorer && (visible || hidden_for < HIDDEN_OPERATION_GRACE)
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum RetiringExit {
     Wait,
@@ -348,6 +360,19 @@ impl ExplorerRecovery {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stale_hidden_progress_window_does_not_hold_the_switch() {
+        let secs = Duration::from_secs;
+        // His PC, 2026-12-05: a hidden progress window for 30 s with no copy running.
+        assert!(!file_operation_blocks(true, false, secs(30)));
+        // A copy that just started is still hidden: wait for it.
+        assert!(file_operation_blocks(true, false, Duration::from_millis(800)));
+        // A shown copy dialog holds the switch however long it runs.
+        assert!(file_operation_blocks(true, true, secs(600)));
+        // Another app's copy is not Explorer's: Exit Explorer does not end it.
+        assert!(!file_operation_blocks(false, true, secs(1)));
+    }
 
     #[test]
     fn explorer_crashing_on_exit_is_stopped_not_rolled_back() {
