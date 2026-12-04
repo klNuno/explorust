@@ -212,6 +212,8 @@ struct Bar {
     /// Auto-hide slide: 0 hidden, 1 shown, where it goes, and when the last frame ran.
     shown: f32,
     want_shown: bool,
+    /// Auto-hide: the bar is cloaked while out of sight, never hidden ([`crate::presence`]).
+    cloaked: Cell<bool>,
     /// The first frame was drawn and `bus::PAINTED_PROP` is set for the shell's start check.
     painted: bool,
     slide_at: Instant,
@@ -372,7 +374,9 @@ fn create(class: &HSTRING) -> windows_core::Result<()> {
         let settings = settings::read();
         let (h_px, scene) = place(hwnd, monitor, &theme)?;
         if settings.autohide {
-            let _ = SetWindowPos(hwnd, None, monitor.left, S::slide_top(monitor.bottom, h_px, 0.0), 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            // Shown cloaked out of sight, so DWM has its material before the first reveal.
+            super::presence::cloak(hwnd, true);
+            let _ = SetWindowPos(hwnd, None, monitor.left, S::slide_top(monitor.bottom, h_px, 0.0), 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
         } else {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         }
@@ -479,6 +483,7 @@ fn create(class: &HSTRING) -> windows_core::Result<()> {
             taskband,
             shown: if settings.autohide { 0.0 } else { 1.0 },
             want_shown: !settings.autohide,
+            cloaked: Cell::new(settings.autohide),
             painted: false,
             slide_at: Instant::now(),
             progress_t0: Instant::now(),
@@ -1204,6 +1209,10 @@ impl Bar {
         self.want_shown = show;
         self.slide_at = Instant::now();
         log::line(&format!("autohide: {}", if show { "show" } else { "hide" }));
+        if show && self.cloaked.get() {
+            // Uncloaked where it is, out of sight, a slide step before it moves into view.
+            self.place_slide();
+        }
         // SAFETY: timers on our own window.
         unsafe {
             let _ = KillTimer(Some(self.hwnd), TIMER_HIDE);
@@ -1308,13 +1317,11 @@ impl Bar {
         // Auto-hide just turned off still slides the bar back in.
         let sliding = self.settings.autohide || self.shown < 1.0;
         let top = if sliding { S::slide_top(self.monitor.bottom, self.h_px, k) } else { self.monitor.bottom - self.h_px };
-        let visibility = if self.settings.autohide && !self.want_shown && self.shown == 0.0 {
-            SWP_HIDEWINDOW
-        } else {
-            SWP_SHOWWINDOW
-        };
-        // SAFETY: moves our own window.
-        let _ = unsafe { SetWindowPos(self.hwnd, None, self.monitor.left, top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | visibility) };
+        let next = crate::presence::presence(self.settings.autohide, self.want_shown, self.shown);
+        super::presence::around_move(self.hwnd, &self.cloaked, next, || {
+            // SAFETY: moves our own window, which stays visible.
+            let _ = unsafe { SetWindowPos(self.hwnd, None, self.monitor.left, top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW) };
+        });
     }
 
     /// Auto-hide: the pointer left; hide unless a flyout or the keyboard keeps the bar.

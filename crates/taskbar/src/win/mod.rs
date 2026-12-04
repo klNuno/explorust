@@ -19,6 +19,7 @@ mod pin_links;
 mod pin_worker;
 mod pin_order;
 mod popup;
+mod presence;
 mod proto;
 mod scene;
 mod side;
