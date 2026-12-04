@@ -13,13 +13,18 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows_core::BOOL;
 
+/// The bar's left and right on `monitor` for `h_px` rows ([`crate::geom::bar_span`]).
+pub fn bar_span(monitor: RECT, h_px: i32) -> (i32, i32) {
+    crate::geom::bar_span(to_rect(monitor), monitor.bottom - h_px, monitors().as_deref().unwrap_or_default())
+}
+
 /// True when the bar `h_px` tall, parked right under `monitor`, touches no monitor now.
 pub fn park_clear(monitor: RECT, h_px: i32) -> bool {
     presence::clear(Rect::new(monitor.left, monitor.bottom, monitor.right, monitor.bottom + h_px), monitors().as_deref())
 }
 
 /// Every monitor's rect, or `None` when they could not be listed.
-fn monitors() -> Option<Vec<Rect>> {
+pub fn monitors() -> Option<Vec<Rect>> {
     let mut all: Vec<Rect> = Vec::new();
     // SAFETY: the callback only runs during this call, with `all` alive.
     let listed = unsafe { EnumDisplayMonitors(None, None, Some(collect), LPARAM(&raw mut all as isize)) };
