@@ -282,6 +282,11 @@ pub fn try_folder_close_lock(owner: u32, hwnd: isize) -> Result<Option<Lock>, St
     try_named_lock(&format!(r"Local\explorust-switch-folder-close-{owner}-{hwnd}"), 0)
 }
 
+/// Serializes the shared ages of hidden progress windows (`taskbar::explorer_file_operations`).
+pub fn operations_lock() -> Option<Lock> {
+    try_named_lock(r"Local\explorust-operations", 2_000).ok().flatten()
+}
+
 fn named_lock(name: &str, timeout_ms: u32, busy: &str) -> Result<Lock, String> {
     try_named_lock(name, timeout_ms)?.ok_or_else(|| busy.into())
 }

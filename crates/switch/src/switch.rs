@@ -68,6 +68,7 @@ pub fn run_worker() -> u32 {
             // after an install): start over against the new one instead of giving up.
             for attempt in 1.. {
                 match switch(&worker, &guard, &exe, cancel) {
+                    Ok(Outcome::ExplorerRestarted) if cancel_requested(cancel) => return Ok(cancelled()),
                     Ok(Outcome::ExplorerRestarted) if attempt < EXPLORER_RESTARTS => {
                         log::line("switch: Explorer restarted while waiting; starting over");
                         wait_for_explorer_taskbar(cancel);
@@ -197,7 +198,11 @@ fn switch(
         if cancel_requested(cancel) {
             return Ok(cancelled());
         }
-        let Some(watcher) = watcher::Watcher::prepare(worker, stamp, tray, pid, cancel)? else {
+        let prepared = match watcher::Watcher::prepare(worker, stamp, tray, pid, cancel) {
+            Ok(prepared) => prepared,
+            Err(e) => return restarted(e),
+        };
+        let Some(watcher) = prepared else {
             return Ok(cancelled());
         };
         // Just collect the legacy guard's handle. The previous guard still watches Explorer

@@ -136,8 +136,10 @@ pub fn desktop_owner() -> Option<u32> {
 pub fn explorer_file_operations() -> bool {
     static LOGGED: std::sync::Mutex<Vec<(usize, bool)>> = std::sync::Mutex::new(Vec::new());
     let now = unix_ms();
-    let windows = operation_windows();
     let path = crate::log::dir().join("operations.txt");
+    // One process at a time reads, observes and writes, or one could restore an age another cleared.
+    let _lock = crate::install::operations_lock();
+    let windows = operation_windows();
     let before = std::fs::read_to_string(&path).map(|text| hidden_parse(&text)).unwrap_or_default();
     let mut hidden: Vec<(usize, u32, u64)> = Vec::new();
     let mut logged = LOGGED.lock().unwrap_or_else(|e| e.into_inner());
