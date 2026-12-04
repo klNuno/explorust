@@ -29,11 +29,12 @@ pub const CLOAKED: Presence = Presence { visible: true, cloaked: true };
 /// Out of sight the way it was before cloaking: hidden.
 pub const HIDDEN: Presence = Presence { visible: false, cloaked: false };
 
-/// True when `rect` overlaps none of `monitors`: a window there shows nowhere.
-pub fn clear(rect: Rect, monitors: &[Rect]) -> bool {
-    !monitors
-        .iter()
-        .any(|m| rect.left < m.right && m.left < rect.right && rect.top < m.bottom && m.top < rect.bottom)
+/// True when `rect` overlaps none of `monitors`: a window there shows nowhere. Monitors that
+/// could not be listed (`None`) count as covering it.
+pub fn clear(rect: Rect, monitors: Option<&[Rect]>) -> bool {
+    monitors.is_some_and(|all| {
+        !all.iter().any(|m| rect.left < m.right && m.left < rect.right && rect.top < m.bottom && m.top < rect.bottom)
+    })
 }
 
 /// The state the bar wants once the slide sits at `shown` (0 out of sight, 1 in place) on its
@@ -51,6 +52,8 @@ pub fn presence(autohide: bool, want_shown: bool, shown: f32, park_clear: impl F
 
 /// The native calls the bar's presence needs.
 pub trait Native {
+    /// The bar's real rect touches no monitor now; false when that cannot be read.
+    fn clear(&mut self) -> bool;
     /// Sets `DWMWA_CLOAK`; true when it took.
     fn cloak(&mut self, on: bool) -> bool;
     /// Moves the bar to its slide spot, shown or hidden; true when it moved.
@@ -59,21 +62,36 @@ pub trait Native {
     fn hide(&mut self) -> bool;
 }
 
-/// Moves the bar from `now` towards `next`. The cloak comes off ahead of a move into view and
-/// goes on once the bar left the screen; a hidden bar is cloaked before it shows. Only the calls
-/// that worked change the state returned: a failed uncloak is tried again on the next move, a bar
-/// that cannot be cloaked out of sight is hidden instead, and a failed move changes nothing after
-/// it.
-pub fn step(now: Presence, next: Presence, native: &mut impl Native) -> Presence {
+/// Takes the cloak off. A visible bar is uncloaked where it is only while its real rect touches
+/// no monitor; otherwise, or when that uncloak fails, it takes main's path: hidden first, then
+/// uncloaked hidden, so the slide shows it. A bar that cannot be hidden keeps its cloak.
+pub fn uncloak(now: Presence, native: &mut impl Native) -> Presence {
     let mut state = now;
-    if now.cloaked && !next.cloaked && next.visible && native.cloak(false) {
+    if !state.cloaked || (state.visible && native.clear() && native.cloak(false)) {
         state.cloaked = false;
+        return state;
     }
-    if !now.visible && next.cloaked && native.cloak(true) {
+    if state.visible {
+        if !native.hide() {
+            return state;
+        }
+        state.visible = false;
+    }
+    state.cloaked = !native.cloak(false);
+    state
+}
+
+/// Moves the bar from `now` towards `next`. The cloak comes off ([`uncloak`]) ahead of a move
+/// into view or onto main's hidden path, and goes on once the bar left the screen; a hidden bar
+/// is cloaked before it shows. Only the calls that worked change the state returned: a bar that
+/// cannot be cloaked out of sight is hidden instead, one still cloaked is not shown from hidden,
+/// and a failed move changes nothing after it.
+pub fn step(now: Presence, next: Presence, native: &mut impl Native) -> Presence {
+    let mut state = if next.cloaked { now } else { uncloak(now, native) };
+    if !state.visible && next.cloaked && native.cloak(true) {
         state.cloaked = true;
     }
-    // A hidden bar that could not be cloaked stays hidden out of sight.
-    let show = next.visible && !(next.cloaked && !state.cloaked && !state.visible);
+    let show = next.visible && (state.visible || state.cloaked == next.cloaked);
     if !native.place(show) {
         return state;
     }
@@ -85,85 +103,32 @@ pub fn step(now: Presence, next: Presence, native: &mut impl Native) -> Presence
             state.visible = false;
         }
     }
-    // Hidden out of sight: no cloak left for the next reveal to take off.
-    if !state.visible && state.cloaked && !next.cloaked && native.cloak(false) {
-        state.cloaked = false;
-    }
     state
 }
 
-/// The first thing a reveal does while the bar is cloaked out of sight: uncloak it where it is
-/// when its real rect is still clear of every monitor (`clear`), else hide it there first (a
-/// display came over it, or its last move failed) and uncloak it hidden, so the slide shows it
-/// as before cloaking.
-pub fn reveal_first(now: Presence, clear: bool, native: &mut impl Native) -> Presence {
-    if !now.cloaked {
-        return now;
-    }
-    let mut state = now;
-    if !clear {
-        if !native.hide() {
-            return state;
-        }
-        state.visible = false;
-    }
-    if native.cloak(false) {
-        state.cloaked = false;
-    }
-    state
-}
-
-/// The last resort once the slide retries ran out with the bar still cloaked in view: hidden,
-/// uncloaked, shown again.
-pub fn recover(now: Presence, native: &mut impl Native) -> Presence {
-    let mut state = now;
-    if native.hide() {
-        state.visible = false;
-    }
-    if native.cloak(false) {
-        state.cloaked = false;
-    }
-    if native.place(true) {
-        state.visible = true;
-    }
-    state
-}
-
-/// The bar is as the slide wants it; out of sight, hidden counts as cloaked.
+/// The bar is where and as the slide wants it; out of sight, hidden counts as cloaked.
 pub fn settled(now: Presence, want: Presence, moved: bool) -> bool {
     moved && (now == want || (want != SHOWN && !now.visible))
 }
 
-/// Recovery is due once the retries ran out: the bar should be in view but is still cloaked.
-pub fn needs_recovery(now: Presence, want: Presence) -> bool {
-    want == SHOWN && now.cloaked
-}
-
-/// Frames the slide timer keeps running at its target for a window not yet as wanted.
-pub const RETRIES: u32 = 8;
-
-/// Whether the slide timer runs on: before its target, or at it while the window is not settled
-/// (a failed move or uncloak) for up to [`RETRIES`] frames, `retries` being those already spent.
-pub fn keep_sliding(at_target: bool, settled: bool, retries: u32) -> bool {
-    !at_target || (!settled && retries < RETRIES)
-}
-
-/// A reveal (edge, key, shell surface) is still due: the bar is meant out of sight, or is meant
-/// shown but still cloaked.
-pub fn reveal_due(want_shown: bool, cloaked: bool) -> bool {
-    !want_shown || cloaked
-}
-
 /// Whether a request to slide to `show` starts a slide: a change of target with auto-hide on,
-/// or any reveal while the bar is still cloaked, whatever the target says.
-pub fn rearms(autohide: bool, want_shown: bool, show: bool, cloaked: bool) -> bool {
-    (autohide && want_shown != show) || (show && cloaked)
+/// or a reveal while the bar is not yet as its last slide wanted (`settled`), so a failed reveal
+/// is tried again by the next one and a reveal on its way is left alone.
+pub fn rearms(autohide: bool, want_shown: bool, show: bool, settled: bool) -> bool {
+    (autohide && want_shown != show) || (show && !settled)
+}
+
+/// A reveal (edge, key, shell surface) is still due: the bar is meant out of sight, or its
+/// reveal did not settle.
+pub fn reveal_due(want_shown: bool, settled: bool) -> bool {
+    !want_shown || !settled
 }
 
 /// The shell's start check: the bar is up once it is on screen, or once it drew while out of
-/// sight. A visible but cloaked bar has not shown anything yet.
-pub fn ready_at_start(visible: bool, cloaked: bool, painted: bool) -> bool {
-    (visible && !cloaked) || painted
+/// sight. A visible bar that is cloaked, or whose cloak could not be read (`None`), has not
+/// shown anything yet.
+pub fn ready_at_start(visible: bool, cloaked: Option<bool>, painted: bool) -> bool {
+    (visible && cloaked == Some(false)) || painted
 }
 
 #[cfg(test)]
@@ -189,27 +154,41 @@ mod tests {
 
     #[test]
     fn a_park_on_another_monitor_is_hidden_as_before() {
-        assert!(clear(PARK, &[PRIMARY]));
-        assert!(clear(PARK, &[PRIMARY, Rect::new(1280, 0, 3200, 1080)]));
+        assert!(clear(PARK, Some(&[PRIMARY])));
+        assert!(clear(PARK, Some(&[PRIMARY, Rect::new(1280, 0, 3200, 1080)])));
         // A display stacked below: main's path, hidden, and the park stays main's spot.
-        assert!(!clear(PARK, &[PRIMARY, LOWER]));
-        assert!(!clear(PARK, &[PRIMARY, Rect::new(-640, 800, 640, 1520)]));
-        assert_eq!(presence(true, false, 0.0, || clear(PARK, &[PRIMARY, LOWER])), HIDDEN);
+        assert!(!clear(PARK, Some(&[PRIMARY, LOWER])));
+        assert!(!clear(PARK, Some(&[PRIMARY, Rect::new(-640, 800, 640, 1520)])));
+        assert_eq!(presence(true, false, 0.0, || clear(PARK, Some(&[PRIMARY, LOWER]))), HIDDEN);
+        // The monitors could not be listed: not known to be clear, so hidden as before.
+        assert!(!clear(PARK, None));
     }
 
     /// Records the native calls, failing the ones asked.
     #[derive(Default)]
     struct Fake {
         calls: Vec<&'static str>,
+        /// The real rect touches a monitor.
+        covered: bool,
         fail_cloak: bool,
-        fail_uncloak: bool,
+        /// Uncloak calls left to fail.
+        fail_uncloak: u8,
         fail_place: bool,
+        fail_hide: bool,
     }
 
     impl Native for Fake {
+        fn clear(&mut self) -> bool {
+            !self.covered
+        }
         fn cloak(&mut self, on: bool) -> bool {
             self.calls.push(if on { "cloak" } else { "uncloak" });
-            !(if on { self.fail_cloak } else { self.fail_uncloak })
+            if on {
+                return !self.fail_cloak;
+            }
+            let fails = self.fail_uncloak > 0;
+            self.fail_uncloak = self.fail_uncloak.saturating_sub(1);
+            !fails
         }
         fn place(&mut self, show: bool) -> bool {
             self.calls.push(if show { "place shown" } else { "place hidden" });
@@ -217,7 +196,7 @@ mod tests {
         }
         fn hide(&mut self) -> bool {
             self.calls.push("hide");
-            true
+            !self.fail_hide
         }
     }
 
@@ -227,10 +206,12 @@ mod tests {
         (p, fake.calls)
     }
 
+    const COVERED: Fake = Fake { calls: Vec::new(), covered: true, fail_cloak: false, fail_uncloak: 0, fail_place: false, fail_hide: false };
+
     #[test]
     fn a_reveal_uncloaks_before_the_bar_moves_in() {
         // The reveal uncloaks the bar where it waits, its rect still clear, without moving it.
-        assert_eq!(run(|n| reveal_first(CLOAKED, true, n), Fake::default()), (SHOWN, vec!["uncloak"]));
+        assert_eq!(run(|n| uncloak(CLOAKED, n), Fake::default()), (SHOWN, vec!["uncloak"]));
         assert_eq!(run(|n| step(SHOWN, SHOWN, n), Fake::default()), (SHOWN, vec!["place shown"]));
         // Hiding cloaks once the bar left the screen.
         assert_eq!(run(|n| step(SHOWN, CLOAKED, n), Fake::default()), (CLOAKED, vec!["place shown", "cloak"]));
@@ -239,30 +220,37 @@ mod tests {
         // Main's path: hidden out of sight, shown on the first slide step.
         assert_eq!(run(|n| step(SHOWN, HIDDEN, n), Fake::default()), (HIDDEN, vec!["place hidden"]));
         assert_eq!(run(|n| step(HIDDEN, SHOWN, n), Fake::default()), (SHOWN, vec!["place shown"]));
-        // A display came over the cloaked park before a reflow: hidden there, uncloaked.
-        assert_eq!(run(|n| step(CLOAKED, HIDDEN, n), Fake::default()), (HIDDEN, vec!["place hidden", "uncloak"]));
+        // A display came over the cloaked park before a reflow: hidden there, then uncloaked.
+        assert_eq!(run(|n| step(CLOAKED, HIDDEN, n), COVERED), (HIDDEN, vec!["hide", "uncloak", "place hidden"]));
     }
 
     #[test]
     fn a_display_over_the_park_hides_the_bar_before_it_uncloaks() {
-        // Cloaked at y=800, then a display came below and the move to the new spot failed: the
-        // real rect is not clear, so the bar is hidden before the cloak comes off.
-        let (now, calls) = run(|n| reveal_first(CLOAKED, false, n), Fake::default());
-        assert_eq!((now, calls), (HIDDEN, vec!["hide", "uncloak"]));
-        // The first slide step fails to move: the bar stays hidden, nothing shows on that display.
-        let (now, calls) = run(|n| step(now, SHOWN, n), Fake { fail_place: true, ..Fake::default() });
-        assert_eq!((now, calls), (HIDDEN, vec!["place shown"]));
+        // Cloaked at y=800, then a display came below: the real rect is not clear, so the bar is
+        // hidden before the cloak comes off, and the slide shows it as on main.
+        assert_eq!(run(|n| uncloak(CLOAKED, n), COVERED), (HIDDEN, vec!["hide", "uncloak"]));
+        // The hide fails: the cloak stays, at the reveal and on a slide step whose move fails too.
+        let (now, calls) = run(|n| uncloak(CLOAKED, n), Fake { fail_hide: true, ..COVERED });
+        assert_eq!((now, calls), (CLOAKED, vec!["hide"]));
+        let (now, calls) = run(|n| step(now, SHOWN, n), Fake { fail_hide: true, fail_place: true, ..COVERED });
+        assert_eq!((now, calls), (CLOAKED, vec!["hide", "place shown"]));
         assert!(!settled(now, SHOWN, false));
-        assert_eq!(run(|n| step(now, SHOWN, n), Fake::default()), (SHOWN, vec!["place shown"]));
+        // Auto-hide turned off while parked reaches the same step: checked there too.
+        assert_eq!(run(|n| step(CLOAKED, SHOWN, n), COVERED), (SHOWN, vec!["hide", "uncloak", "place shown"]));
+        assert_eq!(run(|n| step(CLOAKED, SHOWN, n), Fake { fail_hide: true, ..COVERED }), (CLOAKED, vec!["hide", "place shown"]));
     }
 
     #[test]
     fn only_the_native_calls_that_worked_change_the_state() {
-        // A failed uncloak keeps the bar cloaked, and the next move tries it again.
-        let (now, _) = run(|n| reveal_first(CLOAKED, true, n), Fake { fail_uncloak: true, ..Fake::default() });
-        assert_eq!(now, CLOAKED);
-        let (now, calls) = run(|n| step(now, SHOWN, n), Fake { fail_uncloak: true, ..Fake::default() });
-        assert_eq!((now, calls), (CLOAKED, vec!["uncloak", "place shown"]));
+        // A failed uncloak falls back at once to main's path: hidden, uncloaked, shown by the slide.
+        let (now, calls) = run(|n| uncloak(CLOAKED, n), Fake { fail_uncloak: 1, ..Fake::default() });
+        assert_eq!((now, calls), (HIDDEN, vec!["uncloak", "hide", "uncloak"]));
+        assert_eq!(run(|n| step(now, SHOWN, n), Fake::default()), (SHOWN, vec!["place shown"]));
+        // Not even hidden does the cloak come off: the bar stays hidden, and the next move tries again.
+        let stuck = Presence { visible: false, cloaked: true };
+        assert_eq!(run(|n| uncloak(CLOAKED, n), Fake { fail_uncloak: 2, ..Fake::default() }).0, stuck);
+        let (now, calls) = run(|n| step(stuck, SHOWN, n), Fake { fail_uncloak: 1, ..Fake::default() });
+        assert_eq!((now, calls), (stuck, vec!["uncloak", "place hidden"]));
         assert!(!settled(now, SHOWN, true));
         assert_eq!(run(|n| step(now, SHOWN, n), Fake::default()), (SHOWN, vec!["uncloak", "place shown"]));
         // A bar that cannot be cloaked out of sight is hidden instead, which counts as out of sight.
@@ -278,33 +266,36 @@ mod tests {
     }
 
     #[test]
-    fn an_uncloak_that_keeps_failing_ends_in_a_hide_and_show() {
-        assert!(keep_sliding(false, true, 0));
-        assert!(!keep_sliding(true, true, 0));
-        assert!(keep_sliding(true, false, RETRIES - 1));
-        assert!(!keep_sliding(true, false, RETRIES));
-        assert!(needs_recovery(CLOAKED, SHOWN));
-        assert!(!needs_recovery(SHOWN, SHOWN));
-        assert!(!needs_recovery(CLOAKED, CLOAKED));
-        assert_eq!(run(|n| recover(CLOAKED, n), Fake::default()), (SHOWN, vec!["hide", "uncloak", "place shown"]));
-        // Still stuck: a fresh reveal (edge, key, surface) starts the slide again, whatever the
-        // target says, and the edge keeps being watched.
-        assert!(rearms(true, true, true, true));
-        assert!(rearms(false, true, true, true));
-        assert!(!rearms(true, true, true, false));
-        assert!(rearms(true, false, true, false));
-        assert!(!rearms(false, false, true, false));
-        assert!(reveal_due(true, true));
-        assert!(reveal_due(false, false));
-        assert!(!reveal_due(true, false));
+    fn a_reveal_that_did_not_settle_is_tried_again_by_the_next() {
+        // The last show failed (hidden) or the move failed after the uncloak took: not settled.
+        let (now, _) = run(|n| step(HIDDEN, SHOWN, n), Fake { fail_place: true, ..Fake::default() });
+        assert!(!settled(now, SHOWN, false));
+        let (now, _) = run(|n| step(CLOAKED, SHOWN, n), Fake { fail_place: true, ..Fake::default() });
+        assert_eq!(now, SHOWN);
+        assert!(!settled(now, SHOWN, false));
+        // A fresh reveal (edge, key, surface) slides again, auto-hide on or off, and the edge is
+        // still watched.
+        assert!(rearms(true, true, true, false));
+        assert!(rearms(false, true, true, false));
+        assert!(reveal_due(true, false));
+        // A reveal on its way is left alone, so holding the pointer at the edge does not restart it.
+        assert!(!rearms(true, true, true, true));
+        assert!(!reveal_due(true, true));
+        // Out of sight, as on main.
+        assert!(rearms(true, false, true, true));
+        assert!(!rearms(false, false, true, true));
+        assert!(reveal_due(false, true));
     }
 
     #[test]
     fn a_cloaked_bar_is_ready_once_it_drew() {
-        assert!(ready_at_start(true, false, false));
-        assert!(!ready_at_start(true, true, false));
-        assert!(ready_at_start(true, true, true));
-        assert!(ready_at_start(false, false, true));
-        assert!(!ready_at_start(false, false, false));
+        assert!(ready_at_start(true, Some(false), false));
+        assert!(!ready_at_start(true, Some(true), false));
+        assert!(ready_at_start(true, Some(true), true));
+        // The cloak could not be read: it waits for the drawing too.
+        assert!(!ready_at_start(true, None, false));
+        assert!(ready_at_start(true, None, true));
+        assert!(ready_at_start(false, Some(false), true));
+        assert!(!ready_at_start(false, Some(false), false));
     }
 }

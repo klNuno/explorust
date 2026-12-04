@@ -150,7 +150,7 @@ pub fn ready(owner: bus::Owner) -> bool {
     };
     let window = match visible_class {
         Some(class) => find_window_for_pid(None, &windows::core::HSTRING::from(class), std::process::id())
-            .filter(|&window| shown_or_painted(window)),
+            .filter(|&window| shown_or_painted(window, matches!(owner, bus::Owner::Taskbar))),
         None => own_window(owner),
     };
     // SAFETY: a bounded send of a message every window accepts.
@@ -160,15 +160,16 @@ pub fn ready(owner: bus::Owner) -> bool {
 }
 
 /// On screen, or drawn while out of sight on purpose (an auto-hidden taskbar at start, visible
-/// but cloaked).
-fn shown_or_painted(window: windows::Win32::Foundation::HWND) -> bool {
+/// but cloaked). Only the taskbar marks its drawing, so only its unreadable cloak waits for it.
+fn shown_or_painted(window: windows::Win32::Foundation::HWND, taskbar: bool) -> bool {
     use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
     use windows::Win32::UI::WindowsAndMessaging::{GetPropW, IsWindowVisible};
     let mut cloaked = 0u32;
     // SAFETY: reads of a window that may be gone (then all are false), into a local DWORD.
     unsafe {
         let visible = IsWindowVisible(window).as_bool();
-        let cloaked = DwmGetWindowAttribute(window, DWMWA_CLOAKED, (&raw mut cloaked).cast(), size_of::<u32>() as u32).is_ok() && cloaked != 0;
+        let read = DwmGetWindowAttribute(window, DWMWA_CLOAKED, (&raw mut cloaked).cast(), size_of::<u32>() as u32).ok();
+        let cloaked = read.map(|()| cloaked != 0).or((!taskbar).then_some(false));
         let painted = !GetPropW(window, &windows::core::HSTRING::from(bus::PAINTED_PROP)).is_invalid();
         taskbar::presence::ready_at_start(visible, cloaked, painted)
     }
