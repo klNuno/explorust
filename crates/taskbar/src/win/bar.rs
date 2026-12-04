@@ -147,8 +147,8 @@ enum Effect {
     Topmost(bool),
     Reposition,
     Quit,
-    /// The Win+X menu above Start.
-    WinX,
+    /// The Win+X menu above Start, asked from the keyboard (Win+X, the menu key) or the mouse.
+    WinX { keyboard: bool },
     /// The jump list of slot n.
     JumpList(usize),
     Context(context::Kind, i32, i32),
@@ -703,7 +703,7 @@ fn run_effect(e: Effect) {
         Effect::Reposition => {
             let _ = with_bar(|b| b.reposition());
         }
-        Effect::WinX => {
+        Effect::WinX { keyboard } => {
             let at = with_bar(|b| {
                 b.set_menu_up(true);
                 let (l, _, _, _) = b.row().slot_rect(0);
@@ -711,8 +711,8 @@ fn run_effect(e: Effect) {
                 (b.hwnd, wr.left + (l * b.scale()).round() as i32, wr.top)
             });
             if let Some((owner, x, y)) = at {
-                log::line(&format!("win+x menu at {x},{y}"));
-                let picked = winx::show(owner, x, y);
+                log::line(&format!("win+x menu at {x},{y}{}", if keyboard { " from the keyboard" } else { "" }));
+                let picked = winx::show(owner, x, y, keyboard);
                 let _ = with_bar(|b| b.set_menu_up(false));
                 if let Some(c) = picked {
                     let ok = bus::post(c, 0);
@@ -1955,7 +1955,7 @@ impl Bar {
             bus::Command::TaskbarNthRecent if arg > 0 => {
                 self.use_slot(arg as usize, Model::last_active);
             }
-            bus::Command::WinX => self.effects.push(Effect::WinX),
+            bus::Command::WinX => self.effects.push(Effect::WinX { keyboard: true }),
             bus::Command::TrayFocus | bus::Command::TaskbarFocus => {
                 self.slide_to(true);
                 if cmd == bus::Command::TrayFocus {
@@ -2033,7 +2033,7 @@ impl Bar {
         let slot = self.focus_slot().filter(|&f| f < n);
         match (vk, slot) {
             (v, Some(f)) if v == VK_APPS.0 => {
-                self.effects.push(if f == 0 { Effect::WinX } else { Effect::JumpList(f) });
+                self.effects.push(if f == 0 { Effect::WinX { keyboard: true } } else { Effect::JumpList(f) });
                 return true;
             }
             (v, f) if v == VK_LEFT.0 && n > 0 && self.focus.is_some() => {
@@ -2208,7 +2208,7 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             if h.is_none() && b.side().pressed.is_none() {
                 if let (Some(i), _) = b.slot_at(lp) {
                     log::line(&format!("right click on button {i}"));
-                    b.effects.push(if i == 0 { Effect::WinX } else { Effect::JumpList(i) });
+                    b.effects.push(if i == 0 { Effect::WinX { keyboard: false } } else { Effect::JumpList(i) });
                     return LRESULT(0);
                 }
                 let wr = b.window_rect();

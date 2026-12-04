@@ -1,4 +1,5 @@
 use super::*;
+use settings::layout;
 
 impl Scene {
     pub(super) fn appearance(&self, m: &Model, x: f32, width: f32, h: f32, hits: &mut Vec<Hit>) {
@@ -37,6 +38,13 @@ impl Scene {
                 D2D1_ANTIALIAS_MODE_ALIASED,
             )
         };
+        // The widest value any material dropdown shows, so none clips in either language.
+        let material_w = Material::ALL
+            .into_iter()
+            .map(|mat| material_label(mat, m.fr))
+            .chain([tr(m.fr, "Choose a material", "Choisir le matériau")])
+            .map(|label| self.width(label))
+            .fold(0.0, f32::max);
         for (i, part) in std::iter::once(None)
             .chain(Part::ALL.into_iter().map(Some))
             .enumerate()
@@ -84,7 +92,8 @@ impl Scene {
                 );
                 continue;
             }
-            let control = rect(r.right - 154.0, y + 8.0, 144.0, 32.0);
+            let control_w = layout::dropdown_width(material_w, layout::MATERIAL_PAD, layout::MATERIAL_W, width * 0.35);
+            let control = rect(r.right - 10.0 - control_w, y + 8.0, control_w, 32.0);
             if let Some(s) = style.filter(|s| s.material.can_tint()) {
                 let part = part.unwrap();
                 let track = rect(control.left - 132.0, y + 8.0, 80.0, 32.0);
@@ -129,7 +138,7 @@ impl Scene {
             self.text(
                 value,
                 &self.ui,
-                rect(control.left + 9.0, y + 14.0, 114.0, 24.0),
+                rect(control.left + 9.0, y + 14.0, control_w - layout::MATERIAL_PAD, 24.0),
                 TEXT,
             );
             self.icon("\u{E70D}", control.right - 24.0, y + 15.0, MUTED);

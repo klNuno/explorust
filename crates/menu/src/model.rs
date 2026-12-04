@@ -11,6 +11,8 @@ pub struct Entry {
     pub label: String,
     /// The letter after `&`, lowercase.
     pub mnemonic: Option<char>,
+    /// Where that letter is in `label`, in UTF-16 units: underlined when the keyboard opened the menu.
+    pub mnemonic_at: Option<u32>,
     /// The shortcut text after a tab, or the one Windows 11 shows for the verb.
     pub shortcut: String,
     /// The canonical verb from `GetCommandString(GCS_VERBW)`, empty when the handler gives none.
@@ -72,6 +74,7 @@ pub(crate) fn command_rows(items: &[CommandItem], submenus: &mut Vec<Vec<Entry>>
             }
         };
         (entry.label, entry.mnemonic, entry.shortcut) = parse_label(raw);
+        entry.mnemonic_at = mnemonic_at(raw);
         entry
     }).collect()
 }
@@ -110,6 +113,37 @@ pub fn parse_label(raw: &str) -> (String, Option<char>, String) {
     }
     let label = label.trim().to_string();
     (label, mnemonic, shortcut)
+}
+
+/// Where the access key of `raw` lands in `parse_label`'s label, in UTF-16 units; `None` when the
+/// label has none or drops it ("(&N)" of East Asian menus).
+pub fn mnemonic_at(raw: &str) -> Option<u32> {
+    let text = raw.split_once('\t').map_or(raw, |(a, _)| a);
+    let (label, _, _) = parse_label(raw);
+    let mut units = 0usize;
+    let mut chars = text.chars();
+    let mut out = None;
+    while let Some(c) = chars.next() {
+        if c != '&' {
+            units += c.len_utf16();
+            continue;
+        }
+        match chars.next() {
+            Some('&') => units += 1,
+            Some(n) => {
+                out = Some((units, n));
+                break;
+            }
+            None => {}
+        }
+    }
+    let (at, letter) = out?;
+    let lead: usize = text.chars().take_while(|c| c.is_whitespace()).map(char::len_utf16).sum();
+    let at = at.checked_sub(lead)?;
+    let mut want = [0u16; 2];
+    let want = letter.encode_utf16(&mut want);
+    let units: Vec<u16> = label.encode_utf16().skip(at).take(want.len()).collect();
+    (units.as_slice() == &*want).then_some(at as u32)
 }
 
 /// The top row of Windows 11's file menu, left to right.
@@ -510,6 +544,19 @@ pub fn place_sub(row: (i32, i32, i32, i32), w: i32, h: i32, area: (i32, i32, i32
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_access_key_position_is_the_letter_after_the_ampersand() {
+        assert_eq!(mnemonic_at("Applications i&nstallées"), Some(14));
+        assert_eq!(mnemonic_at("&Bureau"), Some(0));
+        assert_eq!(mnemonic_at("Gestionnaire des t&âches"), Some(18));
+        assert_eq!(mnemonic_at("Save && &quit\tCtrl+Q"), Some(7));
+        assert_eq!(mnemonic_at("  Applications et &fonctionnalités"), Some(16));
+        assert_eq!(mnemonic_at("No key"), None);
+        assert_eq!(mnemonic_at("新建(&N)"), None);
+        let (label, _, _) = parse_label("Save && &quit\tCtrl+Q");
+        assert_eq!(label.encode_utf16().nth(7), Some(u16::from(b'q')));
+    }
 
     fn cmd(id: u32, label: &str, verb: &str) -> Entry {
         let (label, mnemonic, shortcut) = parse_label(label);

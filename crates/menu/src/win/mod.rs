@@ -22,7 +22,6 @@ use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{IPersistFolder2, SVGIO_ALLVIEW};
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Globalization::GetUserDefaultUILanguage;
 use windows::Win32::System::Ole::IObjectWithSite;
 use windows::Win32::System::Registry::{HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegOpenKeyExW, RegQueryValueExW};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, SetFocus, VK_CONTROL, VK_SHIFT};
@@ -157,8 +156,7 @@ fn log_entries(items: bool, tq: f64, hr: windows_core::HRESULT, entries: &[model
 }
 
 pub(crate) fn more_label() -> &'static str {
-    // SAFETY: plain query of the UI language.
-    model::more_label(unsafe { GetUserDefaultUILanguage() })
+    model::more_label(render::lang::ui_language())
 }
 
 fn background_key(defview: HWND) -> String {
@@ -446,7 +444,10 @@ unsafe extern "system" fn subclass(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _i
                 let mut buf = [0u16; 64];
                 let n = unsafe { GetClassNameW(h, &mut buf) } as usize;
                 log::line(&format!("WM_CONTEXTMENU on {} at {:#x}", String::from_utf16_lossy(&buf[..n]), lp.0));
-                if on_context(defview, &view, lp, t0, clipboard) {
+                let shown = on_context(defview, &view, lp, t0, clipboard);
+                // A keyboard mark no popup of ours took (classic menu, no menu) ends here.
+                let _ = popup::take_keyboard();
+                if shown {
                     return LRESULT(0);
                 }
             }
@@ -474,6 +475,7 @@ fn on_context(defview: HWND, view: &IShellView, lp: LPARAM, t0: Instant, clipboa
         let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
         let (mut x, mut y) = ((lp.0 & 0xFFFF) as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as i16 as i32);
         if x == -1 && y == -1 {
+            popup::opened_by_keyboard();
             // Keyboard: at the focused item (UI Automation), else at the pointer when it is over
             // the view, else at the view's corner.
             let mut r = RECT::default();
@@ -520,7 +522,7 @@ fn on_context(defview: HWND, view: &IShellView, lp: LPARAM, t0: Instant, clipboa
 }
 
 pub use popup::prewarm;
-pub use popup::track_commands;
+pub use popup::{track_commands, track_commands_from_keyboard};
 
 /// True when a WM_CONTEXTMENU came from the view itself (its list or item area), not from a
 /// child with its own menu such as the details view's column header.

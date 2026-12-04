@@ -1,6 +1,6 @@
 //! Start's geometry in DIPs (scaled by the monitor's DPI when drawn), after Windows 11's dark Start
-//! at 100%: 642x726, search box on top, a 6x3 pinned grid per page, Recommended in two columns,
-//! the user and power buttons in the bottom band.
+//! at 100%: 642x726, search box on top, the pinned grid down to the bottom band (6 columns, 6 rows
+//! at full height, no Recommended section), the user and power buttons in the bottom band.
 
 mod viewport;
 #[cfg(any(windows, test))]
@@ -54,6 +54,28 @@ pub fn header_button(baseline: f32, width: f32) -> Rect {
 pub const ALL_BTN_W: f32 = 48.0;
 pub const BACK_BTN_W: f32 = 64.0;
 
+/// Width of a header pill around a label `text_w` DIPs wide (measured with DirectWrite): the text
+/// with Windows' padding, 10 on the left and 22 on the right for the gap and the chevron, as
+/// Windows' English "All >" leaves them ("< Back": the chevron's 24 on the left, 10 on the right),
+/// never narrower than Windows' English pill.
+pub fn header_button_width(text_w: f32, back: bool) -> f32 {
+    let text = text_w.max(0.0).ceil();
+    if back { (24.0 + text + 10.0).max(BACK_BTN_W) } else { (10.0 + text + 22.0).max(ALL_BTN_W) }
+}
+
+/// The widths of the "All >" and "< Back" pills for the UI language.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HeaderButtons {
+    pub all: f32,
+    pub back: f32,
+}
+
+impl Default for HeaderButtons {
+    fn default() -> Self {
+        Self { all: ALL_BTN_W, back: BACK_BTN_W }
+    }
+}
+
 pub const COLS: usize = 6;
 pub const ROWS: usize = 3;
 pub const PER_PAGE: usize = COLS * ROWS;
@@ -82,6 +104,10 @@ pub fn page_dot(p: usize, n: usize) -> (f32, f32) {
     let top = mid - (n as f32 - 1.0) * 6.5;
     (W - 16.0, top + p as f32 * 13.0)
 }
+
+/// Start shows the Recommended section. Off: the owner asked for it gone, and the pinned grid takes
+/// its space as Windows 11 does with Recommended hidden (Start_TrackDocs only gates its files).
+pub const RECOMMENDED: bool = false;
 
 pub const REC_BASELINE: f32 = 440.0;
 pub const REC_COLS: usize = 2;
@@ -155,7 +181,7 @@ pub enum Hit {
 }
 
 pub fn hit_main(x: f32, y: f32, pins_on_page: usize, pages: usize, recs: usize) -> Hit {
-    viewport::Geometry::default().hit_main(x, y, pins_on_page, pages, recs)
+    viewport::Geometry::default().hit_main(x, y, pins_on_page, pages, recs, ALL_BTN_W)
 }
 
 pub fn hit_band(x: f32, y: f32) -> Hit {
@@ -180,10 +206,35 @@ mod tests {
         assert_eq!(hit_main(t.x + 10.0, t.y + 10.0, 7, 1, 0), Hit::None);
         assert_eq!(hit_main(SEARCH.x + 5.0, SEARCH.y + 5.0, 0, 1, 0), Hit::Search);
         assert_eq!(hit_main(POWER.x + 5.0, POWER.y + 5.0, 0, 1, 0), Hit::Power);
-        let (cx, cy) = page_dot(1, 2);
+        let (cx, cy) = Geometry::default().page_dot(1, 2);
         assert_eq!(hit_main(cx, cy, 18, 2, 0), Hit::PageDot(1));
         let r = rec(3);
         assert_eq!(hit_main(r.x + 1.0, r.y + 1.0, 0, 1, 6), Hit::Rec(3));
+    }
+
+    #[test]
+    fn header_pills_grow_to_their_measured_label() {
+        // "Tout" and "Retour" at Segoe UI Variable Text 12 measure about 23.4 and 36.5 DIPs.
+        let all = header_button_width(23.4, false);
+        assert!(all - 10.0 - 18.0 >= 23.4, "Tout gets {} DIPs of text room", all - 28.0);
+        let back = header_button_width(36.5, true);
+        assert!(back - 24.0 - 10.0 >= 36.5, "Retour gets {} DIPs of text room", back - 34.0);
+        // English keeps Windows' pill widths, a long label still clears the header text.
+        assert_eq!(header_button_width(15.2, false), ALL_BTN_W);
+        assert_eq!(header_button_width(26.0, true), BACK_BTN_W);
+        let long = header_button(PINNED_BASELINE, header_button_width(125.0, false));
+        assert!(long.x > HEADER_X + 120.0 && long.right() <= W - 65.0);
+        // The hit box is the drawn pill.
+        let wide = header_button_width(60.0, false);
+        let b = header_button(PINNED_BASELINE, wide);
+        assert_eq!(Geometry::default().hit_main(b.x + 1.0, b.y + 1.0, 0, 1, 0, wide), Hit::AllApps);
+    }
+
+    #[test]
+    fn a_longer_label_keeps_the_english_gap_before_the_chevron() {
+        // "All" measures 15.2 DIPs: Windows leaves 22.8 DIPs from its end to the pill's right edge.
+        let gap = |text: f32| header_button_width(text, false) - 10.0 - text;
+        assert!((gap(23.4) - gap(15.2)).abs() < 1.0, "Tout leaves {} DIPs before the edge, All {}", gap(23.4), gap(15.2));
     }
 
     #[test]
@@ -215,7 +266,7 @@ mod tests {
         assert!(action(5).bottom() <= layout.preview().bottom());
         assert!(layout.list().bottom() < layout.band().y);
         assert!(layout.results().bottom() < layout.band().y);
-        assert_eq!(layout.hit_main(POWER.x + 2.0, layout.power().y + 1.0, 0, 1, 0), Hit::Power);
+        assert_eq!(layout.hit_main(POWER.x + 2.0, layout.power().y + 1.0, 0, 1, 0, ALL_BTN_W), Hit::Power);
     }
 
     #[test]
@@ -236,6 +287,20 @@ mod tests {
         assert_eq!(start_bottom(1008, 1080, Some(72)), 1008);
         // No taskbar on that monitor.
         assert_eq!(start_bottom(1080, 1080, None), 1080);
+    }
+
+    #[test]
+    fn pinned_rows_take_the_space_recommended_left() {
+        for (geometry, rows) in [(Geometry::default(), 6), (fit_work_area(0, 0, 1280, 740, 1.25).geometry, 5)] {
+            assert_eq!(geometry.pin_rows(), rows);
+            assert_eq!(geometry.per_page(), COLS * rows);
+            let last = geometry.tile(geometry.per_page() - 1);
+            assert!(last.bottom() <= geometry.band().y - 8.0, "{last:?} under {:?}", geometry.band());
+            let (_, low) = geometry.page_dot(1, 2);
+            let (_, high) = geometry.page_dot(0, 2);
+            let mid = (geometry.tile(0).y + last.bottom()) / 2.0;
+            assert!(((low + high) / 2.0 - mid).abs() < 1.0, "page dots centred on the grid");
+        }
     }
 
     #[test]

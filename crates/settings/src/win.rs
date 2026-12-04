@@ -4,7 +4,6 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 use std::process::Command;
 use windows::Win32::Foundation::*;
-use windows::Win32::Globalization::GetUserDefaultUILanguage;
 use windows::Win32::Graphics::Dwm::{DWMWA_COLOR_DEFAULT, DWMWCP_ROUND};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, EndPaint, GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
@@ -51,7 +50,7 @@ fn with<R>(f: impl FnOnce(&mut Window) -> R) -> Option<R> {
 }
 
 fn french() -> bool {
-    unsafe { GetUserDefaultUILanguage() & 0x3ff == 0x0c }
+    render::lang::ui_language() & 0x3ff == 0x0c
 }
 
 pub fn report_error(detail: &str) {
@@ -243,12 +242,15 @@ impl Window {
         self.px.cy as f32 / self.scale
     }
 
+    fn width(&self) -> f32 {
+        self.px.cx as f32 / self.scale
+    }
+
     fn redraw(&mut self) {
         if self.px.cx > 0 && self.px.cy > 0 {
-            if let Ok(hits) =
-                self.scene
-                    .draw(&self.model, self.px.cx as f32 / self.scale, self.height())
-            {
+            // A resize or a reload can shorten the page: clamp against the layout drawn now.
+            self.model.scroll = self.scene.clamp_scroll(&self.model, self.width(), self.height());
+            if let Ok(hits) = self.scene.draw(&self.model, self.width(), self.height()) {
                 self.hits = hits;
             }
         }
@@ -273,7 +275,6 @@ impl Window {
         }
         self.scale = scale;
         unsafe { self.scene.surface.ctx.SetDpi(96.0 * scale, 96.0 * scale) };
-        self.model.scroll = self.model.scroll.min(view::max_scroll(self.model.page, self.height()));
         self.model.dropdown = None;
         self.model.menu = None;
         self.redraw();

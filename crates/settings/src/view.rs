@@ -143,6 +143,11 @@ pub struct Scene {
     ink: ID2D1SolidColorBrush,
     logo: Option<ID2D1Bitmap1>,
     logo_small: Option<ID2D1Bitmap1>,
+    text: Text,
+    /// Measured widths of dropdown values in the `ui` format, by label.
+    widths: std::cell::RefCell<std::collections::HashMap<&'static str, f32>>,
+    /// Wrapped heights in the `wrap` format, by label and width.
+    heights: std::cell::RefCell<std::collections::HashMap<(&'static str, u32), f32>>,
 }
 
 const TEXT: Color = rgba(245, 246, 253, 1.0);
@@ -161,6 +166,15 @@ fn rect(x: f32, y: f32, w: f32, h: f32) -> D2D_RECT_F {
         right: x + w,
         bottom: y + h,
     }
+}
+
+fn sidebar(w: f32) -> f32 {
+    if w < 865.0 { 196.0 } else { 218.0 }
+}
+
+/// Width of the page column of a window `w` DIPs wide.
+fn content_width(w: f32) -> f32 {
+    (w - 28.0 - (sidebar(w) + 28.0)).max(1.0)
 }
 
 pub fn max_scroll(page: Page, height: f32) -> f32 {
@@ -206,6 +220,9 @@ impl Scene {
             logo: load_logo(256),
             logo_small: load_logo(16),
             surface,
+            widths: Default::default(),
+            heights: Default::default(),
+            text,
         })
     }
 
@@ -239,6 +256,57 @@ impl Scene {
                 D2D1_DRAW_TEXT_OPTIONS_CLIP,
                 DWRITE_MEASURING_MODE_NATURAL,
             );
+        }
+    }
+
+    /// Width of `value` in the `ui` format (DirectWrite), measured once per label.
+    fn width(&self, value: &'static str) -> f32 {
+        if let Some(&w) = self.widths.borrow().get(value) {
+            return w;
+        }
+        let text: Vec<u16> = value.encode_utf16().collect();
+        // SAFETY: a throwaway layout to measure the string.
+        let w = unsafe {
+            self.text.factory.CreateTextLayout(&text, &self.ui, 4096.0, 64.0).map_or(0.0, |l| {
+                let mut m = DWRITE_TEXT_METRICS::default();
+                let _ = l.GetMetrics(&mut m);
+                m.widthIncludingTrailingWhitespace
+            })
+        };
+        self.widths.borrow_mut().insert(value, w);
+        w
+    }
+
+    /// Height of `value` wrapped at `w` DIPs in the `wrap` format (DirectWrite), cached.
+    fn wrapped_height(&self, value: &'static str, w: f32) -> f32 {
+        let key = (value, w.max(1.0).to_bits());
+        if let Some(&h) = self.heights.borrow().get(&key) {
+            return h;
+        }
+        let text: Vec<u16> = value.encode_utf16().collect();
+        // SAFETY: a throwaway layout to measure the string.
+        let h = unsafe {
+            self.text.factory.CreateTextLayout(&text, &self.wrap, w.max(1.0), 4096.0).map_or(0.0, |l| {
+                let mut m = DWRITE_TEXT_METRICS::default();
+                let _ = l.GetMetrics(&mut m);
+                m.height
+            })
+        };
+        self.heights.borrow_mut().insert(key, h);
+        h
+    }
+
+    /// `m.scroll` kept inside the page as it is laid out in a window `w` by `h` DIPs now, so a
+    /// resize or a reload that shortens the page never leaves it scrolled past its end.
+    pub fn clamp_scroll(&self, m: &Model, w: f32, h: f32) -> f32 {
+        let view = h - TOP - FOOTER;
+        match m.page {
+            Page::Taskbar | Page::Start => {
+                let rows = self.option_rows(m, content_width(w));
+                let content = settings::layout::page_height(rows.iter().map(|s| s.iter().map(|r| r.height)));
+                settings::layout::clamp_scroll(m.scroll, content, view)
+            }
+            page => m.scroll.clamp(0.0, max_scroll(page, h)),
         }
     }
 
@@ -309,10 +377,9 @@ impl Scene {
     }
 
     pub fn draw(&self, m: &Model, w: f32, h: f32) -> Result<Vec<Hit>> {
-        let side = if w < 865.0 { 196.0 } else { 218.0 };
+        let side = sidebar(w);
         let left = side + 28.0;
-        let right = w - 28.0;
-        let width = (right - left).max(1.0);
+        let width = content_width(w);
         let mut hits = Vec::new();
         self.surface.begin();
         self.box_(rect(0.0, 0.0, w, h), 0.0, rgba(19, 23, 36, 0.90), None);

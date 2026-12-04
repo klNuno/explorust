@@ -85,7 +85,7 @@ impl Start {
 
     pub(super) fn draw_letters(&self) {
         self.txt(&self.header, self.s.all_apps, L::HEADER_X, 400.0, self.geometry.pinned_baseline(), WHITE);
-        self.header_button(self.geometry.pinned_baseline(), L::BACK_BTN_W, self.s.back, true, self.hot(Hit::Back));
+        self.header_button(self.geometry.pinned_baseline(), self.buttons.back, self.s.back, true, self.hot(Hit::Back));
         self.list_clip(|| {
             for (i, (letter, enabled)) in all_apps::letters(&self.lines).into_iter().enumerate() {
                 let mut cell = all_apps::cell(i);
