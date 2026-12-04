@@ -6,9 +6,9 @@ publish.workspace = true
 
 [dependencies]
 logfile = { path = "../logfile" }
+render = { path = "../render" }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-render = { path = "../render" }
 windows-core.workspace = true
 windows-numerics = "0.3.1"
 windows = { workspace = true, features = [
