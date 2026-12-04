@@ -8,6 +8,7 @@ use crate::wallpaper::{self, Frame, Surface, WM_WALLPAPER};
 use crate::{command, log, screen, workerw};
 use std::cell::RefCell;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Graphics::Dwm::{DWMWA_EXCLUDED_FROM_PEEK, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, GetSysColorBrush, COLOR_BACKGROUND, HDC, PAINTSTRUCT, RDW_ALLCHILDREN, RDW_ERASE,
     RDW_INVALIDATE, RedrawWindow,
@@ -16,7 +17,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetMessageW,
+    CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetMessageW, GetShellWindow,
     HWND_BOTTOM, IDC_ARROW, IsWindow, LoadCursorW, MSG, MoveWindow, PostQuitMessage, RegisterClassExW, SPI_SETDESKWALLPAPER,
     SPI_SETWORKAREA, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetWindowPos,
     ShowWindow, TranslateMessage, UnregisterClassW, WA_INACTIVE, WINDOWPOS, WM_ACTIVATE, WM_CLOSE, WM_DESTROY,
@@ -24,7 +25,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_SIZE, WM_SYSCOLORCHANGE, WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_NOREDIRECTIONBITMAP,
     WS_EX_TOOLWINDOW, WS_POPUP,
 };
-use windows_core::{PCWSTR, w};
+use windows_core::{BOOL, PCWSTR, w};
 
 const CLASS: PCWSTR = w!("Progman");
 
@@ -146,9 +147,25 @@ unsafe fn create() -> windows_core::Result<HWND> {
             Err(e) => log::line(&format!("desktop view not created: {e}")),
         }
         command::create()?;
+        keep_through_peek(hwnd);
         let _ = ShowWindow(hwnd, SW_SHOWNA);
         let _ = SetWindowPos(hwnd, Some(HWND_BOTTOM), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         Ok(hwnd)
+    }
+}
+
+/// Keeps the wallpaper, the icons and a wallpaper app's window (all inside Progman) shown during
+/// DWM's live preview, where they would otherwise give way to a grey backdrop (`crate::peek`).
+fn keep_through_peek(hwnd: HWND) {
+    // SAFETY: reads the session's shell window and sets a DWM attribute on our own window.
+    unsafe {
+        let shell = GetShellWindow();
+        if !crate::peek::mark_progman(hwnd.0 as isize, shell.0 as isize) {
+            return;
+        }
+        let on = BOOL::from(true);
+        let r = DwmSetWindowAttribute(hwnd, DWMWA_EXCLUDED_FROM_PEEK, (&raw const on).cast(), size_of::<BOOL>() as u32);
+        log::line(&format!("Progman kept through peek (shell window {:?}): {r:?}", shell.0));
     }
 }
 

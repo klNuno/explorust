@@ -365,6 +365,7 @@ fn create(class: &HSTRING) -> windows_core::Result<()> {
             Some(inst.into()),
             None,
         )?;
+        super::peek::keep(hwnd);
         // Tray icons and AppBars arrive as WM_COPYDATA, also from lower-integrity processes.
         for m in [WM_COPYDATA, WM_COPYGLOBALDATA] {
             let _ = ChangeWindowMessageFilterEx(hwnd, m, MSGFLT_ALLOW, None);

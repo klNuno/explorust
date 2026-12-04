@@ -141,6 +141,7 @@ impl ThumbFlyout {
             let inst = GetModuleHandleW(None)?;
             let ex = WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP | WS_EX_NOACTIVATE;
             let hwnd = CreateWindowExW(ex, super::popup::CLASS, w!(""), WS_POPUP, 0, 0, 1, 1, None, None, Some(inst.into()), None)?;
+            super::peek::keep(hwnd);
             let mut thumbs = Vec::new();
             let mut sizes = Vec::new();
             for h in &wins {
