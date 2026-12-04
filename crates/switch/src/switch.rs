@@ -16,6 +16,8 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::HWND;
 
+const EXPLORER_RESTARTS: usize = 3;
+const EXPLORER_RESTART_WAIT: Duration = Duration::from_secs(15);
 const VERDICT_LIMIT: Duration = Duration::from_secs(
     launch_timing::NATIVE_BUDGET.as_secs()
         + launch_timing::IMMERSIVE_BUDGET.as_secs()
@@ -58,10 +60,23 @@ pub fn run_worker() -> u32 {
     let result = ui::working_cancellable(
         tr("Passage à explorust", "Switching to explorust"),
         tr(
-            "explorust attend la fin des opérations de fichiers de l’Explorateur Windows.",
-            "explorust waits for File Explorer to finish its file operations.",
+            "explorust attend que l’Explorateur Windows se ferme. Une copie en cours le retient jusqu’à la fin.",
+            "explorust waits for File Explorer to close. A copy in progress keeps it open until it ends.",
         ),
-        |cancel| switch(&worker, &guard, &exe, cancel),
+        |cancel| {
+            // Windows can restart Explorer while the switch waits (seen twice on his PC right
+            // after an install): start over against the new one instead of giving up.
+            for _ in 0..EXPLORER_RESTARTS {
+                match switch(&worker, &guard, &exe, cancel) {
+                    Ok(Outcome::ExplorerRestarted) => {
+                        log::line("switch: Explorer restarted while waiting; starting over");
+                        wait_for_explorer_taskbar(cancel);
+                    }
+                    other => return other,
+                }
+            }
+            Err("Explorer's taskbar changed while waiting".into())
+        },
     );
     show(result)
 }
@@ -72,12 +87,14 @@ enum Outcome {
     CancelledForRestore,
     Running,
     Windows,
+    /// Explorer's taskbar changed before anything was prepared; the switch starts over.
+    ExplorerRestarted,
 }
 
 fn show(result: Result<Outcome, String>) -> u32 {
     let details = log::dir().join("guard.log").display().to_string();
     match result {
-        Ok(Outcome::CancelledForRestore) => {}
+        Ok(Outcome::CancelledForRestore | Outcome::ExplorerRestarted) => {}
         Ok(Outcome::AlreadyRunning) => ui::tell(
             Icon::Info,
             tr("explorust est déjà lancé", "explorust is already running"),
@@ -162,7 +179,9 @@ fn switch(
     let stamp = reopen::guard_stamp(worker_pid)
         .ok_or("could not identify the switch worker for the Files handoff")?;
     let (mut watcher, previous) = loop {
-        wait_for_file_operations(tray, pid, cancel)?;
+        if !wait_for_file_operations(tray, pid, cancel) {
+            return Ok(Outcome::ExplorerRestarted);
+        }
         if cancel_requested(cancel) {
             return Ok(cancelled());
         }
@@ -231,14 +250,16 @@ fn cancelled() -> Outcome {
     }
 }
 
-fn wait_for_file_operations(tray: HWND, pid: u32, cancel: &ui::Cancel) -> Result<(), String> {
+/// False when Explorer's taskbar changed while waiting.
+fn wait_for_file_operations(tray: HWND, pid: u32, cancel: &ui::Cancel) -> bool {
     let mut waiting = false;
     while !cancel_requested(cancel) {
         if taskbar::explorer_window() != Some((tray, pid)) {
-            return Err("Explorer's taskbar changed while waiting".into());
+            log::line("switch: Explorer's taskbar changed while waiting");
+            return false;
         }
         if !explorer::file_operations() {
-            return Ok(());
+            return true;
         }
         if !waiting {
             waiting = true;
@@ -246,7 +267,15 @@ fn wait_for_file_operations(tray: HWND, pid: u32, cancel: &ui::Cancel) -> Result
         }
         std::thread::sleep(Duration::from_millis(250));
     }
-    Ok(())
+    true
+}
+
+/// Gives a restarting Explorer the time to show its taskbar again.
+fn wait_for_explorer_taskbar(cancel: &ui::Cancel) {
+    let started = Instant::now();
+    while taskbar::explorer_window().is_none() && started.elapsed() < EXPLORER_RESTART_WAIT && !cancel_requested(cancel) {
+        std::thread::sleep(Duration::from_millis(250));
+    }
 }
 
 enum PreviousGuard {

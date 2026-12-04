@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WPARAM};
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, GetShellWindow, GetWindowThreadProcessId, SMTO_ABORTIFHUNG, SMTO_BLOCK, SendMessageTimeoutW, WM_NULL,
+    FindWindowExW, GetShellWindow, GetWindowThreadProcessId, IsWindowVisible, SMTO_ABORTIFHUNG, SMTO_BLOCK, SendMessageTimeoutW, WM_NULL,
 };
 use windows::core::{PWSTR, w};
 
@@ -129,9 +129,65 @@ pub fn desktop_owner() -> Option<u32> {
     desktop_window_owner().or_else(|| trays().first().map(|&(_, pid)| pid))
 }
 
+/// True while Explorer runs a file operation the switch or the uninstall must wait for
+/// (`policy::file_operation_blocks`). Each progress window is logged once when first seen and once
+/// when it stops counting, so a wait that never ends names its window.
 pub fn explorer_file_operations() -> bool {
-    // SAFETY: this is only a lookup on the current desktop.
-    unsafe { FindWindowExW(None, None, w!("OperationStatusWindow"), None).is_ok() }
+    static SEEN: std::sync::Mutex<Vec<SeenOperation>> = std::sync::Mutex::new(Vec::new());
+    let now = Instant::now();
+    let windows = operation_windows();
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    seen.retain(|s| windows.iter().any(|&(h, ..)| h == s.hwnd));
+    let mut blocks = false;
+    for (hwnd, pid, visible) in windows {
+        let entry = match seen.iter().position(|s| s.hwnd == hwnd) {
+            Some(i) => &mut seen[i],
+            None => {
+                let explorer = is_explorer(pid);
+                crate::log::line(&format!(
+                    "file operation window {hwnd:#x}: pid {pid}, explorer {explorer}, visible {visible}"
+                ));
+                seen.push(SeenOperation { hwnd, explorer, hidden_since: now, ignored: false });
+                seen.last_mut().expect("just pushed")
+            }
+        };
+        if visible {
+            entry.hidden_since = now;
+        }
+        let counts = crate::policy::file_operation_blocks(entry.explorer, visible, now - entry.hidden_since);
+        if !counts && entry.explorer && !entry.ignored {
+            crate::log::line(&format!("file operation window {hwnd:#x}: hidden too long, not waited for"));
+        }
+        entry.ignored = !counts;
+        blocks |= counts;
+    }
+    blocks
+}
+
+struct SeenOperation {
+    hwnd: usize,
+    explorer: bool,
+    hidden_since: Instant,
+    ignored: bool,
+}
+
+/// Every `OperationStatusWindow` of this desktop: handle, owner pid, shown.
+fn operation_windows() -> Vec<(usize, u32, bool)> {
+    let mut out = Vec::new();
+    let mut after: Option<HWND> = None;
+    // SAFETY: window lookups; a stale handle only fails them.
+    unsafe {
+        while let Ok(h) = FindWindowExW(None, after, w!("OperationStatusWindow"), None) {
+            if h.is_invalid() {
+                break;
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(h, Some(&mut pid));
+            out.push((h.0 as usize, pid, IsWindowVisible(h).as_bool()));
+            after = Some(h);
+        }
+    }
+    out
 }
 
 pub enum Start {
