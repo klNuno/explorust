@@ -138,7 +138,8 @@ pub fn explorer_file_operations() -> bool {
     let now = unix_ms();
     let path = crate::log::dir().join("operations.txt");
     // One process at a time reads, observes and writes, or one could restore an age another cleared.
-    let _lock = crate::install::operations_lock();
+    // Without the lock nothing is written and every Explorer window counts, hidden or not.
+    let lock = crate::install::operations_lock();
     let windows = operation_windows();
     let before = std::fs::read_to_string(&path).map(|text| hidden_parse(&text)).unwrap_or_default();
     let mut hidden: Vec<(usize, u32, u64)> = Vec::new();
@@ -154,7 +155,7 @@ pub fn explorer_file_operations() -> bool {
             hidden.push((hwnd, pid, since));
             since
         };
-        let counts = crate::policy::file_operation_blocks(explorer, visible, Duration::from_millis(now.saturating_sub(since)));
+        let counts = if lock.is_some() { crate::policy::file_operation_blocks(explorer, visible, Duration::from_millis(now.saturating_sub(since))) } else { explorer };
         match logged.iter_mut().find(|(h, _)| *h == hwnd) {
             None => {
                 crate::log::line(&format!("file operation window {hwnd:#x}: pid {pid}, explorer {explorer}, visible {visible}, waited for {counts}"));
@@ -168,7 +169,7 @@ pub fn explorer_file_operations() -> bool {
         }
         blocks |= counts;
     }
-    if hidden != before {
+    if lock.is_some() && hidden != before {
         let text: String = hidden.iter().map(|(h, p, t)| format!("{h} {p} {t}\n")).collect();
         let temp = path.with_extension(format!("{}.tmp", std::process::id()));
         if std::fs::write(&temp, text).is_ok() && std::fs::rename(&temp, &path).is_err() {
