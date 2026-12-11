@@ -4,9 +4,11 @@ use std::{
     collections::HashMap,
     fs, io,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock, atomic::{AtomicU32, Ordering}},
-    time::Duration,
+    sync::{Arc, Mutex, OnceLock, atomic::{AtomicU32, AtomicU64, Ordering}},
+    time::{Duration, Instant},
 };
+
+use crate::fetch_policy::{self, Class, Failure};
 
 use object::Object;
 use pdb::{FallibleIterator, SymbolData};
@@ -33,7 +35,7 @@ pub fn prefetch() -> bool {
     let dir = PathBuf::from(OsString::from_wide(&path[..len]));
     let mut success = true;
     for name in PREFETCH_MODULES {
-        match cache_pdb(name, &dir.join(name)) {
+        match cache_pdb(name, &dir.join(name), true) {
             Ok((path, _)) => hlog!("phase=prefetch module={name} result=ready pdb={}", path.display()),
             Err(error) => {
                 hlog!("phase=prefetch module={name} result=failed error={error}");
@@ -99,7 +101,7 @@ fn module(module_name: &str) -> Result<Arc<ModuleSymbols>, String> {
         return Err(format!("get path for loaded module {module_name}"));
     }
     let image_path = PathBuf::from(String::from_utf16_lossy(&path[..length]));
-    let (pdb, manifest) = cache_pdb(module_name, &image_path)?;
+    let (pdb, manifest) = cache_pdb(module_name, &image_path, true).map_err(|error| error.to_string())?;
     let resolved = read_manifest(&manifest)?;
     let module = Arc::new(ModuleSymbols {
         base: handle.0 as usize,
@@ -114,7 +116,111 @@ fn module(module_name: &str) -> Result<Arc<ModuleSymbols>, String> {
     Ok(module)
 }
 
-fn cache_pdb(module_name: &str, image_path: &Path) -> Result<(PathBuf, PathBuf), String> {
+/// Why the symbols of a module are not there.
+#[derive(Debug)]
+pub enum SymbolError {
+    /// Every try failed on the network (DNS, no route, refused, reset, timeout, HTTP 5xx) and the
+    /// wait for it ran out: nothing is known about this Windows build yet.
+    NetworkPending(String),
+    /// A definite answer (HTTP 404, a PDB that does not match) or a local error.
+    Failed(String),
+}
+
+impl std::fmt::Display for SymbolError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NetworkPending(error) => write!(f, "network not ready: {error}"),
+            Self::Failed(error) => f.write_str(error),
+        }
+    }
+}
+
+impl From<String> for SymbolError {
+    fn from(error: String) -> Self {
+        Self::Failed(error)
+    }
+}
+
+impl From<&str> for SymbolError {
+    fn from(error: &str) -> Self {
+        Self::Failed(error.into())
+    }
+}
+
+/// explorust: how long a download keeps retrying a network that is not up yet. Zero (one try) for
+/// the installer's prefetch and the Nickel tools; the shell sets it from its startup budgets.
+static NETWORK_WAIT_MS: AtomicU64 = AtomicU64::new(0);
+/// When the current network outage began: one window for the whole outage, not one per PDB.
+static OUTAGE: Mutex<Option<Instant>> = Mutex::new(None);
+
+pub fn set_network_wait(wait: Duration) {
+    NETWORK_WAIT_MS.store(wait.as_millis() as u64, Ordering::Relaxed);
+}
+
+fn network_wait() -> Duration {
+    Duration::from_millis(NETWORK_WAIT_MS.load(Ordering::Relaxed))
+}
+
+/// The modules the immersive shell controller cannot start without. ApplicationFrame.dll and
+/// Windows.UI.Immersive.dll serve optional redirects (Win+V, Win+., the notification center
+/// staying open) and are fetched when those install.
+const HOST_MODULES: [&str; 2] = ["twinui.pcshell.dll", "Windows.ImmersiveShell.ServiceProvider.dll"];
+
+fn system_directory() -> Result<PathBuf, String> {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+    let mut path = [0u16; 32_768];
+    // SAFETY: the buffer is writable for its full length.
+    let len = unsafe { GetSystemDirectoryW(Some(&mut path)) } as usize;
+    if len == 0 || len >= path.len() {
+        return Err("no system directory".into());
+    }
+    Ok(PathBuf::from(OsString::from_wide(&path[..len])))
+}
+
+/// explorust: puts the PDBs the host needs in the cache before the host touches twinui, waiting
+/// for the network within `set_network_wait`. Their images are the System32 files the host loads.
+pub(crate) fn ensure_host_symbols() -> Result<(), SymbolError> {
+    ensure_modules(true)
+}
+
+fn ensure_modules(verbose: bool) -> Result<(), SymbolError> {
+    let dir = system_directory()?;
+    for name in HOST_MODULES {
+        cache_pdb(name, &dir.join(name), verbose)?;
+    }
+    Ok(())
+}
+
+/// explorust: after the startup wait ran out, keeps trying until the network answers (`Ok`) or a
+/// definite failure (`Err`). `stop` ends it early (the shell is closing): `Ok` is then not sent.
+pub(crate) fn fetch_in_background(stop: &dyn Fn() -> bool) -> Option<Result<(), String>> {
+    set_network_wait(Duration::ZERO);
+    let mut attempt = 0u32;
+    loop {
+        attempt += 1;
+        let verbose = fetch_policy::logs_background(attempt);
+        if verbose {
+            hlog!("phase=symbols result=background-try attempt={attempt}");
+        }
+        match ensure_modules(verbose) {
+            Ok(()) => {
+                hlog!("phase=symbols result=network-back attempt={attempt}");
+                return Some(Ok(()));
+            }
+            Err(SymbolError::NetworkPending(_)) => {}
+            Err(SymbolError::Failed(error)) => return Some(Err(error)),
+        }
+        let until = Instant::now() + fetch_policy::background_after(attempt);
+        while Instant::now() < until {
+            if stop() {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+}
+
+fn cache_pdb(module_name: &str, image_path: &Path, verbose: bool) -> Result<(PathBuf, PathBuf), SymbolError> {
     let image =
         fs::read(&image_path).map_err(|error| format!("read {}: {error}", image_path.display()))?;
     let pe = object::File::parse(image.as_slice())
@@ -136,20 +242,55 @@ fn cache_pdb(module_name: &str, image_path: &Path) -> Result<(PathBuf, PathBuf),
     let manifest = cache.join("nickel-uwu-symbols.txt");
     let version = file_version(image_path).unwrap_or_else(|| "?".into());
     if validate_pdb(&pdb_path, &key, codeview.age()).is_ok() {
-        hlog!("phase=symbols module={module_name} version={version} pdb={pdb_name}/{key} result=cached");
+        if verbose {
+            hlog!("phase=symbols module={module_name} version={version} pdb={pdb_name}/{key} result=cached");
+        }
         return Ok((pdb_path, manifest));
     }
     if pdb_path.exists() {
         hlog!("phase=symbols module={module_name} result=damaged; downloading again");
         let _ = fs::remove_file(&manifest);
     }
-    let started = std::time::Instant::now();
-    hlog!("phase=symbols module={module_name} version={version} pdb={pdb_name}/{key} result=downloading");
-    download_pdb(&pdb_name, &key, codeview.age(), &pdb_path).inspect_err(|error| {
-        hlog!("phase=symbols module={module_name} result=download-failed error={error}");
-    })?;
+    let started = Instant::now();
+    if verbose {
+        hlog!("phase=symbols module={module_name} version={version} pdb={pdb_name}/{key} result=downloading");
+    }
+    let mut attempt = 0u32;
+    loop {
+        attempt += 1;
+        let tried = Instant::now();
+        let (failure, error) = match download_pdb(&pdb_name, &key, codeview.age(), &pdb_path) {
+            Ok(()) => break,
+            Err(failed) => failed,
+        };
+        let class = fetch_policy::classify(failure);
+        let took = tried.elapsed().as_millis();
+        if class == Class::Definite {
+            hlog!("phase=symbols module={module_name} attempt={attempt} result=download-failed class=definite in {took} ms error={error}");
+            return Err(SymbolError::Failed(error));
+        }
+        let outage = {
+            let mut outage = OUTAGE.lock().unwrap();
+            outage.get_or_insert(tried).elapsed()
+        };
+        let Some(wait) = fetch_policy::retry_after(attempt, outage, network_wait()) else {
+            if verbose {
+                hlog!(
+                    "phase=symbols module={module_name} attempt={attempt} result=download-failed class=network in {took} ms; network down for {} ms, waiting no longer error={error}",
+                    outage.as_millis()
+                );
+            }
+            return Err(SymbolError::NetworkPending(error));
+        };
+        hlog!(
+            "phase=symbols module={module_name} attempt={attempt} result=download-failed class=network in {took} ms; retry in {} ms error={error}",
+            wait.as_millis()
+        );
+        std::thread::sleep(wait);
+    }
+    *OUTAGE.lock().unwrap() = None;
     hlog!(
-        "phase=symbols module={module_name} result=downloaded in {} ms",
+        "phase=symbols module={module_name} result=downloaded in {} ms attempts={attempt}",
         started.elapsed().as_millis()
     );
     Ok((pdb_path, manifest))
@@ -256,35 +397,59 @@ fn symbol_key(guid: [u8; 16], age: u32) -> String {
     )
 }
 
-fn download_pdb(name: &str, key: &str, age: u32, destination: &Path) -> Result<(), String> {
+/// One try. A failure carries what `fetch_policy` needs to tell the network from the answer.
+fn download_pdb(name: &str, key: &str, age: u32, destination: &Path) -> Result<(), (Failure, String)> {
     static NEXT_TEMP: AtomicU32 = AtomicU32::new(0);
-    let parent = destination.parent().ok_or("PDB cache path has no parent")?;
+    let local = |error: String| (Failure::Other, error);
+    let parent = destination.parent().ok_or_else(|| local("PDB cache path has no parent".into()))?;
     fs::create_dir_all(parent)
-        .map_err(|error| format!("create symbol cache {}: {error}", parent.display()))?;
+        .map_err(|error| local(format!("create symbol cache {}: {error}", parent.display())))?;
     let url = format!("https://msdl.microsoft.com/download/symbols/{name}/{key}/{name}");
+    // A network that is not up fails fast on resolve and connect; the body keeps the 25 s limit.
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(25)))
+        .timeout_resolve(Some(Duration::from_secs(5)))
+        .timeout_connect(Some(Duration::from_secs(5)))
         .build()
         .into();
     let mut response = agent.get(&url)
         .call()
-        .map_err(|error| format!("download {url}: {error}"))?;
+        .map_err(|error| (failure_of(&error), format!("download {url}: {error}")))?;
     let serial = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
     let temporary = parent.join(format!("{name}.{}.{serial}.download", std::process::id()));
     let mut output = fs::File::create_new(&temporary)
-        .map_err(|error| format!("create {}: {error}", temporary.display()))?;
+        .map_err(|error| local(format!("create {}: {error}", temporary.display())))?;
     let written = io::copy(&mut response.body_mut().as_reader(), &mut output);
     drop(output);
     let installed = written
-        .map_err(|error| format!("write {}: {error}", temporary.display()))
-        .and_then(|_| validate_pdb(&temporary, key, age))
+        .map_err(|error| (io_failure(&error), format!("download {url} into {}: {error}", temporary.display())))
+        .and_then(|_| validate_pdb(&temporary, key, age).map_err(local))
         .and_then(|_| {
             fs::rename(&temporary, destination)
                 .or_else(|error| if validate_pdb(destination, key, age).is_ok() { Ok(()) } else { Err(error) })
-                .map_err(|error| format!("install downloaded PDB {}: {error}", destination.display()))
+                .map_err(|error| local(format!("install downloaded PDB {}: {error}", destination.display())))
         });
     let _ = fs::remove_file(&temporary);
     installed
+}
+
+fn failure_of(error: &ureq::Error) -> Failure {
+    match error {
+        ureq::Error::StatusCode(status) => Failure::Status(*status),
+        ureq::Error::Io(error) => io_failure(error),
+        ureq::Error::Timeout(_) => Failure::Timeout,
+        ureq::Error::HostNotFound => Failure::HostNotFound,
+        ureq::Error::ConnectionFailed => Failure::ConnectionFailed,
+        _ => Failure::Other,
+    }
+}
+
+/// A body read wraps ureq's own error in an io::Error; look through it.
+fn io_failure(error: &io::Error) -> Failure {
+    if let Some(inner) = error.get_ref().and_then(|inner| inner.downcast_ref::<ureq::Error>()) {
+        return failure_of(inner);
+    }
+    Failure::Io { kind: error.kind(), os: error.raw_os_error() }
 }
 
 fn validate_pdb(path: &Path, key: &str, image_age: u32) -> Result<(), String> {

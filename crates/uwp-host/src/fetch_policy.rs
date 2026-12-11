@@ -34,26 +34,62 @@ pub enum Class {
     Definite,
 }
 
-pub fn classify(_failure: Failure) -> Class {
-    Class::Definite
+pub fn classify(failure: Failure) -> Class {
+    let transient = match failure {
+        Failure::Status(status) => status >= 500 || status == 408 || status == 429,
+        Failure::Io { kind, os } => os.is_some_and(network_code) || matches!(
+            kind,
+            ErrorKind::ConnectionRefused
+                | ErrorKind::ConnectionReset
+                | ErrorKind::ConnectionAborted
+                | ErrorKind::NotConnected
+                | ErrorKind::NetworkUnreachable
+                | ErrorKind::HostUnreachable
+                | ErrorKind::NetworkDown
+                | ErrorKind::AddrNotAvailable
+                | ErrorKind::TimedOut
+                | ErrorKind::UnexpectedEof
+                | ErrorKind::BrokenPipe
+                | ErrorKind::Interrupted
+                | ErrorKind::WouldBlock
+        ),
+        Failure::Timeout | Failure::HostNotFound | Failure::ConnectionFailed => true,
+        Failure::Other => false,
+    };
+    if transient { Class::Transient } else { Class::Definite }
+}
+
+/// Winsock codes of a network that is not there (yet): DNS (11001 host not found, 11002 try
+/// again, 11003 no recovery, 11004 no data), and the socket ones std does not map to a kind.
+fn network_code(code: i32) -> bool {
+    matches!(code, 11001..=11004 | 10050..=10054 | 10057 | 10060 | 10061 | 10064 | 10065 | 10091)
+}
+
+const FIRST_RETRY: Duration = Duration::from_secs(1);
+const RETRY_CAP: Duration = Duration::from_secs(5);
+const BACKGROUND_CAP: Duration = Duration::from_secs(30);
+
+fn doubling(attempt: u32, first: Duration, cap: Duration) -> Duration {
+    first.saturating_mul(1u32 << attempt.saturating_sub(1).min(16)).min(cap)
 }
 
 /// The wait before try `attempt + 1` (`attempt` counts from 1) of an outage that has lasted
 /// `outage` so far, or `None` once `window` is used up.
-pub fn retry_after(_attempt: u32, _outage: Duration, _window: Duration) -> Option<Duration> {
-    None
+pub fn retry_after(attempt: u32, outage: Duration, window: Duration) -> Option<Duration> {
+    let left = window.checked_sub(outage).filter(|left| !left.is_zero())?;
+    Some(doubling(attempt, FIRST_RETRY, RETRY_CAP).min(left))
 }
 
 /// After the startup window, the shell runs without its UWP host and keeps trying in the
 /// background: the wait before try `attempt + 1`.
-pub fn background_after(_attempt: u32) -> Duration {
-    Duration::ZERO
+pub fn background_after(attempt: u32) -> Duration {
+    doubling(attempt, FIRST_RETRY * 2, BACKGROUND_CAP)
 }
 
 /// Whether background try `attempt` goes to the log: the first few, then one in ten, so a PC
 /// that stays offline for hours does not fill it.
-pub fn logs_background(_attempt: u32) -> bool {
-    true
+pub fn logs_background(attempt: u32) -> bool {
+    attempt <= 5 || attempt % 10 == 0
 }
 
 #[cfg(test)]

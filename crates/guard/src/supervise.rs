@@ -3,7 +3,7 @@
 //! back on the hotkey, on Shift held at logon or when explorust.exe is missing, without a word.
 
 use crate::notice::{self, Notice};
-use crate::launch_timing;
+use crate::launch_timing::{self, HostOutcome, Settle};
 use crate::policy::{AtLogon, MAX_STREAK, PROBE, Watchdog, at_logon};
 use crate::proc::{Child, Event, wait_any};
 use crate::startup_retry::SessionStartup;
@@ -170,6 +170,8 @@ struct PhaseEvents {
     native: Event,
     immersive: Event,
     verified: Event,
+    /// The shell holds the session while its UWP host waits for the network.
+    pending: Event,
 }
 
 impl PhaseEvents {
@@ -179,6 +181,7 @@ impl PhaseEvents {
             native: Event::named(&launch_timing::native_event(name))?,
             immersive: Event::named(&launch_timing::immersive_event(name))?,
             verified: Event::named(name)?,
+            pending: Event::named(&launch_timing::pending_event(name))?,
         })
     }
 }
@@ -249,43 +252,78 @@ fn supervise(child: &Child, fallback: &Event, phases: &PhaseEvents, self_test: b
     log::line("explorust native desktop ready");
     startup.desktop_ready(exe);
     let mut taskbar = TaskbarWatch::new();
-    for (event, label, limit) in [
-        (&phases.immersive, "immersive host", launch_timing::IMMERSIVE_BUDGET),
-        (&phases.verified, "build verdict", launch_timing::VERDICT_BUDGET),
-    ] {
-        if let Err(end) = wait_phase(child, fallback, event, label, limit, Some(&mut taskbar)) {
-            return end;
+    // Pending goes first: a shell whose host came up late, adopted by a new guard, has both set
+    // and still never sends a verdict.
+    let host = "immersive host";
+    let budget = launch_timing::IMMERSIVE_BUDGET;
+    let outcome = match wait_first(child, fallback, &[&phases.pending, &phases.immersive], host, budget, Some(&mut taskbar)) {
+        Ok(Some(0)) => HostOutcome::SymbolsPendingNetwork,
+        Ok(Some(_)) => HostOutcome::Immersive,
+        Ok(None) => HostOutcome::NotReady,
+        Err(end) => return end,
+    };
+    match launch_timing::settle(outcome, self_test) {
+        Settle::Problem => {
+            let _ = fallback.signal();
+            child.kill();
+            End::Problem(format!("explorust {host} was not ready after {} s", budget.as_secs()))
         }
-        log::line(&format!("explorust {label} ready"));
+        Settle::Unverified => {
+            log::line(&format!(
+                "explorust runs without its UWP host until the network answers: windows {build} stays unverified{}",
+                if self_test { ", the self-test runs again at the next sign-in" } else { "" }
+            ));
+            folders::handler(true);
+            watch(child, fallback, taskbar)
+        }
+        Settle::AwaitVerdict { record_good } => {
+            log::line(&format!("explorust {host} ready"));
+            let verdict = "build verdict";
+            if let Err(end) = wait_phase(child, fallback, &phases.verified, verdict, launch_timing::VERDICT_BUDGET, Some(&mut taskbar)) {
+                return end;
+            }
+            log::line(&format!("explorust {verdict} ready"));
+            record_ready(record_good, build);
+            watch(child, fallback, taskbar)
+        }
     }
-    record_ready(self_test, build);
-    watch(child, fallback, taskbar)
 }
 
-fn record_ready(self_test: bool, build: &str) {
+fn record_ready(record_good: bool, build: &str) {
     folders::handler(true);
-    if self_test && let Err(e) = reg::set_last_good_build(build) {
+    if record_good && let Err(e) = reg::set_last_good_build(build) {
         log::line(&format!("could not record the good build: {e}"));
     }
 }
 
-fn wait_phase(child: &Child, fallback: &Event, phase: &Event, label: &str, budget: Duration, mut taskbar: Option<&mut TaskbarWatch>) -> Result<(), End> {
+fn wait_phase(child: &Child, fallback: &Event, phase: &Event, label: &str, budget: Duration, taskbar: Option<&mut TaskbarWatch>) -> Result<(), End> {
+    match wait_first(child, fallback, &[phase], label, budget, taskbar)? {
+        Some(_) => Ok(()),
+        None => {
+            let _ = fallback.signal();
+            child.kill();
+            Err(End::Problem(format!("explorust {label} was not ready after {} s", budget.as_secs())))
+        }
+    }
+}
+
+/// Waits for the first of `phases` (lowest index wins when several are set): `Ok(None)` when the
+/// budget runs out, the caller deciding what that means.
+fn wait_first(child: &Child, fallback: &Event, phases: &[&Event], label: &str, budget: Duration, mut taskbar: Option<&mut TaskbarWatch>) -> Result<Option<usize>, End> {
     let start = Instant::now();
+    let mut handles = vec![fallback.0, child.handle];
+    handles.extend(phases.iter().map(|phase| phase.0));
     loop {
         let remaining = budget.saturating_sub(start.elapsed());
         let wait = if taskbar.is_some() { remaining.min(PROBE) } else { remaining };
-        match wait_any(&[fallback.0, child.handle, phase.0], Some(wait.as_millis() as u32)) {
+        match wait_any(&handles, Some(wait.as_millis() as u32)) {
             Some(0) => {
                 child.kill();
                 return Err(End::Fallback(format!("hotkey or --fallback during {label}")));
             }
             Some(1) => return Err(ended(child, Some(label))),
-            Some(_) => return Ok(()),
-            None if start.elapsed() >= budget => {
-                let _ = fallback.signal();
-                child.kill();
-                return Err(End::Problem(format!("explorust {label} was not ready after {} s", budget.as_secs())));
-            }
+            Some(index) => return Ok(Some(index - 2)),
+            None if start.elapsed() >= budget => return Ok(None),
             None => {
                 if let Some(end) = taskbar.as_deref_mut().and_then(|watch| watch.probe(child, fallback)) {
                     return Err(end);

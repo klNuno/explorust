@@ -1,10 +1,12 @@
 //! The one message after a fallback the user did not ask for. It waits a few seconds so
-//! explorer's taskbar is up behind it, then offers to try again at the next sign-in (nothing to do)
-//! or to go back to Windows for good (`--uninstall`, which asks Windows for the right to remove
-//! the files). Shown once: the session stays on explorer after it.
+//! explorer's taskbar is up behind it, then offers to try explorust again now (the live switch,
+//! the default), to stay on Windows until the next sign-in (nothing to do), and, only once
+//! problems repeat, to go back to Windows for good (`--uninstall`, which asks Windows for the
+//! right to remove the files; `policy::problem_choices`). Shown once.
 
-use crate::log;
+use crate::policy::{Choice, problem_choices};
 use crate::ui::{self, Icon, tr};
+use crate::{log, reg};
 use std::time::Duration;
 
 pub enum Notice {
@@ -17,8 +19,9 @@ pub enum Notice {
     NoShell,
 }
 
-const RETRY: i32 = 100;
-const UNINSTALL: i32 = 101;
+const TRY_NOW: i32 = 100;
+const NEXT_SIGN_IN: i32 = 101;
+const UNINSTALL: i32 = 102;
 
 /// Shown on its own thread a moment after explorer's taskbar answers, so the dialog sits over a
 /// painted desktop.
@@ -37,14 +40,21 @@ fn show(n: Notice) {
     match n {
         Notice::Problem(why) => {
             let details = format!("{why}\n\n{}: {}", tr("Journal", "Log"), log_path());
-            let retry = tr(
-                "Réessayer à la prochaine ouverture de session\nexplorust revient la prochaine fois que vous vous connectez.",
-                "Try again at the next sign-in\nexplorust comes back the next time you sign in.",
-            );
-            let uninstall = tr(
-                "Revenir à Windows pour de bon\nDésinstalle explorust. Windows demande votre accord.",
-                "Go back to Windows for good\nUninstalls explorust. Windows asks for your permission.",
-            );
+            // A logon problem was counted before this shows; a live switch counts none.
+            let buttons: Vec<(i32, &str)> = problem_choices(reg::problem_streak()).iter().map(|choice| match choice {
+                Choice::TryNow => (TRY_NOW, tr(
+                    "Réessayer explorust maintenant\nRepasse sur explorust sans fermer la session.",
+                    "Try explorust again now\nSwitches back to explorust without signing out.",
+                )),
+                Choice::NextSignIn => (NEXT_SIGN_IN, tr(
+                    "Garder Windows pour cette session\nexplorust revient la prochaine fois que vous vous connectez.",
+                    "Keep Windows for this session\nexplorust comes back the next time you sign in.",
+                )),
+                Choice::Uninstall => (UNINSTALL, tr(
+                    "Revenir à Windows pour de bon\nDésinstalle explorust. Windows demande votre accord.",
+                    "Go back to Windows for good\nUninstalls explorust. Windows asks for your permission.",
+                )),
+            }).collect();
             let pick = ui::choose(
                 Icon::Warning,
                 tr("explorust a eu un problème, Windows a repris la main", "explorust ran into a problem, Windows took over"),
@@ -52,13 +62,20 @@ fn show(n: Notice) {
                     "La barre des tâches et l'Explorateur de Windows sont revenus. Vos fenêtres ouvertes n'ont pas bougé.",
                     "The Windows taskbar and File Explorer are back. Your open windows were not touched.",
                 ),
-                &[(RETRY, retry), (UNINSTALL, uninstall)],
+                &buttons,
                 false,
                 Some(&details),
             );
-            log::line(&format!("notice: problem shown, user picked {}", if pick == UNINSTALL { "uninstall" } else { "retry" }));
-            if pick == UNINSTALL {
-                crate::uninstall::start_detached();
+            let picked = match pick {
+                TRY_NOW => "try now",
+                UNINSTALL => "uninstall",
+                _ => "next sign-in",
+            };
+            log::line(&format!("notice: problem shown, user picked {picked}"));
+            match pick {
+                TRY_NOW => try_now(),
+                UNINSTALL => crate::uninstall::start_detached(),
+                _ => {}
             }
         }
         Notice::TurnedOff(why) => {
@@ -86,5 +103,15 @@ fn show(n: Notice) {
             );
             log::line("notice: no shell shown");
         }
+    }
+}
+
+/// The live switch beside this guard, as the Start menu's "Switch to explorust" runs it.
+fn try_now() {
+    let Ok(exe) = std::env::current_exe() else { return };
+    let switch = exe.with_file_name(crate::switch_events::SWITCH_EXE);
+    match std::process::Command::new(&switch).arg("--switch").spawn() {
+        Ok(child) => log::line(&format!("notice: switch started, pid {}", child.id())),
+        Err(e) => log::line(&format!("notice: {} did not start: {e}", switch.display())),
     }
 }

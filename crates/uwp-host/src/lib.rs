@@ -42,6 +42,6 @@ pub use xaml_islands::islands_allowed;
 #[cfg(target_os = "windows")]
 pub use host::{run_embedded_host, run_host, run_managed_host};
 #[cfg(target_os = "windows")]
-pub use host::{configure_dpi_awareness, run_shell_host};
+pub use host::{HostStatus, configure_dpi_awareness, run_shell_host};
 #[cfg(target_os = "windows")]
-pub use symbols::{clean_prefetch_downloads, prefetch};
+pub use symbols::{clean_prefetch_downloads, prefetch, set_network_wait};

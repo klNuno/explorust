@@ -37,8 +37,14 @@ pub enum Choice {
 }
 
 /// `streak`: problem logons in a row, this one included (0 after a live switch).
-pub fn problem_choices(_streak: u32) -> &'static [Choice] {
-    &[Choice::NextSignIn, Choice::Uninstall]
+/// A single problem (an update, a network that was late) is no reason to uninstall: that command
+/// only shows once problems repeat, and it is never first.
+pub fn problem_choices(streak: u32) -> &'static [Choice] {
+    if streak <= 1 {
+        &[Choice::TryNow, Choice::NextSignIn]
+    } else {
+        &[Choice::TryNow, Choice::NextSignIn, Choice::Uninstall]
+    }
 }
 
 /// The taskbar check: one probe every `PROBE`, each waiting `ANSWER_WITHIN` for an answer (the

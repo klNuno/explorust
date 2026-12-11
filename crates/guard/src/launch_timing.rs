@@ -25,7 +25,10 @@ pub const HOST: Duration = Duration::from_secs(100);
 pub const SELF_TEST: Duration = Duration::from_secs(50);
 /// How long the UWP host's symbol fetch keeps retrying a network that is not up yet before the
 /// shell goes on without the host. Taken from `HOST`, the shell's wait for the host's answer.
-pub const NETWORK_WAIT: Duration = Duration::ZERO;
+/// It ends with a try that can take uwp-host's 25 s download limit, and the second PDB after it
+/// as much again: 40 + 25 + 25 s stay inside `HOST`'s 100 s, so neither `HOST` nor `SELF_TEST`
+/// (the Calculator check, which starts only once the host is up) needs to grow.
+pub const NETWORK_WAIT: Duration = Duration::from_secs(40);
 const HANDOFF: Duration = Duration::from_secs(5);
 
 pub const NATIVE_BUDGET: Duration =
@@ -83,7 +86,9 @@ pub enum Settle {
 pub fn settle(outcome: HostOutcome, self_test: bool) -> Settle {
     match outcome {
         HostOutcome::Immersive => Settle::AwaitVerdict { record_good: self_test },
-        _ => Settle::Problem,
+        // A network that is not up says nothing about the Windows build: no fallback, no verdict.
+        HostOutcome::SymbolsPendingNetwork => Settle::Unverified,
+        HostOutcome::NotReady => Settle::Problem,
     }
 }
 
