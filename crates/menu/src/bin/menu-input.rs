@@ -45,7 +45,7 @@ fn main() {
     let mut required = String::new();
     for arg in steps {
         let (op, rest) = arg.split_once(':').unwrap_or((arg.as_str(), ""));
-        if !required.is_empty() && matches!(op, "key" | "type" | "down" | "up" | "click" | "rclick" | "back" | "forward") {
+        if !required.is_empty() && matches!(op, "key" | "type" | "down" | "up" | "click" | "rclick" | "dclick" | "mclick" | "ldown" | "lup" | "rdown" | "rup" | "back" | "forward") {
             let class = win::foreground();
             if class != required {
                 log(format!("stopped before {op}: wanted {required}, foreground {class}"));
