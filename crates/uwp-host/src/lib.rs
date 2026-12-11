@@ -34,6 +34,7 @@ mod view_event_trace;
 #[cfg(target_os = "windows")]
 mod wrapper_inspect;
 mod xaml_islands;
+mod fetch_policy;
 
 #[cfg(target_os = "windows")]
 pub use xaml_islands::islands_allowed;

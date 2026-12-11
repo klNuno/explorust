@@ -23,6 +23,9 @@ pub const REGISTRATION: Duration = Duration::from_secs(20);
 pub const PARTS: Duration = Duration::from_secs(20);
 pub const HOST: Duration = Duration::from_secs(100);
 pub const SELF_TEST: Duration = Duration::from_secs(50);
+/// How long the UWP host's symbol fetch keeps retrying a network that is not up yet before the
+/// shell goes on without the host. Taken from `HOST`, the shell's wait for the host's answer.
+pub const NETWORK_WAIT: Duration = Duration::ZERO;
 const HANDOFF: Duration = Duration::from_secs(5);
 
 pub const NATIVE_BUDGET: Duration =
@@ -46,6 +49,42 @@ pub fn native_event(ready: &str) -> String {
 
 pub fn immersive_event(ready: &str) -> String {
     format!("{ready}-immersive")
+}
+
+/// Set by the shell instead of the immersive event when the UWP host's symbols could not be
+/// fetched because the network is not up. The guard creates it; a shell that cannot open it
+/// treats the outage as a host failure, like shells before it.
+pub fn pending_event(ready: &str) -> String {
+    format!("{ready}-symbols-pending")
+}
+
+/// How the immersive phase ended for the guard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostOutcome {
+    /// The UWP host is up.
+    Immersive,
+    /// The shell holds the session but its UWP host waits for the network to fetch symbols.
+    SymbolsPendingNetwork,
+    /// Neither came within the immersive budget.
+    NotReady,
+}
+
+/// What the guard does next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Settle {
+    /// Wait for the build verdict, then record the build good when `record_good`.
+    AwaitVerdict { record_good: bool },
+    /// Keep explorust as the shell and record nothing, so the next logon runs the self-test again.
+    Unverified,
+    /// Start explorer.exe and tell the user.
+    Problem,
+}
+
+pub fn settle(outcome: HostOutcome, self_test: bool) -> Settle {
+    match outcome {
+        HostOutcome::Immersive => Settle::AwaitVerdict { record_good: self_test },
+        _ => Settle::Problem,
+    }
 }
 
 pub const STARTUP_MARKER: &str = "RunStuffHasBeenRun";
@@ -98,6 +137,24 @@ mod tests {
         assert!(!legacy_ready_at_native(true, false, true));
         assert!(!legacy_ready_at_native(true, true, false));
         assert!(!legacy_ready_at_native(false, false, false));
+    }
+
+    #[test]
+    fn symbols_pending_network_keeps_the_shell_and_leaves_the_build_unverified() {
+        assert_eq!(settle(HostOutcome::SymbolsPendingNetwork, true), Settle::Unverified);
+        assert_eq!(settle(HostOutcome::SymbolsPendingNetwork, false), Settle::Unverified);
+        assert_eq!(settle(HostOutcome::Immersive, true), Settle::AwaitVerdict { record_good: true });
+        assert_eq!(settle(HostOutcome::Immersive, false), Settle::AwaitVerdict { record_good: false });
+        assert_eq!(settle(HostOutcome::NotReady, true), Settle::Problem);
+    }
+
+    #[test]
+    fn the_network_wait_leaves_the_host_budget_room_for_two_downloads() {
+        // uwp-host's per-download limit; the wait ends with a try that can still take that long,
+        // and the PDB that follows it needs as much again.
+        let download = Duration::from_secs(25);
+        assert!(NETWORK_WAIT + download * 2 < HOST, "{NETWORK_WAIT:?} {HOST:?}");
+        assert!(!NETWORK_WAIT.is_zero());
     }
 
     #[test]
