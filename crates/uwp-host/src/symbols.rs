@@ -277,11 +277,13 @@ fn cache_pdb(module_name: &str, image_path: &Path, verbose: bool) -> Result<(Pat
             hlog!("phase=symbols module={module_name} attempt={attempt} result=download-failed class=definite in {took} ms error={error}");
             return Err(SymbolError::Failed(error));
         }
-        let Some(wait) = fetch_policy::retry_after(attempt, deadline_left()) else {
+        let left = deadline_left();
+        let Some(wait) = fetch_policy::retry_after(attempt, left) else {
             if verbose {
                 hlog!(
-                    "phase=symbols module={module_name} attempt={attempt} result=download-failed class=network in {took} ms; tried for {} ms, startup deadline reached error={error}",
-                    started.elapsed().as_millis()
+                    "phase=symbols module={module_name} attempt={attempt} result=download-failed class=network in {took} ms; tried for {} ms, {} error={error}",
+                    started.elapsed().as_millis(),
+                    if left.is_some() { "startup deadline reached" } else { "no retry outside startup" }
                 );
             }
             return Err(SymbolError::NetworkPending(error));
