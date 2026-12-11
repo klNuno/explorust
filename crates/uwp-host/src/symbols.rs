@@ -4,7 +4,7 @@ use std::{
     collections::HashMap,
     fs, io,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock, atomic::{AtomicU32, AtomicU64, Ordering}},
+    sync::{Arc, Mutex, OnceLock, atomic::{AtomicU32, Ordering}},
     time::{Duration, Instant},
 };
 
@@ -147,18 +147,18 @@ impl From<&str> for SymbolError {
     }
 }
 
-/// explorust: how long a download keeps retrying a network that is not up yet. Zero (one try) for
-/// the installer's prefetch and the Nickel tools; the shell sets it from its startup budgets.
-static NETWORK_WAIT_MS: AtomicU64 = AtomicU64::new(0);
-/// When the current network outage began: one window for the whole outage, not one per PDB.
-static OUTAGE: Mutex<Option<Instant>> = Mutex::new(None);
+/// explorust: the one deadline for every PDB fetched while the host starts, retries of a network
+/// that is not up yet included. `None` (the installer's prefetch, the Nickel tools, the background
+/// fetch, a host that is up): one plain try per PDB.
+static DEADLINE: Mutex<Option<Instant>> = Mutex::new(None);
 
+/// Starts the startup deadline `wait` from now; zero ends it.
 pub fn set_network_wait(wait: Duration) {
-    NETWORK_WAIT_MS.store(wait.as_millis() as u64, Ordering::Relaxed);
+    *DEADLINE.lock().unwrap() = (!wait.is_zero()).then(|| Instant::now() + wait);
 }
 
-fn network_wait() -> Duration {
-    Duration::from_millis(NETWORK_WAIT_MS.load(Ordering::Relaxed))
+fn deadline_left() -> Option<Duration> {
+    DEADLINE.lock().unwrap().map(|deadline| deadline.saturating_duration_since(Instant::now()))
 }
 
 /// The modules the immersive shell controller cannot start without. ApplicationFrame.dll and
@@ -257,9 +257,17 @@ fn cache_pdb(module_name: &str, image_path: &Path, verbose: bool) -> Result<(Pat
     }
     let mut attempt = 0u32;
     loop {
+        let Some(limit) = fetch_policy::try_limit(deadline_left()) else {
+            hlog!(
+                "phase=symbols module={module_name} attempt={} result=deadline-reached after {} ms",
+                attempt + 1,
+                started.elapsed().as_millis()
+            );
+            return Err(SymbolError::NetworkPending(format!("the startup deadline for symbols passed before {pdb_name}")));
+        };
         attempt += 1;
         let tried = Instant::now();
-        let (failure, error) = match download_pdb(&pdb_name, &key, codeview.age(), &pdb_path) {
+        let (failure, error) = match download_pdb(&pdb_name, &key, codeview.age(), &pdb_path, limit) {
             Ok(()) => break,
             Err(failed) => failed,
         };
@@ -269,15 +277,11 @@ fn cache_pdb(module_name: &str, image_path: &Path, verbose: bool) -> Result<(Pat
             hlog!("phase=symbols module={module_name} attempt={attempt} result=download-failed class=definite in {took} ms error={error}");
             return Err(SymbolError::Failed(error));
         }
-        let outage = {
-            let mut outage = OUTAGE.lock().unwrap();
-            outage.get_or_insert(tried).elapsed()
-        };
-        let Some(wait) = fetch_policy::retry_after(attempt, outage, network_wait()) else {
+        let Some(wait) = fetch_policy::retry_after(attempt, deadline_left()) else {
             if verbose {
                 hlog!(
-                    "phase=symbols module={module_name} attempt={attempt} result=download-failed class=network in {took} ms; network down for {} ms, waiting no longer error={error}",
-                    outage.as_millis()
+                    "phase=symbols module={module_name} attempt={attempt} result=download-failed class=network in {took} ms; tried for {} ms, startup deadline reached error={error}",
+                    started.elapsed().as_millis()
                 );
             }
             return Err(SymbolError::NetworkPending(error));
@@ -288,7 +292,6 @@ fn cache_pdb(module_name: &str, image_path: &Path, verbose: bool) -> Result<(Pat
         );
         std::thread::sleep(wait);
     }
-    *OUTAGE.lock().unwrap() = None;
     hlog!(
         "phase=symbols module={module_name} result=downloaded in {} ms attempts={attempt}",
         started.elapsed().as_millis()
@@ -398,18 +401,19 @@ fn symbol_key(guid: [u8; 16], age: u32) -> String {
 }
 
 /// One try. A failure carries what `fetch_policy` needs to tell the network from the answer.
-fn download_pdb(name: &str, key: &str, age: u32, destination: &Path) -> Result<(), (Failure, String)> {
+fn download_pdb(name: &str, key: &str, age: u32, destination: &Path, limit: Duration) -> Result<(), (Failure, String)> {
     static NEXT_TEMP: AtomicU32 = AtomicU32::new(0);
     let local = |error: String| (Failure::Other, error);
     let parent = destination.parent().ok_or_else(|| local("PDB cache path has no parent".into()))?;
     fs::create_dir_all(parent)
         .map_err(|error| local(format!("create symbol cache {}: {error}", parent.display())))?;
     let url = format!("https://msdl.microsoft.com/download/symbols/{name}/{key}/{name}");
-    // A network that is not up fails fast on resolve and connect; the body keeps the 25 s limit.
+    // A network that is not up fails fast on resolve and connect; the whole try keeps `limit`.
+    let quick = limit.min(Duration::from_secs(5));
     let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(25)))
-        .timeout_resolve(Some(Duration::from_secs(5)))
-        .timeout_connect(Some(Duration::from_secs(5)))
+        .timeout_global(Some(limit))
+        .timeout_resolve(Some(quick))
+        .timeout_connect(Some(quick))
         .build()
         .into();
     let mut response = agent.get(&url)

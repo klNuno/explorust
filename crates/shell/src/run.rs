@@ -250,6 +250,15 @@ fn shell(args: &Args) -> i32 {
     }
     let verdict_signalled = !deferred && phases.as_ref().is_none_or(|phases| signal(&phases.verified, "build verdict"));
     // Publish the same verdict for setup even when the running guard uses the legacy protocol.
+    // The switch waits on this shell by PID: a host that waits for the network still ends it.
+    let _switch_pending = if args.guard.is_some() && deferred {
+        events::Owned::create(&launch_timing::symbols_pending_pid_event(std::process::id()))
+            .inspect(|event| { signal(event, "switch symbols pending"); })
+            .inspect_err(|error| log::line(&format!("switch symbols pending: {error}")))
+            .ok()
+    } else {
+        None
+    };
     let _setup_verdict = if args.guard.is_some() && verdict_signalled {
         events::Owned::create(&launch_timing::build_verdict_event(std::process::id()))
             .inspect(|event| { signal(event, "setup build verdict"); })

@@ -93,6 +93,8 @@ struct HostReadiness {
 #[cfg(target_os = "windows")]
 impl HostReadiness {
     fn ready(&mut self) {
+        // explorust: the startup deadline is over; later lookups get a plain try.
+        crate::symbols::set_network_wait(std::time::Duration::ZERO);
         if let Some(sender) = self.ready.take() {
             hlog!("phase=host-ready result=signalled");
             let _ = sender.send(HostStatus::Ready);
@@ -422,7 +424,11 @@ fn wait_for_symbols(window: windows::Win32::Foundation::HWND, parent: Option<&Pa
             match receiver.try_recv() {
                 Ok(Ok(())) => break SymbolWait::Fetched,
                 Ok(Err(error)) => break SymbolWait::Failed(error),
-                Err(_) => continue,
+                Err(std::sync::mpsc::TryRecvError::Empty) => continue,
+                // The worker sends before it ends unless it was stopped: it panicked.
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    break SymbolWait::Failed("the background symbol fetch ended without an answer".into());
+                }
             }
         }
         unsafe {

@@ -23,12 +23,11 @@ pub const REGISTRATION: Duration = Duration::from_secs(20);
 pub const PARTS: Duration = Duration::from_secs(20);
 pub const HOST: Duration = Duration::from_secs(100);
 pub const SELF_TEST: Duration = Duration::from_secs(50);
-/// How long the UWP host's symbol fetch keeps retrying a network that is not up yet before the
-/// shell goes on without the host. Taken from `HOST`, the shell's wait for the host's answer.
-/// It ends with a try that can take uwp-host's 25 s download limit, and the second PDB after it
-/// as much again: 40 + 25 + 25 s stay inside `HOST`'s 100 s, so neither `HOST` nor `SELF_TEST`
-/// (the Calculator check, which starts only once the host is up) needs to grow.
-pub const NETWORK_WAIT: Duration = Duration::from_secs(40);
+/// One deadline, from the UWP host's start, for every PDB it fetches before it is ready, retries
+/// of a network that is not up yet included; past it the shell goes on without the host. It gives
+/// both required PDBs uwp-host's full 25 s try and leaves `HOST`'s last 40 s to the controller
+/// (3 s measured), so neither `HOST` nor `SELF_TEST` (which starts once the host is up) grows.
+pub const NETWORK_WAIT: Duration = Duration::from_secs(60);
 const HANDOFF: Duration = Duration::from_secs(5);
 
 pub const NATIVE_BUDGET: Duration =
@@ -59,6 +58,30 @@ pub fn immersive_event(ready: &str) -> String {
 /// treats the outage as a host failure, like shells before it.
 pub fn pending_event(ready: &str) -> String {
     format!("{ready}-symbols-pending")
+}
+
+/// Set by the shell, by PID like the build verdict, while its UWP host waits for the network.
+pub fn symbols_pending_pid_event(pid: u32) -> String {
+    format!(r"Local\explorust-symbols-pending-{pid}")
+}
+
+/// What the switch makes of the new shell once its taskbar answers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Started {
+    /// The build verdict came: the switch is done.
+    Verified,
+    /// The UWP host waits for the network: the switch is done, the build stays unverified.
+    WaitingForNetwork,
+    /// Neither yet.
+    NotYet,
+}
+
+pub fn switch_started(verdict: bool, symbols_pending: bool) -> Started {
+    match (verdict, symbols_pending) {
+        (true, _) => Started::Verified,
+        (false, true) => Started::WaitingForNetwork,
+        (false, false) => Started::NotYet,
+    }
 }
 
 /// How the immersive phase ended for the guard.
@@ -154,12 +177,21 @@ mod tests {
     }
 
     #[test]
-    fn the_network_wait_leaves_the_host_budget_room_for_two_downloads() {
-        // uwp-host's per-download limit; the wait ends with a try that can still take that long,
-        // and the PDB that follows it needs as much again.
+    fn the_download_deadline_fits_two_full_downloads_inside_the_host_budget() {
+        // One deadline covers every PDB fetched before the host is ready. It still gives both
+        // required PDBs uwp-host's full 25 s try, and leaves HOST room to start the controller.
         let download = Duration::from_secs(25);
-        assert!(NETWORK_WAIT + download * 2 < HOST, "{NETWORK_WAIT:?} {HOST:?}");
-        assert!(!NETWORK_WAIT.is_zero());
+        let controller = Duration::from_secs(30);
+        assert!(NETWORK_WAIT >= download * 2, "{NETWORK_WAIT:?}");
+        assert!(NETWORK_WAIT + controller <= HOST, "{NETWORK_WAIT:?} {HOST:?}");
+    }
+
+    #[test]
+    fn a_switch_keeps_a_shell_whose_host_waits_for_the_network() {
+        assert_eq!(switch_started(false, true), Started::WaitingForNetwork);
+        assert_eq!(switch_started(true, false), Started::Verified);
+        assert_eq!(switch_started(true, true), Started::Verified);
+        assert_eq!(switch_started(false, false), Started::NotYet);
     }
 
     #[test]

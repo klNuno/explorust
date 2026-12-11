@@ -383,14 +383,21 @@ fn wait_for_verdict(exe: &Path, supervisor: &Child, rollback: &Event) -> Result<
         }
         if !Event::is_signalled(FALLBACK_EVENT)
             && let Some(pid) = taskbar::explorust(exe)
-            && Event::is_signalled(&build_verdict_event(pid))
+            && let started = launch_timing::switch_started(
+                Event::is_signalled(&build_verdict_event(pid)),
+                Event::is_signalled(&launch_timing::symbols_pending_pid_event(pid)),
+            )
+            && started != launch_timing::Started::NotYet
             && taskbar::probe(pid) == policy::Probe::Answered
             && !Event::is_signalled(FALLBACK_EVENT)
             && taskbar::explorer_window().is_none()
         {
-            log::line(&format!(
-                "switch: explorust pid {pid} passed the build verdict and owns an answering taskbar"
-            ));
+            log::line(&match started {
+                launch_timing::Started::WaitingForNetwork => format!(
+                    "switch: explorust pid {pid} owns an answering taskbar; its UWP host waits for the network, the build stays unverified"
+                ),
+                _ => format!("switch: explorust pid {pid} passed the build verdict and owns an answering taskbar"),
+            });
             return Ok(());
         }
         if started.elapsed() >= VERDICT_LIMIT {

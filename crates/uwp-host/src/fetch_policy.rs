@@ -73,11 +73,27 @@ fn doubling(attempt: u32, first: Duration, cap: Duration) -> Duration {
     first.saturating_mul(1u32 << attempt.saturating_sub(1).min(16)).min(cap)
 }
 
-/// The wait before try `attempt + 1` (`attempt` counts from 1) of an outage that has lasted
-/// `outage` so far, or `None` once `window` is used up.
-pub fn retry_after(attempt: u32, outage: Duration, window: Duration) -> Option<Duration> {
-    let left = window.checked_sub(outage).filter(|left| !left.is_zero())?;
-    Some(doubling(attempt, FIRST_RETRY, RETRY_CAP).min(left))
+/// uwp-host's limit for one PDB download.
+pub const DOWNLOAD_LIMIT: Duration = Duration::from_secs(25);
+/// A try shorter than this cannot fetch a PDB: with less left, the deadline counts as reached.
+const SHORTEST_TRY: Duration = Duration::from_secs(1);
+
+/// How long the next try may take. `left` is what remains of the one deadline shared by every
+/// PDB the host fetches before it is ready (`None` outside startup: one plain try). `None` once
+/// the deadline is reached: the symbols wait for the network.
+pub fn try_limit(left: Option<Duration>) -> Option<Duration> {
+    match left {
+        None => Some(DOWNLOAD_LIMIT),
+        Some(left) => (left >= SHORTEST_TRY).then(|| left.min(DOWNLOAD_LIMIT)),
+    }
+}
+
+/// The wait before try `attempt + 1` (`attempt` counts from 1), or `None` when no try fits before
+/// the startup deadline, `left` away, or outside startup (`None`).
+pub fn retry_after(attempt: u32, left: Option<Duration>) -> Option<Duration> {
+    // Leave the try after the wait at least SHORTEST_TRY.
+    let room = left?.checked_sub(SHORTEST_TRY).filter(|room| !room.is_zero())?;
+    Some(doubling(attempt, FIRST_RETRY, RETRY_CAP).min(room))
 }
 
 /// After the startup window, the shell runs without its UWP host and keeps trying in the
@@ -145,15 +161,41 @@ mod tests {
 
     #[test]
     fn retries_back_off_inside_the_window_then_stop() {
-        let window = Duration::from_secs(40);
-        assert_eq!(retry_after(1, Duration::ZERO, window), Some(Duration::from_secs(1)));
-        assert_eq!(retry_after(2, Duration::from_secs(1), window), Some(Duration::from_secs(2)));
-        assert_eq!(retry_after(3, Duration::from_secs(3), window), Some(Duration::from_secs(4)));
-        assert_eq!(retry_after(9, Duration::from_secs(20), window), Some(Duration::from_secs(5)));
-        // The last wait ends at the window, never past it.
-        assert_eq!(retry_after(12, Duration::from_secs(38), window), Some(Duration::from_secs(2)));
-        assert_eq!(retry_after(13, window, window), None);
-        assert_eq!(retry_after(1, Duration::ZERO, Duration::ZERO), None);
+        let left = |spent: u64| Some(Duration::from_secs(60 - spent));
+        assert_eq!(retry_after(1, left(0)), Some(Duration::from_secs(1)));
+        assert_eq!(retry_after(2, left(1)), Some(Duration::from_secs(2)));
+        assert_eq!(retry_after(3, left(3)), Some(Duration::from_secs(4)));
+        assert_eq!(retry_after(9, left(20)), Some(Duration::from_secs(5)));
+        // The last wait leaves room for one more try before the deadline.
+        assert_eq!(retry_after(12, left(57)), Some(Duration::from_secs(2)));
+        assert_eq!(retry_after(13, left(59)), None);
+        assert_eq!(retry_after(13, Some(Duration::ZERO)), None);
+        assert_eq!(retry_after(1, None), None);
+    }
+
+    #[test]
+    fn startup_downloads_share_one_deadline() {
+        let window = Duration::from_secs(60);
+        let left = |now: Duration| Some(window.saturating_sub(now));
+        // Every try runs into its timeout, for each of the four PDBs fetched before the host is ready.
+        let mut now = Duration::ZERO;
+        for _module in 0..4 {
+            let mut attempt = 0;
+            while let Some(limit) = try_limit(left(now)) {
+                attempt += 1;
+                now += limit;
+                match retry_after(attempt, left(now)) {
+                    Some(wait) => now += wait,
+                    None => break,
+                }
+            }
+        }
+        assert!(now <= window, "{now:?}");
+        // A PDB that lands 58 s in leaves the next one 2 s, not a window of its own.
+        assert_eq!(try_limit(left(Duration::from_secs(58))), Some(Duration::from_secs(2)));
+        assert_eq!(try_limit(left(window)), None);
+        // Outside startup a fetch gets one plain try.
+        assert_eq!(try_limit(None), Some(DOWNLOAD_LIMIT));
     }
 
     #[test]
