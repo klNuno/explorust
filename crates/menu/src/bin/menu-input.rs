@@ -43,14 +43,25 @@ fn main() {
         }
     }
     let mut required = String::new();
+    // A button pressed by ldown or rdown and not released yet: released before a guard stop.
+    let mut held: Option<(&'static str, String)> = None;
     for arg in steps {
         let (op, rest) = arg.split_once(':').unwrap_or((arg.as_str(), ""));
         if !required.is_empty() && matches!(op, "key" | "type" | "down" | "up" | "click" | "rclick" | "dclick" | "mclick" | "ldown" | "lup" | "rdown" | "rup" | "back" | "forward") {
             let class = win::foreground();
             if class != required {
                 log(format!("stopped before {op}: wanted {required}, foreground {class}"));
+                if let Some((up, at)) = held.take() {
+                    log(format!("released {up}:{at}: {:?}", win::mouse(up, &at)));
+                }
                 break;
             }
+        }
+        match op {
+            "ldown" => held = Some(("lup", rest.to_owned())),
+            "rdown" => held = Some(("rup", rest.to_owned())),
+            "lup" | "rup" => held = None,
+            _ => {}
         }
         let r = match op {
             "guard" => {
