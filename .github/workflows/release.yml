@@ -15,8 +15,10 @@ jobs:
   draft:
     if: github.ref_type == 'tag'
     runs-on: windows-2025
-    timeout-minutes: 15
+    timeout-minutes: 45
     env:
+      CARGO_BUILD_JOBS: '3'
+      WINDRES: windres.exe
       PYTHONUTF8: '1'
       TAG: ${{ github.ref_name }}
     steps:
@@ -34,19 +36,27 @@ jobs:
           if ($result -ne 'success') { throw 'CI has not passed on this commit' }
           python tools/release-notes.py $env:TAG > notes.md
           if ($LASTEXITCODE) { throw 'Could not generate release notes' }
-      - name: Fetch the locally signed installer from the draft
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Set up Rust and MinGW
+        shell: pwsh
         run: |
-          $id = gh release view $env:TAG --json databaseId --jq '.databaseId'
-          if ($LASTEXITCODE -or !$id) { throw 'Missing draft' }
-          $release = gh api "repos/$env:GITHUB_REPOSITORY/releases/$id" | ConvertFrom-Json
-          if (!$release.draft -or $release.prerelease -or $release.tag_name -cne $env:TAG -or $release.target_commitish -ne (git rev-parse HEAD)) { throw 'Prepare a draft for this commit first' }
-          if ($release.assets.Count -ne 1 -or $release.assets[0].name -cne 'explorust-setup.exe') { throw 'Expected only the signed installer' }
-          gh release download $env:TAG --pattern explorust-setup.exe
-          if ($LASTEXITCODE) { throw 'Missing installer' }
-          $sha = (Get-FileHash explorust-setup.exe -Algorithm SHA256).Hash
-          if ($release.assets[0].digest -ne "sha256:$sha") { throw 'Asset digest mismatch' }
+          $bin = 'C:\msys64\mingw64\bin', 'C:\mingw64\bin', 'C:\msys64\ucrt64\bin' |
+            Where-Object { (Test-Path "$_\windres.exe") -and (Test-Path "$_\gcc.exe") } |
+            Select-Object -First 1
+          if (!$bin) { throw 'MinGW is missing' }
+          $bin >> $env:GITHUB_PATH
+          rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal
+      - name: Build the release binaries
+        env:
+          EXPLORUST_PACKAGE: '1'
+          EXPLORUST_UIACCESS: '1'
+        run: >-
+          cargo +stable-x86_64-pc-windows-gnu build --release --locked
+          -p shell -p keys -p guard -p explorust-switch -p files -p inject
+          -p notify -p viewer -p taskman -p fsindex -p settings
+      - name: Sign the payload and build the signed installer
+        env:
+          EXPLORUST_SIGN_KEY: ${{ secrets.EXPLORUST_SIGN_KEY }}
+        run: ./tools/package-windows.ps1
       - name: Check the Authenticode signature and installer version
         shell: powershell
         run: |
@@ -57,7 +67,14 @@ jobs:
           } finally {
             Remove-Item -LiteralPath $root.PSPath
           }
-      - name: Prepare the draft for publication
+      - name: Create the draft and verify the uploaded installer
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release edit $env:TAG --title $env:TAG --notes-file notes.md
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          gh release create $env:TAG explorust-setup.exe --verify-tag --draft --title $env:TAG --notes-file notes.md
+          $id = gh release view $env:TAG --json databaseId --jq '.databaseId'
+          $release = gh api "repos/$env:GITHUB_REPOSITORY/releases/$id" | ConvertFrom-Json
+          if (!$release.draft -or $release.assets.Count -ne 1 -or $release.assets[0].name -cne 'explorust-setup.exe') { throw 'Unexpected release assets' }
+          $sha = (Get-FileHash explorust-setup.exe -Algorithm SHA256).Hash
+          if ($release.assets[0].digest -ne "sha256:$sha") { throw 'Asset digest mismatch' }

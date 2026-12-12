@@ -49,3 +49,15 @@ jobs:
           cargo +stable-x86_64-pc-windows-gnu build --release --locked
           -p shell -p keys -p guard -p explorust-switch -p files -p inject
           -p notify -p viewer -p taskman -p fsindex -p settings
+      - name: Test packaging with a temporary signing key
+        run: ./tools/package-windows.ps1 -TestSigning
+      - name: Check the Authenticode signature and installer version
+        shell: powershell
+        run: |
+          $cert = 'test.cer'
+          $root = Import-Certificate -FilePath $cert -CertStoreLocation Cert:\CurrentUser\Root
+          try {
+            ./tools/test-update.ps1 -Setup ./explorust-setup.exe -Version (python -c "import tomllib; print(tomllib.load(open('Cargo.toml','rb'))['workspace']['package']['version'])") -Certificate $cert
+          } finally {
+            Remove-Item -LiteralPath $root.PSPath
+          }
