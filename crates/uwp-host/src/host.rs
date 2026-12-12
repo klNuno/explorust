@@ -70,26 +70,48 @@ fn log_view_event_window_state(kind: &str, hwnd: usize) {
     );
 }
 
+/// explorust: what the host tells its embedder about its start. `SymbolsPending` may come first,
+/// then `Ready` or `Failed` once the network answers.
+#[derive(Debug)]
+pub enum HostStatus {
+    Ready,
+    /// The PDBs could not be fetched because the network is not up: the shell window is
+    /// registered and pumped, the controller waits, and the host keeps trying in the background.
+    SymbolsPending(String),
+    Failed(String),
+}
+
 #[cfg(target_os = "windows")]
 #[derive(Default)]
 struct HostReadiness {
-    ready: Option<std::sync::mpsc::SyncSender<Result<(), String>>>,
+    ready: Option<std::sync::mpsc::SyncSender<HostStatus>>,
     registered: Option<std::sync::mpsc::SyncSender<()>>,
+    /// The embedder handles `SymbolsPending`; otherwise a network outage fails the start.
+    defer: bool,
 }
 
 #[cfg(target_os = "windows")]
 impl HostReadiness {
     fn ready(&mut self) {
+        // explorust: the startup deadline is over; later lookups get a plain try.
+        crate::symbols::set_network_wait(std::time::Duration::ZERO);
         if let Some(sender) = self.ready.take() {
             hlog!("phase=host-ready result=signalled");
-            let _ = sender.send(Ok(()));
+            let _ = sender.send(HostStatus::Ready);
         }
     }
 
     fn failed(&mut self, phase: &'static str, error: impl std::fmt::Display) {
         hlog!("phase={phase} result=failed error={error}");
         if let Some(sender) = self.ready.take() {
-            let _ = sender.send(Err(format!("{phase}: {error}")));
+            let _ = sender.send(HostStatus::Failed(format!("{phase}: {error}")));
+        }
+    }
+
+    fn pending(&mut self, error: impl std::fmt::Display) {
+        hlog!("phase=host-symbols result=pending-network error={error}");
+        if let Some(sender) = &self.ready {
+            let _ = sender.try_send(HostStatus::SymbolsPending(error.to_string()));
         }
     }
 }
@@ -98,7 +120,7 @@ impl HostReadiness {
 impl Drop for HostReadiness {
     fn drop(&mut self) {
         if let Some(sender) = self.ready.take() {
-            let _ = sender.send(Err("UWP shell host exited before ready".into()));
+            let _ = sender.send(HostStatus::Failed("UWP shell host exited before ready".into()));
         }
     }
 }
@@ -271,7 +293,7 @@ pub fn run_runtimebroker_controller_probe(log_path: &std::path::Path) -> u32 {
 /// Runs the shell controller on an STA owned by the main Nickel process.
 #[cfg(target_os = "windows")]
 pub fn run_embedded_host(
-    ready: std::sync::mpsc::SyncSender<Result<(), String>>,
+    ready: std::sync::mpsc::SyncSender<HostStatus>,
     configure_process_dpi: bool,
 ) -> ExitCode {
     run_host_with_parent(
@@ -282,7 +304,7 @@ pub fn run_embedded_host(
         true,
         None,
         None,
-        HostReadiness { ready: Some(ready), registered: None },
+        HostReadiness { ready: Some(ready), registered: None, defer: false },
     )
 }
 
@@ -291,7 +313,7 @@ pub fn run_embedded_host(
 #[cfg(target_os = "windows")]
 pub fn run_shell_host(
     registered: std::sync::mpsc::SyncSender<()>,
-    ready: std::sync::mpsc::SyncSender<Result<(), String>>,
+    ready: std::sync::mpsc::SyncSender<HostStatus>,
 ) -> ExitCode {
     run_host_with_parent(
         true,
@@ -301,7 +323,7 @@ pub fn run_shell_host(
         true,
         None,
         None,
-        HostReadiness { ready: Some(ready), registered: Some(registered) },
+        HostReadiness { ready: Some(ready), registered: Some(registered), defer: true },
     )
 }
 
@@ -357,6 +379,70 @@ impl Drop for ParentHandle {
 }
 
 #[cfg(target_os = "windows")]
+enum SymbolWait {
+    Fetched,
+    Failed(String),
+    /// WM_QUIT or the parent process ended.
+    Stopped,
+}
+
+/// explorust: keeps the shell window's queue pumped while a worker fetches the PDBs once the
+/// network is back.
+#[cfg(target_os = "windows")]
+fn wait_for_symbols(window: windows::Win32::Foundation::HWND, parent: Option<&ParentHandle>) -> SymbolWait {
+    use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, GetMessageW, KillTimer, MSG, SetTimer, TranslateMessage, WM_TIMER,
+    };
+    const TIMER: usize = 0x73;
+    let stop = Arc::new(AtomicBool::new(false));
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let worker_stop = stop.clone();
+    let spawned = std::thread::Builder::new().name("symbols-background".into()).spawn(move || {
+        if let Some(result) = crate::symbols::fetch_in_background(&|| worker_stop.load(Ordering::Relaxed)) {
+            let _ = sender.send(result);
+        }
+    });
+    if let Err(error) = spawned {
+        return SymbolWait::Failed(format!("background symbol thread: {error}"));
+    }
+    // SAFETY: this thread owns the window and consumes its timer messages below.
+    if unsafe { SetTimer(Some(window), TIMER, 250, None) } == 0 {
+        stop.store(true, Ordering::Relaxed);
+        return SymbolWait::Failed("SetTimer failed".into());
+    }
+    let mut message = MSG::default();
+    let outcome = loop {
+        // SAFETY: the message structure stays valid through each dispatch.
+        if !unsafe { GetMessageW(&mut message, None, 0, 0) }.as_bool() {
+            break SymbolWait::Stopped;
+        }
+        if message.hwnd == window && message.message == WM_TIMER && message.wParam.0 == TIMER {
+            if parent.is_some_and(ParentHandle::exited) {
+                break SymbolWait::Stopped;
+            }
+            match receiver.try_recv() {
+                Ok(Ok(())) => break SymbolWait::Fetched,
+                Ok(Err(error)) => break SymbolWait::Failed(error),
+                Err(std::sync::mpsc::TryRecvError::Empty) => continue,
+                // The worker sends before it ends unless it was stopped: it panicked.
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    break SymbolWait::Failed("the background symbol fetch ended without an answer".into());
+                }
+            }
+        }
+        unsafe {
+            let _ = TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+    };
+    stop.store(true, Ordering::Relaxed);
+    // SAFETY: the timer was set on this thread's window above.
+    let _ = unsafe { KillTimer(Some(window), TIMER) };
+    outcome
+}
+
+#[cfg(target_os = "windows")]
 #[allow(clippy::too_many_arguments)]
 fn run_host_with_parent(
     pump_messages: bool,
@@ -406,6 +492,32 @@ fn run_host_with_parent(
         hlog!("phase=host-com error={error}");
         readiness.failed("host-com", error);
         return ExitCode::FAILURE;
+    }
+    // explorust: the PDBs first, so a network that is not up yet is told apart from a build whose
+    // symbols do not resolve.
+    match crate::symbols::ensure_host_symbols() {
+        Ok(()) => {}
+        Err(crate::symbols::SymbolError::NetworkPending(error)) if readiness.defer => {
+            readiness.pending(&error);
+            match wait_for_symbols(shell_window.window, parent.as_ref()) {
+                SymbolWait::Fetched => hlog!("phase=host-symbols result=fetched; starting the controller"),
+                SymbolWait::Failed(error) => {
+                    readiness.failed("host-symbols", error);
+                    unsafe { CoUninitialize() };
+                    return ExitCode::FAILURE;
+                }
+                SymbolWait::Stopped => {
+                    hlog!("phase=host-symbols result=stopped before the network came back");
+                    unsafe { CoUninitialize() };
+                    return ExitCode::SUCCESS;
+                }
+            }
+        }
+        Err(error) => {
+            readiness.failed("host-symbols", error);
+            unsafe { CoUninitialize() };
+            return ExitCode::FAILURE;
+        }
     }
     let redirect = match fallback_band1::FallbackBandRedirect::install() {
         Ok(redirect) => redirect,

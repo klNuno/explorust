@@ -25,6 +25,28 @@ pub fn at_logon(streak: u32) -> AtLogon {
     if streak >= MAX_STREAK { AtLogon::TurnOff } else { AtLogon::Run }
 }
 
+/// The commands of the problem notice, in order; the first is the default.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Choice {
+    /// Switch this session back to explorust now (`explorust-switch`).
+    TryNow,
+    /// Stay on Windows for this session; explorust starts at the next sign-in.
+    NextSignIn,
+    /// Uninstall explorust.
+    Uninstall,
+}
+
+/// `streak`: problem logons in a row, this one included (0 after a live switch).
+/// A single problem (an update, a network that was late) is no reason to uninstall: that command
+/// only shows once problems repeat, and it is never first.
+pub fn problem_choices(streak: u32) -> &'static [Choice] {
+    if streak <= 1 {
+        &[Choice::TryNow, Choice::NextSignIn]
+    } else {
+        &[Choice::TryNow, Choice::NextSignIn, Choice::Uninstall]
+    }
+}
+
 /// The taskbar check: one probe every `PROBE`, each waiting `ANSWER_WITHIN` for an answer (the
 /// time after which Windows itself calls a window hung). A problem needs at least `MIN_MISSES`
 /// failed probes in a row and, from the start of the first, `HUNG_FOR` of silence (any probe
@@ -544,6 +566,14 @@ mod tests {
             |ms| Ok(("session recovery", ms)),
         );
         assert_eq!(locks, RestoreLocks::Acquired(("session switch", 0), ("session recovery", 0)));
+    }
+
+    #[test]
+    fn a_one_time_problem_offers_to_try_again_and_no_uninstall() {
+        for streak in [0, 1] {
+            assert_eq!(problem_choices(streak), &[Choice::TryNow, Choice::NextSignIn]);
+        }
+        assert_eq!(problem_choices(2), &[Choice::TryNow, Choice::NextSignIn, Choice::Uninstall]);
     }
 
     #[test]

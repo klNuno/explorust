@@ -48,6 +48,8 @@ struct PhaseEvents {
     native: events::Owned,
     immersive: events::Owned,
     verified: events::Owned,
+    /// Offered by guards that keep a shell whose UWP host waits for the network.
+    pending: Option<events::Owned>,
 }
 
 impl PhaseEvents {
@@ -57,6 +59,7 @@ impl PhaseEvents {
             native: events::Owned::create(&launch_timing::native_event(name))?,
             immersive: events::Owned::create(&launch_timing::immersive_event(name))?,
             verified: events::Owned::create(name)?,
+            pending: events::Owned::open_for_signal(&launch_timing::pending_event(name)),
         })
     }
 }
@@ -138,7 +141,9 @@ fn shell(args: &Args) -> i32 {
         return HOST_FAILED;
     }
     let (registered_tx, registered_rx) = mpsc::sync_channel(1);
-    let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+    // Room for "symbols pending network" and the late answer after it.
+    let (ready_tx, ready_rx) = mpsc::sync_channel(2);
+    uwp_host::set_network_wait(launch_timing::NETWORK_WAIT);
     let (done_tx, done_rx) = mpsc::channel::<()>();
     let spawned = std::thread::Builder::new().name("uwp-host".into()).spawn(move || {
         let code = uwp_host::run_shell_host(registered_tx, ready_tx);
@@ -186,24 +191,41 @@ fn shell(args: &Args) -> i32 {
     }
     let legacy_ready_sent = launch_timing::legacy_ready_at_native(args.guard.is_some(), phases.is_some(), args.self_test)
         && signal_legacy_ready(args.ready_event.as_deref());
-    match exits.wait_reply(&ready_rx, launch_timing::HOST, HOST_FAILED, "immersive host startup") {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => {
+    // Without a guard nobody falls back; a guard must have offered the pending event.
+    let can_defer = match &phases {
+        Some(phases) => phases.pending.is_some(),
+        None => args.ready_event.is_none(),
+    };
+    let deferred = match exits.wait_reply(&ready_rx, launch_timing::HOST, HOST_FAILED, "immersive host startup") {
+        Ok(uwp_host::HostStatus::Ready) => false,
+        Ok(uwp_host::HostStatus::SymbolsPending(e)) if can_defer => {
+            log::line(&format!(
+                "uwp host waits for the network ({e}): running without it (UWP app frames, Settings, \
+                 the notification center and quick settings, Win+V and Win+.); this Windows build stays unverified"
+            ));
+            if let Some(event) = phases.as_ref().and_then(|phases| phases.pending.as_ref()) {
+                signal(event, "symbols pending network");
+            }
+            true
+        }
+        Ok(uwp_host::HostStatus::SymbolsPending(e) | uwp_host::HostStatus::Failed(e)) => {
             log::line(&format!("uwp host failed: {e}"));
             return shutdown(HOST_FAILED);
         }
         Err(code) => return code,
+    };
+    if !deferred {
+        log::line("uwp host ready");
+        if let Err(code) = start_immersive_parts(&exits) {
+            return code;
+        }
+        if let Some(phases) = &phases {
+            signal(&phases.immersive, "immersive ready");
+        }
     }
-    log::line("uwp host ready");
-    components::spawn_parts(true);
-    if let Err(code) = exits.wait_parts(true) {
-        return code;
-    }
-    components::spawn_watchdog(true);
-    if let Some(phases) = &phases {
-        signal(&phases.immersive, "immersive ready");
-    }
-    if args.self_test {
+    // No self-test and no verdict while the host waits: the guard keeps this build unverified.
+    let mut deferred_host = deferred.then_some(&ready_rx);
+    if args.self_test && !deferred {
         let (tx, rx) = mpsc::sync_channel(1);
         if let Err(e) = std::thread::Builder::new().name("self-test".into()).spawn(move || {
             let _ = tx.send(selftest::calculator());
@@ -223,11 +245,20 @@ fn shell(args: &Args) -> i32 {
     if let Some(code) = exits.requested(0) {
         return code;
     }
-    if phases.is_none() && !legacy_ready_sent {
+    if phases.is_none() && !legacy_ready_sent && !deferred {
         signal_legacy_ready(args.ready_event.as_deref());
     }
-    let verdict_signalled = phases.as_ref().is_none_or(|phases| signal(&phases.verified, "build verdict"));
+    let verdict_signalled = !deferred && phases.as_ref().is_none_or(|phases| signal(&phases.verified, "build verdict"));
     // Publish the same verdict for setup even when the running guard uses the legacy protocol.
+    // The switch waits on this shell by PID: a host that waits for the network still ends it.
+    let _switch_pending = if args.guard.is_some() && deferred {
+        events::Owned::create(&launch_timing::symbols_pending_pid_event(std::process::id()))
+            .inspect(|event| { signal(event, "switch symbols pending"); })
+            .inspect_err(|error| log::line(&format!("switch symbols pending: {error}")))
+            .ok()
+    } else {
+        None
+    };
     let _setup_verdict = if args.guard.is_some() && verdict_signalled {
         events::Owned::create(&launch_timing::build_verdict_event(std::process::id()))
             .inspect(|event| { signal(event, "setup build verdict"); })
@@ -240,12 +271,37 @@ fn shell(args: &Args) -> i32 {
         if let Some(code) = exits.requested(250) {
             return code;
         }
+        if let Some(receiver) = deferred_host {
+            match receiver.try_recv() {
+                Ok(uwp_host::HostStatus::Ready) => {
+                    log::line(&format!("uwp host ready after the network came back, {} s after start", launched.elapsed().as_secs()));
+                    deferred_host = None;
+                    if let Err(code) = start_immersive_parts(&exits) {
+                        return code;
+                    }
+                }
+                Ok(uwp_host::HostStatus::Failed(e)) => {
+                    log::line(&format!("uwp host failed: {e}"));
+                    return shutdown(HOST_FAILED);
+                }
+                Ok(uwp_host::HostStatus::SymbolsPending(_)) | Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => deferred_host = None,
+            }
+        }
         // The host thread ended, or panicked (its sender dropped): the UWP frames are gone.
         if !matches!(done_rx.try_recv(), Err(mpsc::TryRecvError::Empty)) {
             log::line("uwp host thread ended: stopping");
             return shutdown(HOST_FAILED);
         }
     }
+}
+
+/// The parts that need the UWP host: today the notification center and quick settings.
+fn start_immersive_parts(exits: &ExitRequests) -> Result<(), i32> {
+    components::spawn_parts(true);
+    exits.wait_parts(true)?;
+    components::spawn_watchdog(true);
+    Ok(())
 }
 
 fn signal_legacy_ready(name: Option<&str>) -> bool {

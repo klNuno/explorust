@@ -23,6 +23,11 @@ pub const REGISTRATION: Duration = Duration::from_secs(20);
 pub const PARTS: Duration = Duration::from_secs(20);
 pub const HOST: Duration = Duration::from_secs(100);
 pub const SELF_TEST: Duration = Duration::from_secs(50);
+/// One deadline, from the UWP host's start, for every PDB it fetches before it is ready, retries
+/// of a network that is not up yet included; past it the shell goes on without the host. It gives
+/// both required PDBs uwp-host's full 25 s try and leaves `HOST`'s last 40 s to the controller
+/// (3 s measured), so neither `HOST` nor `SELF_TEST` (which starts once the host is up) grows.
+pub const NETWORK_WAIT: Duration = Duration::from_secs(60);
 const HANDOFF: Duration = Duration::from_secs(5);
 
 pub const NATIVE_BUDGET: Duration =
@@ -46,6 +51,68 @@ pub fn native_event(ready: &str) -> String {
 
 pub fn immersive_event(ready: &str) -> String {
     format!("{ready}-immersive")
+}
+
+/// Set by the shell instead of the immersive event when the UWP host's symbols could not be
+/// fetched because the network is not up. The guard creates it; a shell that cannot open it
+/// treats the outage as a host failure, like shells before it.
+pub fn pending_event(ready: &str) -> String {
+    format!("{ready}-symbols-pending")
+}
+
+/// Set by the shell, by PID like the build verdict, while its UWP host waits for the network.
+pub fn symbols_pending_pid_event(pid: u32) -> String {
+    format!(r"Local\explorust-symbols-pending-{pid}")
+}
+
+/// What the switch makes of the new shell once its taskbar answers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Started {
+    /// The build verdict came: the switch is done.
+    Verified,
+    /// The UWP host waits for the network: the switch is done, the build stays unverified.
+    WaitingForNetwork,
+    /// Neither yet.
+    NotYet,
+}
+
+pub fn switch_started(verdict: bool, symbols_pending: bool) -> Started {
+    match (verdict, symbols_pending) {
+        (true, _) => Started::Verified,
+        (false, true) => Started::WaitingForNetwork,
+        (false, false) => Started::NotYet,
+    }
+}
+
+/// How the immersive phase ended for the guard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostOutcome {
+    /// The UWP host is up.
+    Immersive,
+    /// The shell holds the session but its UWP host waits for the network to fetch symbols.
+    SymbolsPendingNetwork,
+    /// Neither came within the immersive budget.
+    NotReady,
+}
+
+/// What the guard does next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Settle {
+    /// Wait for the build verdict, then record the build good when `record_good`.
+    AwaitVerdict { record_good: bool },
+    /// Keep explorust as the shell and record nothing, so the next logon runs the self-test again.
+    Unverified,
+    /// Start explorer.exe and tell the user.
+    Problem,
+}
+
+pub fn settle(outcome: HostOutcome, self_test: bool) -> Settle {
+    match outcome {
+        HostOutcome::Immersive => Settle::AwaitVerdict { record_good: self_test },
+        // A network that is not up says nothing about the Windows build: no fallback, no verdict.
+        HostOutcome::SymbolsPendingNetwork => Settle::Unverified,
+        HostOutcome::NotReady => Settle::Problem,
+    }
 }
 
 pub const STARTUP_MARKER: &str = "RunStuffHasBeenRun";
@@ -98,6 +165,33 @@ mod tests {
         assert!(!legacy_ready_at_native(true, false, true));
         assert!(!legacy_ready_at_native(true, true, false));
         assert!(!legacy_ready_at_native(false, false, false));
+    }
+
+    #[test]
+    fn symbols_pending_network_keeps_the_shell_and_leaves_the_build_unverified() {
+        assert_eq!(settle(HostOutcome::SymbolsPendingNetwork, true), Settle::Unverified);
+        assert_eq!(settle(HostOutcome::SymbolsPendingNetwork, false), Settle::Unverified);
+        assert_eq!(settle(HostOutcome::Immersive, true), Settle::AwaitVerdict { record_good: true });
+        assert_eq!(settle(HostOutcome::Immersive, false), Settle::AwaitVerdict { record_good: false });
+        assert_eq!(settle(HostOutcome::NotReady, true), Settle::Problem);
+    }
+
+    #[test]
+    fn the_download_deadline_fits_two_full_downloads_inside_the_host_budget() {
+        // One deadline covers every PDB fetched before the host is ready. It still gives both
+        // required PDBs uwp-host's full 25 s try, and leaves HOST room to start the controller.
+        let download = Duration::from_secs(25);
+        let controller = Duration::from_secs(30);
+        assert!(NETWORK_WAIT >= download * 2, "{NETWORK_WAIT:?}");
+        assert!(NETWORK_WAIT + controller <= HOST, "{NETWORK_WAIT:?} {HOST:?}");
+    }
+
+    #[test]
+    fn a_switch_keeps_a_shell_whose_host_waits_for_the_network() {
+        assert_eq!(switch_started(false, true), Started::WaitingForNetwork);
+        assert_eq!(switch_started(true, false), Started::Verified);
+        assert_eq!(switch_started(true, true), Started::Verified);
+        assert_eq!(switch_started(false, false), Started::NotYet);
     }
 
     #[test]
