@@ -85,7 +85,7 @@ pub struct Side {
     generations: crate::deferred::Generations,
     tip: Option<Popup>,
     tip_hover: Option<Tip>,
-    /// The item last pressed: its tip stays off until the pointer moves on (`right::gate_tip`).
+    /// The item last clicked: its tip stays off until the pointer moves on (`right::gate_tip`).
     tip_muted: Option<Tip>,
     /// The tray icon told NIN_POPUPOPEN, to tell it NIN_POPUPCLOSE.
     popup_open: Option<usize>,
@@ -320,7 +320,6 @@ impl Side {
     /// A button went down on the right side.
     pub fn on_down(&mut self, hit: Option<Hit>, event: Event) -> bool {
         self.leave_tip();
-        self.tip_muted = crate::right::tip(hit, None, false);
         self.pressed = hit;
         if let Some(i) = self.icon_at(hit) {
             let (x, y) = Self::cursor();
@@ -341,6 +340,7 @@ impl Side {
         if hit.is_none() || hit != pressed {
             return a;
         }
+        self.tip_muted = crate::right::tip(hit, None, false);
         if let Some(i) = self.icon_at(hit) {
             let (x, y) = Self::cursor();
             if self.is_logo(i) {
