@@ -1,0 +1,63 @@
+name: Release
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: read
+
+concurrency:
+  group: release-${{ github.ref }}
+
+jobs:
+  draft:
+    if: github.ref_type == 'tag'
+    runs-on: windows-2025
+    timeout-minutes: 15
+    env:
+      PYTHONUTF8: '1'
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Require tested main and matching version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $head = git rev-parse HEAD
+          if ($head -ne (git rev-parse origin/main)) { throw 'Tag must point at main' }
+          $result = gh run list --workflow ci.yml --branch main --event push --commit $head --limit 1 --json conclusion --jq '.[0].conclusion'
+          if ($result -ne 'success') { throw 'CI has not passed on this commit' }
+          python tools/release-notes.py $env:TAG > notes.md
+          if ($LASTEXITCODE) { throw 'Could not generate release notes' }
+      - name: Fetch the locally signed installer from the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $id = gh release view $env:TAG --json databaseId --jq '.databaseId'
+          if ($LASTEXITCODE -or !$id) { throw 'Missing draft' }
+          $release = gh api "repos/$env:GITHUB_REPOSITORY/releases/$id" | ConvertFrom-Json
+          if (!$release.draft -or $release.prerelease -or $release.tag_name -cne $env:TAG -or $release.target_commitish -ne (git rev-parse HEAD)) { throw 'Prepare a draft for this commit first' }
+          if ($release.assets.Count -ne 1 -or $release.assets[0].name -cne 'explorust-setup.exe') { throw 'Expected only the signed installer' }
+          gh release download $env:TAG --pattern explorust-setup.exe
+          if ($LASTEXITCODE) { throw 'Missing installer' }
+          $sha = (Get-FileHash explorust-setup.exe -Algorithm SHA256).Hash
+          if ($release.assets[0].digest -ne "sha256:$sha") { throw 'Asset digest mismatch' }
+      - name: Check the Authenticode signature and installer version
+        shell: powershell
+        run: |
+          $cert = 'crates/guard/res/explorust-codesign.cer'
+          $root = Import-Certificate -FilePath $cert -CertStoreLocation Cert:\CurrentUser\Root
+          try {
+            ./tools/test-update.ps1 -Setup ./explorust-setup.exe -Version $env:TAG.Substring(1) -Certificate $cert
+          } finally {
+            Remove-Item -LiteralPath $root.PSPath
+          }
+      - name: Prepare the draft for publication
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release edit $env:TAG --title $env:TAG --notes-file notes.md

@@ -1,0 +1,47 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    env:
+      CARGO_BUILD_JOBS: '3'
+      WINDRES: windres.exe
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Set up Rust and MinGW
+        shell: pwsh
+        run: |
+          $bin = 'C:\msys64\mingw64\bin', 'C:\mingw64\bin', 'C:\msys64\ucrt64\bin' |
+            Where-Object { (Test-Path "$_\windres.exe") -and (Test-Path "$_\gcc.exe") } |
+            Select-Object -First 1
+          if (!$bin) { throw 'MinGW is missing' }
+          $bin >> $env:GITHUB_PATH
+          rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal
+      - name: Run workspace tests
+        run: cargo +stable-x86_64-pc-windows-gnu test --workspace --locked -- --test-threads=1
+      - name: Test release selection
+        shell: powershell
+        run: ./tools/test-update.ps1
+      - name: Build the release binaries
+        env:
+          EXPLORUST_PACKAGE: '1'
+          EXPLORUST_UIACCESS: '1'
+        run: >-
+          cargo +stable-x86_64-pc-windows-gnu build --release --locked
+          -p shell -p keys -p guard -p explorust-switch -p files -p inject
+          -p notify -p viewer -p taskman -p fsindex -p settings
