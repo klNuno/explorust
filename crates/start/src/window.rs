@@ -707,9 +707,41 @@ unsafe extern "system" fn cmd_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
     unsafe { DefWindowProcW(h, msg, wp, lp) }
 }
 
+#[test]
+fn closing_start_keeps_the_resident_window_alive() {
+    // SAFETY: a private, never shown window on this test thread. SC_CLOSE is Alt+F4.
+    unsafe {
+        let instance = GetModuleHandleW(None).unwrap();
+        let name = w!("explorust.test.start.close");
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(menu_proc),
+            hInstance: instance.into(),
+            lpszClassName: name,
+            ..Default::default()
+        };
+        assert_ne!(RegisterClassW(&class), 0);
+        let h = CreateWindowExW(
+            WS_EX_TOOLWINDOW, name, w!(""), WS_POPUP, 0, 0, 1, 1,
+            None, None, Some(instance.into()), None,
+        ).unwrap();
+        SendMessageW(h, WM_SYSCOMMAND, Some(WPARAM(SC_CLOSE as usize)), None);
+        let alive = IsWindow(Some(h)).as_bool();
+        if alive {
+            DestroyWindow(h).unwrap();
+        }
+        UnregisterClassW(name, Some(instance.into())).unwrap();
+        assert!(alive, "Alt+F4 destroyed the resident Start window");
+    }
+}
+
 unsafe extern "system" fn menu_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let scale = with(|s| s.scale).unwrap_or(1.0);
     match msg {
+        WM_CLOSE => {
+            // Alt+F4 dismisses the menu. Only Shutdown destroys the resident window.
+            hide(true, "close");
+            return LRESULT(0);
+        }
         index::WM_FILES => {
             // SAFETY: made by Box::into_raw in the index worker and posted once.
             let b = unsafe { Box::from_raw(lp.0 as *mut index::Batch) };
