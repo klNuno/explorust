@@ -209,9 +209,14 @@ mod tests {
             }
         }
         let _apartment = Apartment;
-        let item: IShellItem2 = items::apps_folder_item(ID).unwrap().cast().unwrap();
-        let target = items::link_target(&item).unwrap();
-        let (favorite, shortcut) = PendingShortcut::create(Some(&item), ID, Some(&target)).unwrap();
+        // A service account may have no AppsFolder entry for Character Map. Exercise
+        // the same pin format through the path-based shortcut in that case.
+        let item = items::apps_folder_item(ID).map(|app| app.cast::<IShellItem2>().unwrap());
+        let target = match &item {
+            Some(app) => items::link_target(app).unwrap(),
+            None => format!(r"{}\System32\charmap.exe", std::env::var("SystemRoot").unwrap()).to_ascii_lowercase(),
+        };
+        let (favorite, shortcut) = PendingShortcut::create(item.as_ref(), ID, Some(&target)).unwrap();
         let path = shortcut.0.as_ref().unwrap();
         let folder = items::LocalPinFolder::taskbar().unwrap();
         assert!(folder.contains(&favorite));

@@ -1,0 +1,82 @@
+name: Release
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: read
+
+concurrency:
+  group: release-${{ github.ref }}
+
+jobs:
+  draft:
+    if: github.ref_type == 'tag'
+    runs-on: windows-2025
+    timeout-minutes: 45
+    env:
+      CARGO_BUILD_JOBS: '3'
+      WINDRES: windres.exe
+      PYTHONUTF8: '1'
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Require tested main and matching version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $head = git rev-parse HEAD
+          if ($head -ne (git rev-parse origin/main)) { throw 'Tag must point at main' }
+          $result = gh run list --workflow ci.yml --branch main --event push --commit $head --limit 1 --json conclusion --jq '.[0].conclusion'
+          if ($result -ne 'success') { throw 'CI has not passed on this commit' }
+          python tools/release-notes.py $env:TAG > notes.md
+          if ($LASTEXITCODE) { throw 'Could not generate release notes' }
+      - name: Set up Rust and MinGW
+        shell: pwsh
+        run: |
+          $bin = 'C:\msys64\mingw64\bin', 'C:\mingw64\bin', 'C:\msys64\ucrt64\bin' |
+            Where-Object { (Test-Path "$_\windres.exe") -and (Test-Path "$_\gcc.exe") } |
+            Select-Object -First 1
+          if (!$bin) { throw 'MinGW is missing' }
+          $bin >> $env:GITHUB_PATH
+          rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal
+      - name: Build the release binaries
+        env:
+          EXPLORUST_PACKAGE: '1'
+          EXPLORUST_UIACCESS: '1'
+        run: >-
+          cargo +stable-x86_64-pc-windows-gnu build --release --locked
+          -p shell -p keys -p guard -p explorust-switch -p files -p inject
+          -p notify -p viewer -p taskman -p fsindex -p settings
+      - name: Sign the payload and build the signed installer
+        env:
+          EXPLORUST_SIGN_KEY: ${{ secrets.EXPLORUST_SIGN_KEY }}
+        run: ./tools/package-windows.ps1
+      - name: Check the Authenticode signature and installer version
+        timeout-minutes: 3
+        shell: powershell
+        run: |
+          # CurrentUser\Root prompts on the non-interactive Windows runner.
+          $cert = 'crates/guard/res/explorust-codesign.cer'
+          $root = Import-Certificate -FilePath $cert -CertStoreLocation Cert:\LocalMachine\Root
+          try {
+            ./tools/test-update.ps1 -Setup ./explorust-setup.exe -Version $env:TAG.Substring(1) -Certificate $cert
+          } finally {
+            Remove-Item -LiteralPath $root.PSPath
+          }
+      - name: Create the draft and verify the uploaded installer
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          gh release create $env:TAG explorust-setup.exe --verify-tag --draft --title $env:TAG --notes-file notes.md
+          $id = gh release view $env:TAG --json databaseId --jq '.databaseId'
+          $release = gh api "repos/$env:GITHUB_REPOSITORY/releases/$id" | ConvertFrom-Json
+          if (!$release.draft -or $release.assets.Count -ne 1 -or $release.assets[0].name -cne 'explorust-setup.exe') { throw 'Unexpected release assets' }
+          $sha = (Get-FileHash explorust-setup.exe -Algorithm SHA256).Hash
+          if ($release.assets[0].digest -ne "sha256:$sha") { throw 'Asset digest mismatch' }

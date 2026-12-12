@@ -402,4 +402,11 @@ mod tests {
         // Nothing fits: the last one still shows.
         assert_eq!(first_fitting(&[50.0, 50.0, 50.0], 20.0, 10.0), 2);
     }
+
+    #[test]
+    fn address_and_sort_have_distinct_hit_rows() {
+        let w = 1100.0;
+        assert_eq!(hit(436.0, 68.0, w, 1, 0, &[]), Hit::Address);
+        assert_eq!(hit(436.0, 128.0, w, 1, 0, &[]), Hit::Cmd(Cmd::Sort));
+    }
 }
