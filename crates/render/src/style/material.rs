@@ -3,7 +3,7 @@
 //!
 //! One meaning for the opacity slider everywhere: the alpha of the theme tint the surface paints
 //! in its premultiplied swap chain over the blurred (Acrylic) or wallpaper (Mica) backdrop.
-//! 0 shows Windows' own material untouched, 100 is the solid tint.
+//! 0 shows the chosen material without extra tint, 100 is the solid tint.
 
 use super::{Material, Part, Style};
 
@@ -13,6 +13,8 @@ pub enum Route {
     /// `DWMSBT_TRANSIENTWINDOW`: Windows' acrylic (blur, luminosity, tint, noise), its own
     /// solid fallback when transparency effects are off.
     SystemAcrylic,
+    /// ACCENT_ENABLE_ACRYLICBLURBEHIND with a custom ABGR tint instead of Windows' grey veil.
+    AccentAcrylic(u32),
     /// `DWMSBT_MAINWINDOW`: Mica, the wallpaper only, never what is behind.
     SystemMica,
     /// `ACCENT_ENABLE_TRANSPARENTGRADIENT`: the tint alone over what is behind, no blur. No
@@ -142,7 +144,25 @@ pub fn settle(plan: Plan, applied: bool) -> Plan {
 /// recipe. One plan gives both the backdrop and the foreground's colours ([`Plan::dark`]).
 pub fn resolve(part: Part, style: Style, env: Env) -> Plan {
     let env = Env { dark: surface_dark(part, style.material, !env.dark), ..env };
-    plan(style.material, style.opacity, kind(part), env)
+    let mut p = plan(style.material, style.opacity, kind(part), env);
+    if p.dark && matches!(part, Part::Start | Part::Taskbar) {
+        match (style.material, p.route) {
+            (Material::Acrylic, Route::SystemAcrylic) => {
+                // A 60% #0d0d0d tint keeps black near #080808 and lets the live blur show through.
+                p.route = Route::AccentAcrylic(0x990D_0D0D);
+                p.keep_active = false;
+                p.base = (0, 0, 0);
+            }
+            (Material::Mica, Route::SystemMica) => {
+                // Mica samples only the wallpaper. Dim its #202020 base to the same level,
+                // then composite the slider's extra black tint into this one paint.
+                p.base = (0, 0, 0);
+                p.alpha = 1.0 - 0.25 * (1.0 - p.alpha);
+            }
+            _ => {}
+        }
+    }
+    p
 }
 
 pub fn plan(material: Material, opacity: u8, kind: Kind, env: Env) -> Plan {
@@ -217,6 +237,31 @@ mod tests {
     use super::*;
 
     const DARK: Env = Env { dark: true, transparency: true, battery_saver: false, high_contrast: None };
+
+    #[test]
+    fn dark_start_and_taskbar_keep_black_backdrops_dark() {
+        for part in [Part::Start, Part::Taskbar] {
+            let at = |material, opacity| resolve(part, Style { material, opacity }, DARK);
+            let mica = at(Material::Mica, 0);
+            assert_eq!(mica.route, Route::SystemMica);
+            // Mica's dark #202020 should land near #080808 while retaining wallpaper colour.
+            let level = 32.0 * (1.0 - mica.alpha) + f32::from(mica.base.0) * mica.alpha;
+            assert!((7.0..=9.0).contains(&level), "{part:?}: {level}");
+            let acrylic = at(Material::Acrylic, 0);
+            let Route::AccentAcrylic(tint) = acrylic.route else { panic!("expected tinted blur") };
+            let level = (tint & 0xff) * (tint >> 24) / 255;
+            assert!((7..=9).contains(&level), "{part:?}: {level}");
+            assert_eq!(acrylic.alpha, 0.0);
+            for m in [Material::Acrylic, Material::Mica] {
+                assert!(at(m, 0).alpha < at(m, 50).alpha && at(m, 50).alpha < at(m, 100).alpha);
+                assert_eq!((at(m, 100).base, at(m, 100).alpha), ((0, 0, 0), 1.0));
+                for env in [Env { transparency: false, ..DARK }, Env { battery_saver: true, ..DARK }] {
+                    assert_eq!(resolve(part, Style { material: m, opacity: 0 }, env), plan(m, 0, Kind::Popup, env));
+                }
+            }
+            assert_eq!(at(Material::Windows, 0), plan(Material::Windows, 0, Kind::Popup, DARK));
+        }
+    }
 
     #[test]
     fn opacity_is_the_tint_alpha_over_the_backdrop() {
