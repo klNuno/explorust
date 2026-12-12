@@ -85,6 +85,8 @@ pub struct Side {
     generations: crate::deferred::Generations,
     tip: Option<Popup>,
     tip_hover: Option<Tip>,
+    /// The item last pressed: its tip stays off until the pointer moves on (`right::gate_tip`).
+    tip_muted: Option<Tip>,
     /// The tray icon told NIN_POPUPOPEN, to tell it NIN_POPUPCLOSE.
     popup_open: Option<usize>,
     logo: Option<context::Logo>,
@@ -141,6 +143,7 @@ impl Side {
             generations: Default::default(),
             tip: None,
             tip_hover: None,
+            tip_muted: None,
             popup_open: None,
             logo,
         }
@@ -232,6 +235,7 @@ impl Side {
 
     /// Pointer over the bar at DIP (x, y); None when it left the right side.
     pub fn on_move(&mut self, hit: Option<Hit>, tip: Option<Tip>, hwnd: HWND) -> bool {
+        let tip = crate::right::gate_tip(&mut self.tip_muted, tip);
         if let Some(i) = self.icon_at(hit) {
             let (x, y) = Self::cursor();
             trayhost::forward(&self.proto.get().tray.tray.icons[i], Event::Move, x, y);
@@ -274,7 +278,7 @@ impl Side {
                     self.show_tip(&label, anchor, cx);
                 }
             }
-            Tip::Clock => self.show_right_tip(&tips::date(), Hit::Clock, cx),
+            Tip::Clock => self.show_right_tip(&tips::clock(menu::french()), Hit::Clock, cx),
             Tip::Status => self.show_right_tip(&tips::status(self.status, menu::french()), Hit::QuickSettings, cx),
             Tip::Tray(slot) => {
                 let hit = Hit::Icon(slot);
@@ -307,6 +311,7 @@ impl Side {
 
     pub fn on_leave(&mut self) -> bool {
         self.leave_tip();
+        self.tip_muted = None;
         let changed = self.hover.is_some();
         self.hover = None;
         changed
@@ -315,6 +320,7 @@ impl Side {
     /// A button went down on the right side.
     pub fn on_down(&mut self, hit: Option<Hit>, event: Event) -> bool {
         self.leave_tip();
+        self.tip_muted = crate::right::tip(hit, None, false);
         self.pressed = hit;
         if let Some(i) = self.icon_at(hit) {
             let (x, y) = Self::cursor();

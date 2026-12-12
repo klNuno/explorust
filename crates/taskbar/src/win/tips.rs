@@ -1,14 +1,20 @@
 use super::status::{Net, Status};
-use windows::Win32::Globalization::{DATE_LONGDATE, GetDateFormatEx};
+use windows::Win32::Globalization::{DATE_LONGDATE, GetDateFormatEx, GetTimeFormatEx, TIME_NOSECONDS};
 use windows_core::PCWSTR;
 
-pub(super) fn date() -> String {
-    let mut text = [0; 128];
-    // SAFETY: formats the current date using the user's locale into our buffer.
-    let len = unsafe {
-        GetDateFormatEx(PCWSTR::null(), DATE_LONGDATE, None, PCWSTR::null(), Some(&mut text), PCWSTR::null())
+/// The clock's tip in the user's locale: long date, then short day, time and zone label.
+pub(super) fn clock(french: bool) -> String {
+    let (mut long, mut day, mut time) = ([0; 128], [0; 32], [0; 64]);
+    // SAFETY: formats the current date and time using the user's locale into our buffers.
+    let (l, d, t) = unsafe {
+        (
+            GetDateFormatEx(PCWSTR::null(), DATE_LONGDATE, None, PCWSTR::null(), Some(&mut long), PCWSTR::null()),
+            GetDateFormatEx(PCWSTR::null(), Default::default(), None, windows_core::w!("ddd"), Some(&mut day), PCWSTR::null()),
+            GetTimeFormatEx(PCWSTR::null(), TIME_NOSECONDS, None, PCWSTR::null(), Some(&mut time)),
+        )
     };
-    String::from_utf16_lossy(&text[..len.saturating_sub(1).max(0) as usize])
+    let text = |b: &[u16], n: i32| String::from_utf16_lossy(&b[..n.saturating_sub(1).max(0) as usize]);
+    crate::right::clock_tip(&text(&long, l), &text(&day, d), &text(&time, t), french)
 }
 
 pub(super) fn status(status: Status, french: bool) -> String {
