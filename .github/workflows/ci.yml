@@ -52,10 +52,12 @@ jobs:
       - name: Test packaging with a temporary signing key
         run: ./tools/package-windows.ps1 -TestSigning
       - name: Check the Authenticode signature and installer version
+        timeout-minutes: 3
         shell: powershell
         run: |
+          # CurrentUser\Root prompts on the non-interactive Windows runner.
           $cert = 'test.cer'
-          $root = Import-Certificate -FilePath $cert -CertStoreLocation Cert:\CurrentUser\Root
+          $root = Import-Certificate -FilePath $cert -CertStoreLocation Cert:\LocalMachine\Root
           try {
             ./tools/test-update.ps1 -Setup ./explorust-setup.exe -Version (python -c "import tomllib; print(tomllib.load(open('Cargo.toml','rb'))['workspace']['package']['version'])") -Certificate $cert
           } finally {

@@ -58,10 +58,12 @@ jobs:
           EXPLORUST_SIGN_KEY: ${{ secrets.EXPLORUST_SIGN_KEY }}
         run: ./tools/package-windows.ps1
       - name: Check the Authenticode signature and installer version
+        timeout-minutes: 3
         shell: powershell
         run: |
+          # CurrentUser\Root prompts on the non-interactive Windows runner.
           $cert = 'crates/guard/res/explorust-codesign.cer'
-          $root = Import-Certificate -FilePath $cert -CertStoreLocation Cert:\CurrentUser\Root
+          $root = Import-Certificate -FilePath $cert -CertStoreLocation Cert:\LocalMachine\Root
           try {
             ./tools/test-update.ps1 -Setup ./explorust-setup.exe -Version $env:TAG.Substring(1) -Certificate $cert
           } finally {
