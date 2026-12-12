@@ -41,6 +41,26 @@ pub fn tip(hit: Option<Hit>, slot: Option<usize>, closed_pin: bool) -> Option<Ti
     }
 }
 
+/// A click on an item mutes its tip until the pointer moves to another item or leaves, as
+/// Explorer does: the tip never comes back over the flyout or panel the click opened.
+pub fn gate_tip(muted: &mut Option<Tip>, tip: Option<Tip>) -> Option<Tip> {
+    if tip.is_some() && tip == *muted {
+        return None;
+    }
+    *muted = None;
+    tip
+}
+
+/// The clock's tip: the long date, then the short day and time with the zone label, as
+/// Windows 11 shows it ("Saturday, December 12, 2026" then "Sat 12:46 AM (Local time)").
+pub fn clock_tip(date: &str, day: &str, time: &str, french: bool) -> String {
+    if day.is_empty() || time.is_empty() {
+        return date.to_owned();
+    }
+    let zone = if french { "Heure locale" } else { "Local time" };
+    format!("{date}\n{day} {time} ({zone})")
+}
+
 pub const TRAY_SLOT: f32 = 32.0;
 pub const TRAY_ICON: f32 = 16.0;
 pub const GLYPH: f32 = 16.0;
@@ -182,6 +202,31 @@ pub fn flyout_cell(i: usize) -> (f32, f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_click_mutes_the_tip_until_the_pointer_moves_on() {
+        let mut muted = Some(Tip::Clock);
+        assert_eq!(gate_tip(&mut muted, Some(Tip::Clock)), None, "still over the clicked clock");
+        assert_eq!(gate_tip(&mut muted, Some(Tip::Clock)), None);
+        assert_eq!(gate_tip(&mut muted, Some(Tip::Status)), Some(Tip::Status), "another item tips at once");
+        assert_eq!(muted, None);
+        assert_eq!(gate_tip(&mut muted, Some(Tip::Clock)), Some(Tip::Clock), "back on the clock after leaving it");
+        let mut muted = Some(Tip::Clock);
+        assert_eq!(gate_tip(&mut muted, None), None);
+        assert_eq!(muted, None, "leaving the item clears the mute");
+        let mut none = None;
+        assert_eq!(gate_tip(&mut none, Some(Tip::Tray(1))), Some(Tip::Tray(1)));
+    }
+
+    #[test]
+    fn the_clock_tip_has_the_date_then_the_local_time() {
+        assert_eq!(
+            clock_tip("Saturday, December 12, 2026", "Sat", "12:46 AM", false),
+            "Saturday, December 12, 2026\nSat 12:46 AM (Local time)"
+        );
+        assert_eq!(clock_tip("samedi 12 décembre 2026", "sam.", "00:46", true), "samedi 12 décembre 2026\nsam. 00:46 (Heure locale)");
+        assert_eq!(clock_tip("Saturday, December 12, 2026", "", "", false), "Saturday, December 12, 2026", "no time read: the date alone");
+    }
 
     #[test]
     fn static_tooltips_leave_running_buttons_to_the_thumbnails() {
