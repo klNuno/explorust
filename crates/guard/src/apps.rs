@@ -16,7 +16,7 @@ fn programs() -> PathBuf {
 pub const SETTINGS_EXE: &str = "explorust-settings.exe";
 
 /// Localized name, action and description for each shortcut.
-fn shortcuts() -> [(&'static str, &'static str, &'static str); 4] {
+fn shortcuts() -> [(&'static str, &'static str, &'static str); 5] {
     [
         (
             tr("Revenir à Windows (désinstaller explorust)", "Back to Windows (uninstall explorust)"),
@@ -38,6 +38,11 @@ fn shortcuts() -> [(&'static str, &'static str, &'static str); 4] {
             tr("Passer à explorust", "Switch to explorust"),
             "--switch",
             tr("Passe sur explorust sans fermer la session.", "Switches to explorust without signing out."),
+        ),
+        (
+            tr("Rechercher les mises à jour d'explorust", "Check for explorust updates"),
+            "--update",
+            tr("Vérifier la dernière version sur GitHub.", "Check the latest release on GitHub."),
         ),
         (
             tr("Paramètres d'explorust", "explorust settings"),
