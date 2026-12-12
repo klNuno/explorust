@@ -48,6 +48,7 @@ pub fn run() {
         "--install" => manage::install(),
         "--restore" => manage::restore(),
         "--setup" => setup::run(),
+        "--update" => crate::update::run(),
         "--live" => run_live(std::env::args().skip(2), None, option_env!("EXPLORUST_PACKAGE_BUILD").is_some()),
         "--uninstall" => {
             let rest: Vec<String> = std::env::args().skip(2).collect();
@@ -83,7 +84,7 @@ pub fn run() {
             0
         }
         other => {
-            say(&format!("unknown argument {other}; use --setup, --install, --uninstall, --restore, --fallback or --status"));
+            say(&format!("unknown argument {other}; use --setup, --update, --install, --uninstall, --restore, --fallback or --status"));
             2
         }
     };

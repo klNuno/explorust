@@ -20,7 +20,7 @@ use windows::Win32::UI::Shell::IsUserAnAdmin;
 use windows::core::{HSTRING, PCWSTR};
 
 /// The public half of the signing certificate (`tools/authenticode-sign.py keygen`).
-const CERT: &[u8] = include_bytes!("../res/explorust-codesign.cer");
+pub(crate) const CERT: &[u8] = include_bytes!("../res/explorust-codesign.cer");
 const STORES: [&str; 2] = ["Root", "TrustedPublisher"];
 /// What runs from the install folder: the guard, the shell, the folder handler, the UWP probe
 /// some host builds start beside explorust.exe, the toast listener's helper with its sparse

@@ -37,6 +37,9 @@ fn main() {
     let windres = std::env::var("WINDRES").unwrap_or_else(|_| "x86_64-w64-mingw32-windres".into());
     let ok = Command::new(&windres)
         .current_dir(&dir)
+        .arg(format!("-DVER_MAJOR={}", env!("CARGO_PKG_VERSION_MAJOR")))
+        .arg(format!("-DVER_MINOR={}", env!("CARGO_PKG_VERSION_MINOR")))
+        .arg(format!("-DVER_PATCH={}", env!("CARGO_PKG_VERSION_PATCH")))
         .args(["-i", "app.rc", "-O", "coff", "-o"])
         .arg(&out)
         .status()
@@ -45,6 +48,6 @@ fn main() {
     if ok {
         println!("cargo:rustc-link-arg-bins={}", out.display());
     } else {
-        println!("cargo:warning=windres failed: explorust-setup.exe built without its manifest");
+        panic!("windres failed to embed the installer manifest and version");
     }
 }

@@ -30,6 +30,7 @@ pub mod explorer_launch;
 pub mod taskbar;
 pub mod ui;
 mod uninstall;
+mod update;
 mod watchdog;
 
 pub use supervise::explorer_path;
