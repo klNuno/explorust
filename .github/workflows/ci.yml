@@ -20,7 +20,7 @@ jobs:
       CARGO_BUILD_JOBS: '3'
       WINDRES: windres.exe
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Set up Rust and MinGW
@@ -33,7 +33,11 @@ jobs:
           $bin >> $env:GITHUB_PATH
           rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal
       - name: Run workspace tests
-        run: cargo +stable-x86_64-pc-windows-gnu test --workspace --locked -- --test-threads=1
+        run: |
+          # Search tests require a fixed NTFS path without a junction or an 8.3 profile alias.
+          $env:TEMP = $env:TMP = Join-Path $env:SystemDrive 'explorust-tests'
+          New-Item -ItemType Directory -Force -Path $env:TEMP | Out-Null
+          cargo +stable-x86_64-pc-windows-gnu test --workspace --locked --no-fail-fast -- --test-threads=1
       - name: Test release selection
         shell: powershell
         run: ./tools/test-update.ps1
