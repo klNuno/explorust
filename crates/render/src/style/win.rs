@@ -448,6 +448,7 @@ pub fn apply(hwnd: HWND, frame: WindowStyle, style: Style) -> Plan {
 fn apply_plan(hwnd: HWND, frame: WindowStyle, plan: Plan) -> bool {
     let (backdrop, accent, gradient) = match plan.route {
         Route::SystemAcrylic => (DWMSBT_TRANSIENTWINDOW, 0, 0),
+        Route::AccentAcrylic(tint) => (DWMSBT_NONE, 4, tint),
         Route::SystemMica => (DWMSBT_MAINWINDOW, 0, 0),
         Route::AccentClear => {
             let (r, g, b) = plan.base;

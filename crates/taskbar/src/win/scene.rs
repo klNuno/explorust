@@ -272,7 +272,6 @@ impl Scene {
         unsafe {
             let k = self.scale;
             ctx.SetTransform(&Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: 0.0, M32: 0.0 });
-            ctx.FillRectangle(&rect(0.0, 0.0, self.width, 1.0 / k), &self.brush(theme.top_line)?);
             let slots = slots.iter().take(row.buttons).enumerate();
             for (i, b) in slots.clone().filter(|(_, b)| !b.dragged).chain(slots.filter(|(_, b)| b.dragged)) {
                 let cx = row.cx(i) + b.x_offset;

@@ -10,8 +10,6 @@ pub struct Theme {
     pub light: bool,
     /// DWM accent tint under the drawing (ABGR).
     pub tint_abgr: u32,
-    /// 1 px line along the top edge.
-    pub top_line: Rgba,
     pub text: Rgba,
     /// Fill of the active app's button, and its 1 px stroke.
     pub active_bg: Rgba,
@@ -41,7 +39,6 @@ impl Theme {
             Theme {
                 light,
                 tint_abgr: 0xFF_EE_EE_EE,
-                top_line: (190, 190, 190, 1.0),
                 text: (0, 0, 0, 0.896),
                 active_bg: (255, 255, 255, 0.53),
                 active_stroke: (0, 0, 0, 0.03),
@@ -62,7 +59,6 @@ impl Theme {
             Theme {
                 light,
                 tint_abgr: 0x40_1c_1a_1a,
-                top_line: (255, 255, 255, 0.08),
                 text: (255, 255, 255, 1.0),
                 active_bg: (255, 255, 255, 0.07),
                 active_stroke: (255, 255, 255, 0.0),
