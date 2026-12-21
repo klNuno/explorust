@@ -33,6 +33,8 @@ pub struct Proto {
     pub metrics: (f32, f32, f32),
     /// Quick settings glyphs of the last layout.
     pub glyphs: usize,
+    /// The input indicator's width, 0 without one.
+    pub lang: f32,
     /// The open flyout, published by the side after each open, redraw and close.
     pub flyout: Option<FlyoutCells>,
     /// Throttles the Shell_NotifyIconGetRect lines apps cause by polling.
@@ -47,6 +49,7 @@ impl Proto {
             appbars: AppBarHost::new(),
             metrics: (1280.0, 1261.0, 60.0),
             glyphs: 2,
+            lang: 0.0,
             flyout: None,
             rect_log: Default::default(),
             started: Instant::now(),
@@ -57,7 +60,7 @@ impl Proto {
     pub fn layout(&self) -> Layout {
         let (width, clock_right, clock_w) = self.metrics;
         let chevron = !self.tray.overflow().is_empty();
-        Layout::new(width, clock_right, clock_w, self.tray.visible().len(), chevron, self.glyphs)
+        Layout::with_lang(width, clock_right, clock_w, self.tray.visible().len(), chevron, self.glyphs, self.lang)
     }
 
     /// The open flyout's cells, while its window lives (a missed publish never answers a

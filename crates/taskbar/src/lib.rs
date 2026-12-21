@@ -25,6 +25,9 @@ mod reorder;
 mod pins;
 #[cfg(any(target_os = "windows", test))]
 mod pin_updates;
+pub mod input_lang;
+pub mod band_retry;
+pub mod pe_imports;
 pub mod right;
 pub mod settings;
 pub mod surfaces;

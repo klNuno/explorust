@@ -2,6 +2,7 @@
 //! and press states, the clock. Everything is laid out in DIPs and scaled to the monitor's DPI.
 
 use crate::geom::{self as G, Row};
+use crate::input_lang::{self, Badge};
 use crate::right::{self, Hit, Layout};
 use crate::theme::{Rgba, Theme};
 use render::text::{self, Align, Text};
@@ -41,6 +42,8 @@ pub struct RightView<'a> {
     /// Icon handles of the promoted tray icons, left to right.
     pub icons: &'a [isize],
     pub glyphs: &'a [char],
+    /// The input indicator's lines.
+    pub lang: Option<&'a Badge>,
     pub hover: Option<Hit>,
     pub pressed: Option<Hit>,
     /// Keyboard focus (Win+B).
@@ -61,6 +64,8 @@ pub struct Scene {
     surface: Surface,
     text: Text,
     clock_fmt: IDWriteTextFormat,
+    /// The input indicator's lines: the clock's font, centered.
+    lang_fmt: IDWriteTextFormat,
     glyph_fmt: IDWriteTextFormat,
     chevron_fmt: IDWriteTextFormat,
     start: ID2D1Bitmap1,
@@ -78,6 +83,7 @@ impl Scene {
         let surface = Surface::below_children(hwnd, w_px, h_px)?;
         let text = Text::new()?;
         let clock_fmt = text.format("Segoe UI Variable Text", G::TEXT_PX, DWRITE_FONT_WEIGHT_NORMAL, Align::Trailing)?;
+        let lang_fmt = text.format("Segoe UI Variable Text", G::TEXT_PX, DWRITE_FONT_WEIGHT_NORMAL, Align::Center)?;
         let glyph_fmt = text.format("Segoe Fluent Icons", right::GLYPH, DWRITE_FONT_WEIGHT_NORMAL, Align::Center)?;
         let chevron_fmt = text.format("Segoe Fluent Icons", G::CHEVRON_PX, DWRITE_FONT_WEIGHT_NORMAL, Align::Center)?;
         let logo = start_image(theme.light, (G::START_SQ * scale).round() as u32);
@@ -86,7 +92,7 @@ impl Scene {
         let fallback = unsafe { LoadIconW(None, IDI_APPLICATION) }.ok()
             .and_then(|icon| super::trayhost::icon_image(icon.0 as isize, (G::ICON * scale).round() as i32))
             .and_then(|img| surface.bitmap(img.width, img.height, &img.to_premultiplied_bgra()).ok());
-        Ok(Scene { surface, text, clock_fmt, glyph_fmt, chevron_fmt, start, fallback, icons: HashMap::new(), tray: HashMap::new(), overlays: HashMap::new(), scale, width: w_px as f32 / scale })
+        Ok(Scene { surface, text, clock_fmt, lang_fmt, glyph_fmt, chevron_fmt, start, fallback, icons: HashMap::new(), tray: HashMap::new(), overlays: HashMap::new(), scale, width: w_px as f32 / scale })
     }
 
     pub fn resize(&mut self, width: u32, height: u32) -> Result<()> {
@@ -147,6 +153,23 @@ impl Scene {
     /// Forgets the bitmaps of icon handles no longer shown.
     pub fn keep_tray_icons(&mut self, live: &[isize]) {
         self.tray.retain(|h, _| live.contains(h));
+    }
+
+    /// Width of the input indicator's button in DIPs, 0 without one.
+    pub fn lang_width(&self, badge: Option<&Badge>) -> f32 {
+        let Some(b) = badge else { return 0.0 };
+        let measure = |s: &str| {
+            let w: Vec<u16> = s.encode_utf16().collect();
+            let mut m = DWRITE_TEXT_METRICS::default();
+            // SAFETY: a DirectWrite layout measured and dropped.
+            unsafe {
+                match self.text.factory.CreateTextLayout(&w, &self.lang_fmt, 400.0, 100.0) {
+                    Ok(l) if l.GetMetrics(&mut m).is_ok() => m.width,
+                    _ => 0.0,
+                }
+            }
+        };
+        input_lang::width(measure(&b.top).max(b.bottom.as_deref().map_or(0.0, measure)))
     }
 
     /// Width of the clock text in DIPs: the wider of its two lines.
@@ -215,6 +238,15 @@ impl Scene {
             if let Some((x, icon)) = v.drag.as_ref().and_then(|d| d.dragged) && let Some(Some(bmp)) = self.tray.get(&icon) {
                 let s = right::TRAY_ICON;
                 ctx.DrawBitmap(bmp, Some(&rect(x - s / 2.0, right::GLYPH_TOP, s, s)), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None);
+            }
+            if let (Some(b), Some((a, z))) = (v.lang, l.lang) {
+                match &b.bottom {
+                    Some(bottom) => {
+                        text::draw(ctx, &self.text, &self.lang_fmt, &b.top, a, z, G::LINE1_BASELINE, &ink, false);
+                        text::draw(ctx, &self.text, &self.lang_fmt, bottom, a, z, G::LINE2_BASELINE, &ink, false);
+                    }
+                    None => text::draw(ctx, &self.text, &self.lang_fmt, &b.top, a, z, input_lang::SINGLE_BASELINE, &ink, false),
+                }
             }
             for (g, x) in v.glyphs.iter().zip(&l.glyphs) {
                 text::draw(ctx, &self.text, &self.glyph_fmt, &g.to_string(), *x, x + right::GLYPH, G::GLYPH_BASELINE, &ink, false);
