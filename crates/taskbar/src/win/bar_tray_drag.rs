@@ -106,7 +106,7 @@ impl Bar {
         // notification area, so it can be dropped among the hidden icons. A flyout open before the
         // drag stays as it is until the icon enters it, then opens a cell for it.
         let entering = hit == Some(Hit::Chevron)
-            || ((-75.0..0.0).contains(&y) && (l.left() - TRAY_SLOT..l.quick.0).contains(&x))
+            || ((-75.0..0.0).contains(&y) && (l.left() - TRAY_SLOT..l.icons_right()).contains(&x))
             || self.flyout_rect().is_some_and(|r| in_rect(point, r));
         if let Step::Open { room } = tray_drag_flyout::during(is_visible, self.flyout_state(), entering) {
             self.reopen_flyout(room);
@@ -127,7 +127,7 @@ impl Bar {
         let l = self.side().layout.clone();
         let zone_left = flyout_rect.map_or(l.left(), |r| ((r.left - rect.left) as f32 / scale).min(l.left()));
         let on_bar = (0.0..BAR_H).contains(&y);
-        let bar_hit = if on_bar { tray_drop::bar_hit(from, exact, x, &l.icons, (zone_left, l.quick.0)) } else { exact };
+        let bar_hit = if on_bar { tray_drop::bar_hit(from, exact, x, &l.icons, (zone_left, l.icons_right())) } else { exact };
         let overflow_len = {
             let side = self.side();
             side.flyout.as_ref().map_or_else(|| side.proto.get().tray.overflow().len(), |f| f.icons.len())
@@ -140,7 +140,7 @@ impl Bar {
         // closed up while the bar shows it.
         self.side().preview_flyout(movement.target.map(|to| (i, to)), &self.theme);
         self.side().pressed = None;
-        self.side().on_leave();
+        self.side().on_leave(false);
         self.tray_drag = Some(movement);
     }
 
@@ -346,7 +346,7 @@ impl Bar {
         let drag = self.tray_drag.as_ref()?;
         let (i, p, l) = self.tray_preview()?;
         let dragged = p.dragged.map(|slot| {
-            let gap = l.icons.get(slot).copied().unwrap_or((l.quick.0 - TRAY_SLOT, l.quick.0));
+            let gap = l.icons.get(slot).copied().unwrap_or((l.icons_right() - TRAY_SLOT, l.icons_right()));
             (drag.x.unwrap_or((gap.0 + gap.1) / 2.0), self.side().proto.get().tray.tray.icons[i].hicon)
         });
         Some(TrayDragView {

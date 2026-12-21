@@ -11,6 +11,7 @@ use super::scene::{RightView, Scene, Slot};
 use super::side::{self, Asks, Ctx, Place, Side};
 use super::proto::Proto;
 use super::sources::Sources;
+use super::input_switch::InputSwitch;
 use crate::deferred;
 use crate::lent::{self, Dropped, Kept, Later, Lent, Refused, Shared};
 use super::{context, fullscreen, jumplist, menu, popup, settings, trayhost, window_icon, winx};
@@ -86,6 +87,8 @@ const WM_APP_TASKBAND: u32 = WM_APP + 11;
 const WM_APP_ASKS: u32 = WM_APP + 12;
 /// Applies the setting changes kept while the bar was lent (`SETTINGS_KEPT`).
 const WM_APP_SETTING: u32 = WM_APP + 13;
+/// The input profile or the number of keyboards changed (`input_switch`).
+const WM_APP_INPUT_LANG: u32 = WM_APP + 14;
 const WM_COPYGLOBALDATA: u32 = 0x0049;
 const TIMER_ANIM: usize = 1;
 const TIMER_CLOCK: usize = 2;
@@ -198,6 +201,8 @@ struct Bar {
     side: Shared<Side>,
     /// The status and audio sources, outside the side: their COM waits leave it free.
     sources: Sources,
+    /// Windows' input switch control: the input indicator, Win+Space and its flyout.
+    input_switch: InputSwitch,
     embedded: Embedded,
     thumbs: Option<ThumbFlyout>,
     /// The slot whose hover delay runs.
@@ -439,6 +444,7 @@ fn create(class: &HSTRING) -> windows_core::Result<()> {
         ));
         let pin_inbox = pin_worker::Inbox::default();
         let sources = Sources::new(hwnd, WM_APP_STATUS, WM_APP_AUDIO_OUTPUT);
+        let input_switch = InputSwitch::start(hwnd, WM_APP_INPUT_LANG);
         let side = Shared::new(Side::new(hwnd, sources.read()));
         SIDE.with(|s| s.set(Some(side.clone())));
         PROTO.with(|s| s.set(Some(side.get().proto.clone())));
@@ -483,6 +489,7 @@ fn create(class: &HSTRING) -> windows_core::Result<()> {
             effects: Vec::new(),
             side,
             sources,
+            input_switch,
             embedded,
             thumbs: None,
             thumb_want: None,
@@ -615,7 +622,8 @@ fn when_busy(on_bar: bool, msg: u32, wp: WPARAM) -> WhenBusy {
     }
     match msg {
         WM_WTSSESSION_CHANGE | WM_APP_STATUS | WM_APP_AUDIO_OUTPUT | WM_POWERBROADCAST | WM_APP_CLOSE_FLYOUT | WM_APP_DIRTY
-        | WM_APP_TASKBAND | WM_APP_EMBEDDED | WM_APP_SURFACE | WM_APP_EVENT | WM_APP_ASKS | WM_APP_SETTING | WM_SIZE | WM_DISPLAYCHANGE | WM_DPICHANGED => {
+        | WM_APP_TASKBAND | WM_APP_EMBEDDED | WM_APP_SURFACE | WM_APP_EVENT | WM_APP_ASKS | WM_APP_SETTING | WM_APP_INPUT_LANG | WM_SIZE
+        | WM_DISPLAYCHANGE | WM_DPICHANGED => {
             WhenBusy::Keep
         }
         pin_worker::MESSAGE | task_lookup::MESSAGE => WhenBusy::Keep,
@@ -1071,6 +1079,21 @@ impl Bar {
         if let Some((hwnd, count)) = a.focus_flyout {
             self.effects.push(Effect::FocusFlyout(hwnd, count));
         }
+        if a.input_flyout {
+            self.show_input_flyout();
+        }
+    }
+
+    /// Opens Windows' input flyout above the input indicator, as a click on explorer's does.
+    fn show_input_flyout(&mut self) {
+        let Some((a, z)) = self.side().layout.lang else { return };
+        let (hwnd, monitor, scale) = self.ctx();
+        let cx = Ctx { hwnd, monitor, scale, theme: &self.theme };
+        let r = cx.bar_rect();
+        let top = cx.popup_top();
+        let x = |d: f32| r.left + (d * scale).round() as i32;
+        let anchor = windows::Win32::Foundation::RECT { left: x(a), top, right: x(z), bottom: top + (G::BAR_H * scale).round() as i32 };
+        self.input_switch.show(anchor);
     }
 
     /// Lays the right side out for the current clock and icons, and loads new tray icon images.
@@ -1078,7 +1101,8 @@ impl Bar {
         let dragged_icon = self.tray_drag_handle();
         let Some(scene) = self.scene.as_mut() else { return };
         let cw = scene.clock_width(&self.clock);
-        self.side.get().relayout(scene.width, scene.width - G::CLOCK_RIGHT, cw);
+        let lw = scene.lang_width(self.side.get().lang.as_ref());
+        self.side.get().relayout(scene.width, scene.width - G::CLOCK_RIGHT, cw, lw);
         let left = self.tray_left();
         let Some(scene) = self.scene.as_mut() else { return };
         self.embedded.place_tray(self.hwnd, left, scene.scale);
@@ -1155,7 +1179,16 @@ impl Bar {
         let drag = self.tray_visual();
         let side = self.side();
         let (hicons, glyphs) = (side.visible_hicons(), side.glyphs());
-        let right = RightView { layout: &side.layout, icons: &hicons, glyphs: &glyphs, hover: side.hover, pressed: side.pressed, focus, drag };
+        let right = RightView {
+            layout: &side.layout,
+            icons: &hicons,
+            glyphs: &glyphs,
+            lang: side.lang.as_ref(),
+            hover: side.hover,
+            pressed: side.pressed,
+            focus,
+            drag,
+        };
         let indeterminate = slots.iter().any(|s| s.progress.is_some_and(|(p, _)| p.state == crate::taskband::ProgressState::Indeterminate));
         // The foreground's recipe comes from this bar's own settled plan, the one `Scene::draw`
         // clears its fill with, never from the desired material a pending apply has not reached.
@@ -1979,6 +2012,9 @@ impl Bar {
             v.push(Hit::Chevron);
         }
         v.extend((0..l.icons.len()).map(Hit::Icon));
+        if l.lang.is_some() {
+            v.push(Hit::Lang);
+        }
         v.push(Hit::QuickSettings);
         v.push(Hit::Clock);
         v
@@ -2222,6 +2258,14 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             }
             LRESULT(1)
         }),
+        WM_APP_INPUT_LANG => with_bar(|b| {
+            let badge = b.input_switch.badge();
+            let (hwnd, monitor, scale) = b.ctx();
+            if b.side().set_lang(badge, &Ctx { hwnd, monitor, scale, theme: &b.theme }) {
+                b.paint();
+            }
+            LRESULT(0)
+        }),
         WM_APP_CLOSE_FLYOUT => with_bar(|b| {
             if b.tray_drag.is_none() {
                 b.side().close_flyout_of(wp.0 as u32);
@@ -2361,7 +2405,13 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             }
             b.set_hover(None);
             b.thumb_hover(None);
-            if b.side().on_leave() {
+            let still_over = {
+                let mut p = windows::Win32::Foundation::POINT::default();
+                let r = b.window_rect();
+                // SAFETY: reads the cursor position.
+                unsafe { GetCursorPos(&mut p) }.is_ok() && p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom
+            };
+            if b.side().on_leave(still_over) {
                 b.paint();
             }
             LRESULT(0)

@@ -9,6 +9,7 @@ use super::proto::{FlyoutCells, Proto};
 use super::status::Status;
 use super::trayhost::{self, TrayHost};
 use crate::appbar::Rect;
+use crate::input_lang::Badge;
 use crate::flyout_cells::Cells;
 use crate::lent::Shared;
 use crate::right::{Hit, Layout, Quick, Tip};
@@ -35,6 +36,8 @@ pub struct Asks {
     pub topmost: Option<bool>,
     pub menu: Option<(context::Kind, i32, i32)>,
     pub focus_flyout: Option<(HWND, usize)>,
+    /// Open Windows' input flyout above the input indicator.
+    pub input_flyout: bool,
 }
 
 impl crate::lent::Merge for Asks {
@@ -46,6 +49,7 @@ impl crate::lent::Merge for Asks {
         self.topmost = later.topmost.or(self.topmost);
         self.menu = later.menu.or(self.menu);
         self.focus_flyout = later.focus_flyout.or(self.focus_flyout);
+        self.input_flyout |= later.input_flyout;
     }
 }
 
@@ -75,6 +79,8 @@ pub struct Side {
     pub proto: Shared<Proto>,
     /// The last status the bar read (`sources`): the glyphs and their tip.
     pub status: Status,
+    /// The input indicator, when Windows would show one (`input_lang`).
+    pub lang: Option<Badge>,
     pub layout: Layout,
     pub hover: Option<Hit>,
     pub pressed: Option<Hit>,
@@ -134,6 +140,7 @@ impl Side {
         Side {
             proto: Shared::new(Proto::new(tray)),
             status,
+            lang: None,
             layout: Layout::new(1280.0, 1261.0, 60.0, 0, false, 2),
             hover: None,
             pressed: None,
@@ -166,23 +173,41 @@ impl Side {
         }
     }
 
+    /// Takes the input indicator's new state; true when it changed. An open tip follows it.
+    pub fn set_lang(&mut self, b: Option<Badge>, cx: &Ctx) -> bool {
+        if b == self.lang {
+            return false;
+        }
+        log::line(&format!("input indicator: {:?}", b.as_ref().map(|b| (&b.top, &b.bottom))));
+        self.lang = b;
+        if self.tip_hover == Some(Tip::Lang) && self.tip.is_some() {
+            self.tip = None;
+            if let Some(tip) = self.lang.as_ref().map(|b| b.tip.clone()) {
+                self.show_right_tip(&tip, Hit::Lang, cx);
+            }
+        }
+        true
+    }
+
     pub fn glyphs(&self) -> Vec<char> {
         self.status.glyphs()
     }
 
     /// Recomputes the layout for the clock's width and the promoted icons.
-    pub fn relayout(&mut self, width: f32, clock_right: f32, clock_w: f32) {
+    /// `lang_w` is the input indicator's width, 0 without one.
+    pub fn relayout(&mut self, width: f32, clock_right: f32, clock_w: f32, lang_w: f32) {
         let glyphs = self.glyphs().len();
         let l = {
             let mut p = self.proto.get();
             p.metrics = (width, clock_right, clock_w);
             p.glyphs = glyphs;
+            p.lang = lang_w;
             p.layout()
         };
         if l != self.layout {
             log::line(&format!(
-                "right side: chevron {:?} icons {:?} quick {:?} glyphs {:?} clock {:?}",
-                l.chevron, l.icons, l.quick, l.glyphs, l.clock
+                "right side: chevron {:?} icons {:?} lang {:?} quick {:?} glyphs {:?} clock {:?}",
+                l.chevron, l.icons, l.lang, l.quick, l.glyphs, l.clock
             ));
             self.layout = l;
         }
@@ -279,6 +304,11 @@ impl Side {
                 }
             }
             Tip::Clock => self.show_right_tip(&tips::clock(menu::french()), Hit::Clock, cx),
+            Tip::Lang => {
+                if let Some(tip) = self.lang.as_ref().map(|b| b.tip.clone()) {
+                    self.show_right_tip(&tip, Hit::Lang, cx);
+                }
+            }
             Tip::Status => self.show_right_tip(&tips::status(self.status, menu::french()), Hit::QuickSettings, cx),
             Tip::Tray(slot) => {
                 let hit = Hit::Icon(slot);
@@ -309,9 +339,14 @@ impl Side {
         log::line(&format!("tooltip [{label}]: {}", self.tip.is_some()));
     }
 
-    pub fn on_leave(&mut self) -> bool {
+    /// The pointer left the right side; `still_over` when it is still over the bar, as when the
+    /// dismiss overlay of the flyout a click opened comes up under the pointer: the clicked item's
+    /// tip stays muted then, else Windows' next mouse move would bring it back over the flyout.
+    pub fn on_leave(&mut self, still_over: bool) -> bool {
         self.leave_tip();
-        self.tip_muted = None;
+        if !still_over {
+            self.tip_muted = None;
+        }
         let changed = self.hover.is_some();
         self.hover = None;
         changed
@@ -370,6 +405,7 @@ impl Side {
         match hit {
             Some(Hit::Chevron) => a.focus_flyout = self.toggle_flyout(cx),
             Some(Hit::QuickSettings) => quick_settings(),
+            Some(Hit::Lang) => a.input_flyout = true,
             Some(Hit::Clock) => a.post = Some(bus::Command::NotificationCenter),
             Some(Hit::ShowDesktop) => a.post = Some(bus::Command::ShowDesktop),
             _ => {}
@@ -464,8 +500,11 @@ impl Side {
     /// The right side laid out with `icons` promoted icons and the chevron or not: the bar a drop
     /// would leave, for the drag preview.
     pub fn layout_for(&self, icons: usize, chevron: bool) -> Layout {
-        let (width, clock_right, clock_w) = self.proto.get().metrics;
-        Layout::new(width, clock_right, clock_w, icons, chevron, self.glyphs().len())
+        let ((width, clock_right, clock_w), lang) = {
+            let p = self.proto.get();
+            (p.metrics, p.lang)
+        };
+        Layout::with_lang(width, clock_right, clock_w, icons, chevron, self.glyphs().len(), lang)
     }
 
     /// Redraws an open flyout after the icons changed.
