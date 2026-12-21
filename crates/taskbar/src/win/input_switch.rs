@@ -347,7 +347,7 @@ fn host(shared: Arc<Shared>, tx: std::sync::mpsc::Sender<u32>) {
         }
         // Taken at the first click, held until the thread ends.
         let mut xaml = None;
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             if msg.hwnd.is_invalid() && msg.message == SHOW {
                 if xaml.is_none() {
                     xaml = xaml_app::keep().inspect_err(|e| log::line(&format!("input switch: no XAML: {e}"))).ok();
@@ -359,11 +359,13 @@ fn host(shared: Arc<Shared>, tx: std::sync::mpsc::Sender<u32>) {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-        drop(xaml);
+        // Every COM and XAML object goes before the apartment: the view, the control, then XAML.
+        drop(view);
         if let Some(c) = control {
             let _ = (vtbl(c).set_callback)(c, std::ptr::null_mut());
             (vtbl(c).release)(c);
         }
+        drop(xaml);
         CoUninitialize();
     }
 }
@@ -426,10 +428,15 @@ unsafe fn create(shared: &Arc<Shared>) -> Option<*mut c_void> {
             profile.as_ref().map(|p| (p.id, p.abbrev.as_str(), p.short.as_deref()))
         ));
         {
+            // A failed read keeps what the callback may already have delivered.
             let mut s = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            s.count = count;
-            s.forced = forced != 0;
-            s.profile = profile;
+            if counted.is_ok() {
+                s.count = count;
+                s.forced = forced != 0;
+            }
+            if profile.is_some() {
+                s.profile = profile;
+            }
         }
         shared.changed();
         Some(c)

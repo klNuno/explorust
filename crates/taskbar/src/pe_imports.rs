@@ -37,9 +37,9 @@ fn directory(image: &[u8], index: usize) -> Option<usize> {
 
 /// Whether the hint/name entry at `rva` names `function`.
 fn names(image: &[u8], rva: usize, function: &str) -> bool {
-    let name = rva + 2;
-    image.get(name..name + function.len()) == Some(function.as_bytes())
-        && image.get(name + function.len()) == Some(&0)
+    let Some(name) = rva.checked_add(2) else { return false };
+    let Some(end) = name.checked_add(function.len()) else { return false };
+    image.get(name..end) == Some(function.as_bytes()) && image.get(end) == Some(&0)
 }
 
 /// Walks one DLL's thunks: `lookup` names them, `slots` is the table the loader patches.
@@ -49,8 +49,10 @@ fn walk(image: &[u8], lookup: usize, slots: usize, function: &str, found: &mut V
         if thunk == 0 {
             return;
         }
-        if thunk & ORDINAL_FLAG == 0 && names(image, thunk as usize, function) {
-            found.push(slots + 8 * i);
+        let slot = slots + 8 * i;
+        // A slot outside the image is never returned: the caller writes through it.
+        if thunk & ORDINAL_FLAG == 0 && names(image, thunk as usize, function) && u64_at(image, slot).is_some() {
+            found.push(slot);
         }
     }
 }
@@ -204,6 +206,20 @@ mod tests {
         // A table that runs off the end of the image.
         image.directory(DELAY_IMPORT_DIRECTORY, 0xff0);
         image.put32(0xff4, 0x300);
+        assert!(slots(&image.0, "CreateWindowInBand").is_empty());
+    }
+
+    #[test]
+    fn a_slot_past_the_image_is_never_returned() {
+        let mut image = Image::new();
+        image.directory(DELAY_IMPORT_DIRECTORY, 0x200);
+        // The name table is valid, the address table starts at the image's last bytes.
+        image.put32(0x200, DELAY_RVA_BASED);
+        image.put32(0x204, 0x300);
+        image.put32(0x20c, 0xffc);
+        image.put32(0x210, 0x400);
+        image.thunks(0x400, &[0x500]);
+        image.name(0x500, "CreateWindowInBand");
         assert!(slots(&image.0, "CreateWindowInBand").is_empty());
     }
 }

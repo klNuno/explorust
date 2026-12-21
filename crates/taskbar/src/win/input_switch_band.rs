@@ -116,9 +116,11 @@ fn route() -> Result<usize, String> {
             .map_err(|e| format!("InputSwitch.dll not loaded: {e}"))?;
         let user32 = GetModuleHandleW(w!("user32.dll")).map_err(|e| format!("user32: {e}"))?;
         let export = GetProcAddress(user32, s!("CreateWindowInBand")).ok_or("user32 has no CreateWindowInBand")? as usize;
-        let image = image(module);
-        let base = image.as_ptr() as usize;
-        let slots = crate::pe_imports::slots(image, "CreateWindowInBand");
+        // The image's bytes are read only here: the slots are then written through raw pointers.
+        let (base, len, slots) = {
+            let image = image(module);
+            (image.as_ptr() as usize, image.len(), crate::pe_imports::slots(image, "CreateWindowInBand"))
+        };
         if slots.is_empty() {
             return Err("no import slot".into());
         }
@@ -129,7 +131,7 @@ fn route() -> Result<usize, String> {
             let slot = (base + rva) as *mut usize;
             let current = slot.read_volatile();
             // The loader's export once resolved, or the DLL's own delay-load thunk before.
-            let expected = current == export || (base..base + image.len()).contains(&current);
+            let expected = current == export || (base..base + len).contains(&current);
             if current == hook {
                 continue;
             }
