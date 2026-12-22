@@ -1,47 +1,47 @@
-use render::style::{Document, Material, Part, Style};
+//! The window's drawing: the pages down the left, the miniature desktop on the user's own
+//! wallpaper ([`stage`]), and the pane with the page's settings ([`pane`]).
+
+use crate::pictures::Wallpaper;
+use render::kit::{self, Rgba};
+use render::style::{Document, Material, Part};
 use render::text::{Align, Text};
-use render::{Color, Surface, rgba};
+use render::{Color, Surface};
+use settings::layout::{self, Rect};
+use settings::motion::{Key, Motion};
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
-use windows_core::Result;
+use windows_core::{Interface, Result};
+use windows_numerics::Matrix3x2;
 
-mod appearance;
-pub mod shell;
+mod pane;
+mod stage;
 
-pub const TOP: f32 = 120.0;
-const ROW: f32 = 55.0;
-const FOOTER: f32 = 38.0;
+pub use pane::KNOB;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
-    Taskbar,
-    Start,
-    Appearance,
-    Recovery,
-    About,
+    Surface(Part),
+    Explorust,
 }
 
 impl Page {
-    pub const ALL: [Self; 5] = [Self::Taskbar, Self::Start, Self::Appearance, Self::Recovery, Self::About];
+    pub const ALL: [Self; 7] = [
+        Self::Surface(Part::Taskbar),
+        Self::Surface(Part::Start),
+        Self::Surface(Part::Notifications),
+        Self::Surface(Part::Files),
+        Self::Surface(Part::Menus),
+        Self::Surface(Part::Switcher),
+        Self::Explorust,
+    ];
 
     fn label(self, fr: bool) -> &'static str {
         match self {
-            Self::Taskbar => tr(fr, "Taskbar", "Barre des tâches"),
-            Self::Start => tr(fr, "Start", "Démarrer"),
-            Self::Appearance => tr(fr, "Appearance", "Apparence"),
-            Self::Recovery => tr(fr, "Startup & recovery", "Démarrage et retour"),
-            Self::About => tr(fr, "About", "À propos"),
-        }
-    }
-
-    fn icon(self) -> &'static str {
-        match self {
-            Self::Taskbar => "\u{E90E}",
-            Self::Start => "\u{E8FC}",
-            Self::Appearance => "\u{E771}",
-            Self::Recovery => "\u{E777}",
-            Self::About => "\u{E946}",
+            Self::Surface(part) => part_label(part, fr),
+            Self::Explorust => "explorust",
         }
     }
 }
@@ -49,30 +49,35 @@ impl Page {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     Page(Page),
-    Choose(Option<Part>),
-    Material(Material),
+    Material(Part, Material),
     Opacity(Part),
-    Reset,
-    /// A row of the Taskbar or Start page (index into `shell::all`).
-    Option(u8),
-    /// A drop-down entry of that row.
+    /// Gives every surface the look of this one.
+    Everywhere(Part),
+    Reset(Part),
+    /// The switch of a row of [`settings::options::TASKBAR`].
+    Switch(u8),
+    /// One choice of a row.
     Pick(u8, u8),
-    /// The "i" of a row explorust does not honour yet.
-    Info(u8),
+    RestoreAll,
+    /// Brings back the looks the last wide change replaced.
+    Undo,
     Fallback,
     Uninstall,
+    /// The miniature desktop: nothing to click, but its hidden taskbar comes back under the pointer.
+    Stage,
 }
 
 #[derive(Clone, Copy)]
 pub struct Hit {
     pub action: Action,
-    pub rect: D2D_RECT_F,
-    pub scrolls: bool,
+    pub rect: Rect,
+    /// The part of the window that shows it (a row scrolls under the pane's edges).
+    pub clip: Rect,
 }
 
 impl Hit {
     pub fn contains(&self, x: f32, y: f32) -> bool {
-        x >= self.rect.left && x < self.rect.right && y >= self.rect.top && y < self.rect.bottom
+        self.rect.contains(x, y) && self.clip.contains(x, y)
     }
 }
 
@@ -81,14 +86,50 @@ pub struct Model {
     pub page: Page,
     pub hovered: Option<Action>,
     pub focused: Option<Action>,
-    pub dropdown: Option<Option<Part>>,
+    /// The keyboard moved last: the focused control shows its ring.
+    pub keyboard: bool,
     pub scroll: f32,
-    /// The open drop-down of the Taskbar or Start page.
-    pub menu: Option<u8>,
-    /// Windows' stored values, one per `shell::all` row (None: Windows' default applies).
+    /// Windows' stored values, one per row of the Taskbar page (None: Windows' default applies).
     pub values: Vec<Option<u32>>,
     pub fr: bool,
+    /// The last change could not be stored.
     pub error: bool,
+    /// The button that replaced looks, and the document before it: it offers to undo that until
+    /// the page or a look changes.
+    pub undo: Option<(Action, Document)>,
+    pub accent: (u8, u8, u8),
+    /// Windows' light theme, for the surfaces that follow it; Settings itself is always dark.
+    pub light: bool,
+}
+
+impl Model {
+    /// What the button of `action` does now, and its text.
+    fn button(&self, action: Action, text: &'static str) -> (Action, &'static str) {
+        match &self.undo {
+            Some((done, _)) if *done == action => (Action::Undo, tr(self.fr, "Undo", "Annuler")),
+            _ => (action, text),
+        }
+    }
+}
+
+/// The state of the window a frame is drawn in.
+#[derive(Clone, Copy)]
+pub struct Ground {
+    pub w: f32,
+    pub h: f32,
+    /// The opaque fill when no material is drawn under the window ([`settings::backdrop::fill`]).
+    pub base: Option<[f32; 4]>,
+    /// Seconds since the previous frame.
+    pub dt: f32,
+    pub animate: bool,
+}
+
+pub struct Frame {
+    pub hits: Vec<Hit>,
+    /// Something is still on its way: draw again.
+    pub moving: bool,
+    /// Where the pane was drawn, on its way to the scroll asked for.
+    pub scroll: f32,
 }
 
 pub fn tr(fr: bool, en: &'static str, french: &'static str) -> &'static str {
@@ -105,25 +146,15 @@ fn material_label(material: Material, fr: bool) -> &'static str {
     }
 }
 
-/// What the opacity slider does for a material: an extra tint over Windows' own Acrylic or
-/// Mica (0 leaves the material untouched), the tint over what is behind for Transparent. Files
-/// keeps Windows' opaque panes, so its tint covers the bars above them only, as in Windows.
-fn tint_label(part: Part, material: Material, fr: bool) -> &'static str {
-    match (part, material) {
-        (Part::Files, _) => tr(fr, "Toolbar tint", "Teinte des barres"),
-        (_, Material::Transparent) => tr(fr, "Tint", "Teinte"),
-        _ => tr(fr, "Extra tint", "Teinte ajoutée"),
-    }
-}
-
-pub fn available(part: Part) -> bool {
-    part != Part::QuickSettings
+/// The surfaces a style can be given to. Quick settings is a Windows panel.
+pub fn surfaces() -> impl Iterator<Item = Part> {
+    Part::ALL.into_iter().filter(|&p| p != Part::QuickSettings)
 }
 
 fn part_label(part: Part, fr: bool) -> &'static str {
     match part {
         Part::Taskbar => tr(fr, "Taskbar", "Barre des tâches"),
-        Part::Start => tr(fr, "Start menu", "Menu Démarrer"),
+        Part::Start => tr(fr, "Start", "Démarrer"),
         Part::Notifications => "Notifications",
         Part::QuickSettings => tr(fr, "Quick settings", "Paramètres rapides"),
         Part::Files => tr(fr, "File Explorer", "Explorateur de fichiers"),
@@ -132,134 +163,168 @@ fn part_label(part: Part, fr: bool) -> &'static str {
     }
 }
 
+fn part_glyph(part: Part) -> &'static str {
+    match part {
+        Part::Taskbar => "\u{E90E}",
+        Part::Start => "\u{E8FC}",
+        Part::Notifications => "\u{EA8F}",
+        Part::QuickSettings => "\u{E713}",
+        Part::Files => "\u{E8B7}",
+        Part::Menus => "\u{E8FD}",
+        Part::Switcher => "\u{E7C4}",
+    }
+}
+
+const fn white(alpha: f32) -> Rgba {
+    [1.0, 1.0, 1.0, alpha]
+}
+
+fn faded(c: Rgba, by: f32) -> Rgba {
+    [c[0], c[1], c[2], c[3] * by]
+}
+
+/// The accent as Windows draws it on dark ground: lighter, with dark marks on it.
+fn light((r, g, b): (u8, u8, u8)) -> Rgba {
+    let up = |c: u8| f32::from(c) / 255.0 * 0.6 + 0.4;
+    [up(r), up(g), up(b), 1.0]
+}
+
+pub(crate) fn d2d(r: Rect) -> D2D_RECT_F {
+    D2D_RECT_F { left: r.x, top: r.y, right: r.right(), bottom: r.bottom() }
+}
+
+/// A picture as a brush, so that any shape can be filled with its part of the desktop.
+struct Fill {
+    brush: ID2D1BitmapBrush1,
+    size: (u32, u32),
+}
+
+struct Wall {
+    sharp: Fill,
+    blurred: Fill,
+    hue: Fill,
+}
+
 pub struct Scene {
     pub surface: Surface,
-    ui: IDWriteTextFormat,
-    wrap: IDWriteTextFormat,
-    strong: IDWriteTextFormat,
+    text: Text,
+    body: IDWriteTextFormat,
+    middle: IDWriteTextFormat,
+    trailing: IDWriteTextFormat,
     small: IDWriteTextFormat,
+    strong: IDWriteTextFormat,
     title: IDWriteTextFormat,
     glyph: IDWriteTextFormat,
     ink: ID2D1SolidColorBrush,
     logo: Option<ID2D1Bitmap1>,
-    logo_small: Option<ID2D1Bitmap1>,
-    text: Text,
-    /// Measured widths of dropdown values in the `ui` format, by label.
-    widths: std::cell::RefCell<std::collections::HashMap<&'static str, f32>>,
-    /// Wrapped heights in the `wrap` format, by label and width.
-    heights: std::cell::RefCell<std::collections::HashMap<(&'static str, u32), f32>>,
-}
-
-const TEXT: Color = rgba(245, 246, 253, 1.0);
-const MUTED: Color = rgba(195, 200, 218, 1.0);
-const ACCENT: Color = rgba(163, 185, 255, 1.0);
-const CARD: Color = rgba(255, 255, 255, 0.048);
-const BORDER: Color = rgba(255, 255, 255, 0.14);
-const CONTROL: Color = rgba(255, 255, 255, 0.075);
-const HOVER: Color = rgba(255, 255, 255, 0.14);
-const SIDEBAR: Color = rgba(14, 19, 36, 0.68);
-
-fn rect(x: f32, y: f32, w: f32, h: f32) -> D2D_RECT_F {
-    D2D_RECT_F {
-        left: x,
-        top: y,
-        right: x + w,
-        bottom: y + h,
-    }
-}
-
-fn sidebar(w: f32) -> f32 {
-    if w < 865.0 { 196.0 } else { 218.0 }
-}
-
-/// Width of the page column of a window `w` DIPs wide.
-fn content_width(w: f32) -> f32 {
-    (w - 28.0 - (sidebar(w) + 28.0)).max(1.0)
-}
-
-pub fn max_scroll(page: Page, height: f32) -> f32 {
-    let content = match page {
-        Page::Taskbar | Page::Start => shell::content(page),
-        _ => ROW * (Part::ALL.len() + 1) as f32 + 16.0,
-    };
-    (TOP + content + FOOTER - height).max(0.0)
-}
-
-pub fn scrolls(page: Page) -> bool {
-    matches!(page, Page::Taskbar | Page::Start | Page::Appearance)
+    wall: Option<Wall>,
+    icons: Vec<ID2D1Bitmap1>,
+    motion: RefCell<Motion>,
+    /// The page of the previous frame: a new one brings its surface in.
+    shown: Cell<Option<Page>>,
+    /// Measured widths in the `body` format, by text.
+    widths: RefCell<HashMap<&'static str, f32>>,
 }
 
 impl Scene {
     pub fn new(surface: Surface, exe: &str) -> Result<Self> {
         let text = Text::new()?;
-        let family = "Segoe UI Variable Text";
-        let format = |family, size, weight| text.format(family, size, weight, Align::Leading);
-        let load_logo = |size| {
-            shelldata::icons::icon_for_path(exe, size).and_then(|i| {
-                surface
-                    .bitmap(i.width, i.height, &i.to_premultiplied_bgra())
-                    .ok()
-            })
+        let format = |family, size, weight, align| -> Result<IDWriteTextFormat> {
+            let f = text.format(family, size, weight, align)?;
+            // SAFETY: a format this function just made.
+            unsafe { f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)? };
+            Ok(f)
         };
+        let (normal, semi) = (DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+        let logo = shelldata::icons::icon_for_path(exe, 96)
+            .and_then(|i| surface.bitmap(i.width, i.height, &i.to_premultiplied_bgra()).ok());
         Ok(Self {
-            ui: format(family, 14.0, DWRITE_FONT_WEIGHT_NORMAL)?,
-            wrap: {
-                let f = format(family, 14.0, DWRITE_FONT_WEIGHT_NORMAL)?;
-                unsafe { f.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)? };
-                f
-            },
-            strong: format(family, 15.0, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
-            small: format(family, 12.0, DWRITE_FONT_WEIGHT_NORMAL)?,
-            title: format(
-                "Segoe UI Variable Display",
-                32.0,
-                DWRITE_FONT_WEIGHT_SEMI_BOLD,
-            )?,
-            glyph: format("Segoe Fluent Icons", 16.0, DWRITE_FONT_WEIGHT_NORMAL)?,
-            ink: surface.brush(TEXT)?,
-            logo: load_logo(256),
-            logo_small: load_logo(16),
+            body: format(kit::UI_FONT, 14.0, normal, Align::Leading)?,
+            middle: format(kit::UI_FONT, 14.0, normal, Align::Center)?,
+            trailing: format(kit::UI_FONT, 14.0, normal, Align::Trailing)?,
+            small: format(kit::UI_FONT, 12.0, normal, Align::Leading)?,
+            strong: format(kit::UI_FONT, 14.0, semi, Align::Leading)?,
+            title: format(kit::DISPLAY_FONT, 22.0, semi, Align::Leading)?,
+            glyph: format(kit::ICON_FONT, 16.0, normal, Align::Center)?,
+            ink: surface.brush(render::style::color(kit::TEXT))?,
+            logo,
+            wall: None,
+            icons: Vec::new(),
+            motion: RefCell::default(),
+            shown: Cell::new(None),
+            widths: RefCell::default(),
             surface,
-            widths: Default::default(),
-            heights: Default::default(),
             text,
         })
     }
 
-    fn box_(&self, r: D2D_RECT_F, radius: f32, fill: Color, border: Option<Color>) {
-        let shape = D2D1_ROUNDED_RECT {
-            rect: r,
-            radiusX: radius,
-            radiusY: radius,
+    /// The wallpaper was read: the miniature and the samples show it from now on.
+    pub fn set_wallpaper(&mut self, w: &Wallpaper) {
+        let fill = |p: &settings::blur::Picture| -> Result<Fill> {
+            let bitmap = self.surface.bitmap(p.width, p.height, &p.bgra)?;
+            let how = D2D1_BITMAP_BRUSH_PROPERTIES1 {
+                extendModeX: D2D1_EXTEND_MODE_CLAMP,
+                extendModeY: D2D1_EXTEND_MODE_CLAMP,
+                interpolationMode: D2D1_INTERPOLATION_MODE_CUBIC,
+            };
+            // SAFETY: a brush on the surface's own context, from a bitmap of the same context.
+            let brush = unsafe { self.surface.ctx.CreateBitmapBrush(&bitmap, Some(&how), None)? };
+            Ok(Fill { brush, size: (p.width, p.height) })
         };
-        unsafe {
-            self.ink.SetColor(&fill);
-            self.surface.ctx.FillRoundedRectangle(&shape, &self.ink);
-            if let Some(border) = border {
-                self.ink.SetColor(&border);
-                self.surface
-                    .ctx
-                    .DrawRoundedRectangle(&shape, &self.ink, 1.0, None);
+        let first = self.wall.is_none();
+        if let (Ok(sharp), Ok(blurred), Ok(hue)) = (fill(&w.sharp), fill(&w.blurred), fill(&w.hue)) {
+            self.wall = Some(Wall { sharp, blurred, hue });
+            if first {
+                self.motion.borrow_mut().set(Key::Wallpaper, 0.0);
             }
         }
     }
 
-    fn text(&self, value: &str, font: &IDWriteTextFormat, r: D2D_RECT_F, color: Color) {
-        let value: Vec<_> = value.encode_utf16().collect();
+    pub fn set_icons(&mut self, icons: &[shelldata::Image]) {
+        self.icons = icons.iter().filter_map(|i| self.surface.bitmap(i.width, i.height, &i.to_premultiplied_bgra()).ok()).collect();
+    }
+
+    /// Where `key` is in this frame ([`Motion::to`]).
+    fn go(&self, key: Key, target: f32) -> f32 {
+        self.motion.borrow_mut().to(key, target)
+    }
+
+    fn fill(&self, r: Rect, radius: f32, color: Rgba) {
+        if color[3] <= 0.0 {
+            return;
+        }
+        let shape = D2D1_ROUNDED_RECT { rect: d2d(r), radiusX: radius, radiusY: radius };
+        // SAFETY: drawing on the surface's own context, between begin and end.
         unsafe {
-            self.ink.SetColor(&color);
-            self.surface.ctx.DrawText(
-                &value,
-                font,
-                &r,
-                &self.ink,
-                D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                DWRITE_MEASURING_MODE_NATURAL,
-            );
+            self.ink.SetColor(&render::style::color(color));
+            self.surface.ctx.FillRoundedRectangle(&shape, &self.ink);
         }
     }
 
-    /// Width of `value` in the `ui` format (DirectWrite), measured once per label.
+    fn edge(&self, r: Rect, radius: f32, width: f32, color: Rgba) {
+        let shape = D2D1_ROUNDED_RECT { rect: d2d(r.inset(width / 2.0)), radiusX: radius, radiusY: radius };
+        // SAFETY: as `fill`.
+        unsafe {
+            self.ink.SetColor(&render::style::color(color));
+            self.surface.ctx.DrawRoundedRectangle(&shape, &self.ink, width, None);
+        }
+    }
+
+    fn label(&self, value: &str, font: &IDWriteTextFormat, r: Rect, color: Rgba) {
+        let value: Vec<u16> = value.encode_utf16().collect();
+        // SAFETY: as `fill`.
+        unsafe {
+            self.ink.SetColor(&render::style::color(color));
+            self.surface.ctx.DrawText(&value, font, &d2d(r), &self.ink, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+        }
+    }
+
+    fn picture(&self, bitmap: &ID2D1Bitmap1, r: Rect) {
+        // SAFETY: as `fill`.
+        unsafe { self.surface.ctx.DrawBitmap(bitmap, Some(&d2d(r)), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None) };
+    }
+
+    /// Width of `value` in the `body` format, measured once.
     fn width(&self, value: &'static str) -> f32 {
         if let Some(&w) = self.widths.borrow().get(value) {
             return w;
@@ -267,7 +332,7 @@ impl Scene {
         let text: Vec<u16> = value.encode_utf16().collect();
         // SAFETY: a throwaway layout to measure the string.
         let w = unsafe {
-            self.text.factory.CreateTextLayout(&text, &self.ui, 4096.0, 64.0).map_or(0.0, |l| {
+            self.text.factory.CreateTextLayout(&text, &self.body, 4096.0, 64.0).map_or(0.0, |l| {
                 let mut m = DWRITE_TEXT_METRICS::default();
                 let _ = l.GetMetrics(&mut m);
                 m.widthIncludingTrailingWhitespace
@@ -277,274 +342,92 @@ impl Scene {
         w
     }
 
-    /// Height of `value` wrapped at `w` DIPs in the `wrap` format (DirectWrite), cached.
-    fn wrapped_height(&self, value: &'static str, w: f32) -> f32 {
-        let key = (value, w.max(1.0).to_bits());
-        if let Some(&h) = self.heights.borrow().get(&key) {
-            return h;
-        }
-        let text: Vec<u16> = value.encode_utf16().collect();
-        // SAFETY: a throwaway layout to measure the string.
-        let h = unsafe {
-            self.text.factory.CreateTextLayout(&text, &self.wrap, w.max(1.0), 4096.0).map_or(0.0, |l| {
-                let mut m = DWRITE_TEXT_METRICS::default();
-                let _ = l.GetMetrics(&mut m);
-                m.height
-            })
-        };
-        self.heights.borrow_mut().insert(key, h);
-        h
-    }
-
-    /// `m.scroll` kept inside the page as it is laid out in a window `w` by `h` DIPs now, so a
-    /// resize or a reload that shortens the page never leaves it scrolled past its end.
-    pub fn clamp_scroll(&self, m: &Model, w: f32, h: f32) -> f32 {
-        let view = h - TOP - FOOTER;
-        match m.page {
-            Page::Taskbar | Page::Start => {
-                let rows = self.option_rows(m, content_width(w));
-                let content = settings::layout::page_height(rows.iter().map(|s| s.iter().map(|r| r.height)));
-                settings::layout::clamp_scroll(m.scroll, content, view)
-            }
-            page => m.scroll.clamp(0.0, max_scroll(page, h)),
-        }
-    }
-
-    fn icon(&self, name: &str, x: f32, y: f32, color: Color) {
-        self.text(name, &self.glyph, rect(x, y, 24.0, 24.0), color);
-    }
-
-    fn logo(&self, r: D2D_RECT_F, small: bool) {
-        if let Some(logo) = if small { &self.logo_small } else { &self.logo } {
-            unsafe {
-                self.surface.ctx.DrawBitmap(
-                    logo,
-                    Some(&r),
-                    1.0,
-                    D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
-                    None,
-                    None,
-                )
+    /// Draws `content` inside `shape`, at `opacity`.
+    fn within(&self, shape: Rect, radius: f32, opacity: f32, content: impl FnOnce()) {
+        let ctx = &self.surface.ctx;
+        let round = D2D1_ROUNDED_RECT { rect: d2d(shape), radiusX: radius, radiusY: radius };
+        // SAFETY: a layer pushed and popped around `content`, inside BeginDraw; the mask is
+        // released here, after the layer is done with it.
+        unsafe {
+            let mask = self.surface.factory.CreateRoundedRectangleGeometry(&round).and_then(|g| g.cast::<ID2D1Geometry>());
+            let layer = D2D1_LAYER_PARAMETERS1 {
+                contentBounds: d2d(shape),
+                geometricMask: std::mem::ManuallyDrop::new(mask.ok()),
+                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                maskTransform: Matrix3x2::identity(),
+                opacity,
+                layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+                ..Default::default()
             };
+            ctx.PushLayer(&layer, None);
+            content();
+            ctx.PopLayer();
+            drop(std::mem::ManuallyDrop::into_inner(layer.geometricMask));
         }
     }
 
-    fn control(&self, m: &Model, r: D2D_RECT_F, action: Action) {
-        let fill = if m.hovered == Some(action) {
-            HOVER
-        } else {
-            CONTROL
-        };
-        self.box_(
-            r,
-            6.0,
-            fill,
-            Some(if m.focused == Some(action) {
-                ACCENT
-            } else {
-                BORDER
-            }),
-        );
-    }
-
-    fn swatch(&self, x: f32, y: f32, s: Style) {
-        let r = rect(x, y, 32.0, 28.0);
-        let base = match s.material {
-            Material::Windows => rgba(68, 74, 93, 1.0),
-            Material::Acrylic => rgba(94, 112, 153, 0.45 + s.opacity as f32 * 0.005),
-            Material::Transparent => rgba(125, 152, 206, 0.08 + s.opacity as f32 * 0.007),
-            Material::Mica => rgba(58, 67, 95, 1.0),
-            Material::Oled => rgba(0, 0, 0, 1.0),
-        };
-        if s.material == Material::Transparent {
-            self.box_(r, 6.0, rgba(39, 53, 84, 1.0), None);
-            self.box_(
-                rect(x + 8.0, y + 6.0, 16.0, 16.0),
-                3.0,
-                rgba(151, 175, 255, 0.65),
-                None,
-            );
-        }
-        self.box_(r, 6.0, base, Some(BORDER));
-        if matches!(s.material, Material::Acrylic | Material::Mica) {
-            self.box_(
-                rect(x + 5.0, y + 5.0, 22.0, 8.0),
-                3.0,
-                rgba(182, 202, 255, 0.17),
-                None,
-            );
+    fn focus_ring(&self, m: &Model, action: Action, r: Rect, radius: f32) {
+        if m.keyboard && m.focused == Some(action) {
+            self.edge(r, radius, 2.0, white(0.9));
         }
     }
 
-    /// `base`: the opaque fill under the layers when no material is drawn under the window
-    /// ([`settings::backdrop::fill`]).
-    pub fn draw(&self, m: &Model, w: f32, h: f32, base: Option<[f32; 4]>) -> Result<Vec<Hit>> {
-        let side = sidebar(w);
-        let left = side + 28.0;
-        let width = content_width(w);
+    pub fn draw(&self, m: &Model, g: Ground) -> Result<Frame> {
+        self.motion.borrow_mut().begin(g.dt, g.animate);
+        if self.shown.replace(Some(m.page)).is_some_and(|page| page != m.page) {
+            let mut motion = self.motion.borrow_mut();
+            motion.set(Key::Surface, 0.0);
+            motion.set(Key::Scroll, 0.0);
+        }
+        let f = layout::frame(g.w, g.h, self.go(Key::Pane, self.wanted(m, g.w)));
         let mut hits = Vec::new();
         self.surface.begin();
-        if let Some([r, g, b, a]) = base {
+        if let Some([r, g, b, a]) = g.base {
             // SAFETY: between begin and end on the surface's own context.
             unsafe { self.surface.ctx.Clear(Some(&Color { r, g, b, a })) };
         }
-        self.box_(rect(0.0, 0.0, w, h), 0.0, rgba(19, 23, 36, 0.90), None);
-        self.box_(rect(0.0, 0.0, side, h), 0.0, SIDEBAR, None);
-        self.box_(
-            rect(side, 0.0, 1.0, h),
-            0.0,
-            rgba(255, 255, 255, 0.11),
-            None,
-        );
-        self.logo(rect(20.0, 26.0, 34.0, 34.0), false);
-        self.text(
-            "explorust",
-            &self.strong,
-            rect(62.0, 32.0, side - 82.0, 30.0),
-            TEXT,
-        );
+        self.pages(m, f.nav, &mut hits);
+        self.stage(m, f.stage, g.base.is_some());
+        hits.push(Hit { action: Action::Stage, rect: f.stage, clip: f.stage });
+        let scroll = self.pane(m, f.pane, g.base.is_some(), &mut hits);
+        self.surface.end()?;
+        Ok(Frame { hits, moving: self.motion.borrow().moving(), scroll })
+    }
+
+    fn pages(&self, m: &Model, nav: Rect, hits: &mut Vec<Hit>) {
         for (i, page) in Page::ALL.into_iter().enumerate() {
-            let y = 94.0 + i as f32 * 45.0;
-            let r = rect(12.0, y, side - 24.0, 38.0);
+            let r = layout::nav_item(nav, i, Page::ALL.len());
             let action = Action::Page(page);
             let selected = page == m.page;
-            if selected || m.hovered == Some(action) || m.focused == Some(action) {
-                self.box_(
-                    r,
-                    7.0,
-                    if selected {
-                        rgba(145, 169, 255, 0.17)
-                    } else {
-                        CONTROL
-                    },
-                    (m.focused == Some(action)).then_some(ACCENT),
-                );
+            let fill = match (selected, m.hovered == Some(action)) {
+                (true, _) => kit::CURRENT,
+                (false, true) => kit::PANE,
+                _ => [0.0; 4],
+            };
+            self.fill(r, kit::ROW_RADIUS, fill);
+            let color = if selected { kit::TEXT } else { kit::TEXT_SECOND };
+            let icon = Rect::new(r.x + 12.0, r.y + 10.0, 20.0, 20.0);
+            match (page, &self.logo) {
+                (Page::Surface(part), _) => self.label(part_glyph(part), &self.glyph, icon, color),
+                (Page::Explorust, Some(logo)) => self.picture(logo, icon),
+                (Page::Explorust, None) => {}
             }
-            self.icon(
-                page.icon(),
-                25.0,
-                y + 10.0,
-                if selected { ACCENT } else { MUTED },
-            );
-            self.text(
-                page.label(m.fr),
-                &self.small,
-                rect(51.0, y + 11.0, side - 58.0, 24.0),
-                TEXT,
-            );
-            hits.push(Hit {
-                action,
-                rect: r,
-                scrolls: false,
-            });
-        }
-        let title = if m.page == Page::Recovery {
-            tr(
-                m.fr,
-                "Startup & return to Windows",
-                "Démarrage et retour à Windows",
-            )
-        } else {
-            m.page.label(m.fr)
-        };
-        self.text(title, &self.title, rect(left, 28.0, width, 52.0), TEXT);
-        match m.page {
-            Page::Taskbar | Page::Start => self.options_page(m, left, width, h, &mut hits),
-            Page::Appearance => self.appearance(m, left, width, h, &mut hits),
-            Page::Recovery => self.recovery(m, left, width, &mut hits),
-            Page::About => self.about(m, left, width, h),
-        }
-        self.surface.end()?;
-        Ok(hits)
-    }
-
-    fn recovery(&self, m: &Model, x: f32, width: f32, hits: &mut Vec<Hit>) {
-        self.text(
-            tr(
-                m.fr,
-                "explorust starts when you sign in to Windows.",
-                "explorust démarre à votre ouverture de session Windows.",
-            ),
-            &self.ui,
-            rect(x, 77.0, width, 31.0),
-            MUTED,
-        );
-        let actions = [
-            (
-                Action::Fallback,
-                "\u{E777}",
-                tr(
-                    m.fr,
-                    "Return to Windows Explorer for this session",
-                    "Revenir à l’explorateur Windows pour cette session",
-                ),
-                tr(
-                    m.fr,
-                    "explorust returns the next time you sign in.",
-                    "explorust revient à votre prochaine ouverture de session.",
-                ),
-            ),
-            (
-                Action::Uninstall,
-                "\u{E74D}",
-                tr(m.fr, "Uninstall explorust", "Désinstaller explorust"),
-                tr(
-                    m.fr,
-                    "Remove explorust and restore Windows Explorer.",
-                    "Supprimer explorust et rétablir l’explorateur Windows.",
-                ),
-            ),
-        ];
-        for (i, (action, glyph, label, hint)) in actions.into_iter().enumerate() {
-            let y = 120.0 + i as f32 * 87.0;
-            let r = rect(x, y, width, 75.0);
-            self.control(m, r, action);
-            self.icon(glyph, x + 18.0, y + 23.0, ACCENT);
-            self.text(
-                label,
-                &self.strong,
-                rect(x + 48.0, y + 14.0, width - 85.0, 25.0),
-                TEXT,
-            );
-            self.text(
-                hint,
-                &self.ui,
-                rect(x + 48.0, y + 41.0, width - 85.0, 24.0),
-                MUTED,
-            );
-            self.icon("\u{E76C}", r.right - 28.0, y + 25.0, MUTED);
-            hits.push(Hit {
-                action,
-                rect: r,
-                scrolls: false,
-            });
+            self.label(page.label(m.fr), &self.body, Rect::new(r.x + 44.0, r.y, r.w - 52.0, r.h), color);
+            self.focus_ring(m, action, r, kit::ROW_RADIUS);
+            hits.push(Hit { action, rect: r, clip: nav });
         }
     }
 
-    fn about(&self, m: &Model, x: f32, width: f32, h: f32) {
-        let logo_size = 256.0f32.min((h - 165.0).max(32.0));
-        let hero = rect(x, 120.0, width, logo_size + 28.0);
-        self.box_(hero, 10.0, rgba(134, 161, 255, 0.09), Some(BORDER));
-        let logo_x = x + (width - logo_size) * 0.5;
-        self.logo(rect(logo_x, 134.0, logo_size, logo_size), false);
-        let tiny = rect(hero.right - 46.0, hero.bottom - 46.0, 32.0, 32.0);
-        self.box_(tiny, 6.0, CARD, Some(BORDER));
-        self.logo(rect(tiny.left + 8.0, tiny.top + 8.0, 16.0, 16.0), true);
-        self.text(
-            &format!("explorust {}", env!("CARGO_PKG_VERSION")),
-            &self.strong,
-            rect(x, hero.bottom + 16.0, width, 27.0),
-            TEXT,
-        );
-        self.text(
-            tr(
-                m.fr,
-                "A Windows shell written in Rust.",
-                "Un shell Windows écrit en Rust.",
-            ),
-            &self.ui,
-            rect(x, hero.bottom + 44.0, width, 26.0),
-            MUTED,
-        );
+    /// How tall the page of `m` is in a window `w` DIPs wide, always with the slider's room: a
+    /// material picked there must not move the tiles under the pointer.
+    fn wanted(&self, m: &Model, w: f32) -> f32 {
+        let pane = layout::frame(w, 0.0, 0.0).pane;
+        layout::page(pane.w, &self.content(m, Some(1.0))).height
+    }
+
+    /// `m.scroll` kept inside the page as it is laid out in a window `w` by `h` DIPs now.
+    pub fn clamp_scroll(&self, m: &Model, w: f32, h: f32) -> f32 {
+        let pane = layout::frame(w, h, self.wanted(m, w)).pane;
+        layout::clamp_scroll(m.scroll, layout::page(pane.w, &self.content(m, None)).height, pane.h)
     }
 }

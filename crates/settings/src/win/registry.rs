@@ -1,6 +1,5 @@
-//! Reads and writes the Taskbar and Start options where Windows keeps them, then tells the shell
-//! like Windows' Settings does (WM_SETTINGCHANGE "TraySettings"), so the bar and Start apply
-//! them live.
+//! Reads and writes the taskbar's options where Windows keeps them, then tells the shell like
+//! Windows' Settings does (WM_SETTINGCHANGE "TraySettings"), so the bar applies them live.
 
 use settings::options::{self, Store};
 use windows::Win32::Foundation::{LPARAM, WPARAM};
@@ -31,6 +30,11 @@ fn dword(path: &str, name: &str) -> Option<u32> {
     .ok()
     .ok()
     .map(|_| v)
+}
+
+/// Windows' light theme, which the taskbar and the notifications follow.
+pub fn light_theme() -> bool {
+    dword(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "SystemUsesLightTheme").unwrap_or(0) != 0
 }
 
 fn stuck_rects() -> Option<Vec<u8>> {
@@ -97,7 +101,7 @@ pub fn write(store: Store, value: u32) -> std::io::Result<()> {
     }
 }
 
-/// Tells every top-level window, the bar and Start among them, off the UI thread.
+/// Tells every top-level window, the bar among them, off the UI thread.
 pub fn broadcast() {
     let _ = std::thread::Builder::new().name("settings-broadcast".into()).spawn(|| {
         // SAFETY: a broadcast with a static string; hung windows are skipped.
