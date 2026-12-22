@@ -56,7 +56,7 @@ impl Bar {
             last: start,
             x: None,
         });
-        self.effects.push(Effect::CaptureWindow(hwnd));
+        self.push(Effect::CaptureWindow(hwnd));
         self.animate();
         self.paint();
         true
@@ -224,7 +224,7 @@ impl Bar {
             self.side().flyout_mouse(down, x, y, &self.theme);
             let picked = self.side().flyout_mouse(WM_LBUTTONUP, x, y, &self.theme);
             if let Some((sx, _)) = picked {
-                self.effects.push(Effect::Context(
+                self.push(Effect::Context(
                     context::Kind::Explorust,
                     sx,
                     self.window_rect().top,
@@ -249,7 +249,7 @@ impl Bar {
             Step::Close => self.side().close_flyout(),
             Step::Open { room } => self.reopen_flyout(room),
         }
-        self.effects.push(Effect::Capture(false));
+        self.push(Effect::Capture(false));
         self.paint();
     }
 

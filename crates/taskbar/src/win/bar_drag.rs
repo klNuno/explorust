@@ -160,8 +160,8 @@ impl Bar {
             self.move_group(p.from - 1, p.to - 1);
         }
         self.center_drag.offsets.clear();
-        self.effects.push(Effect::Capture(false));
-        self.paint();
+        self.push(Effect::Capture(false));
+        self.paint_all();
         true
     }
 
@@ -170,13 +170,13 @@ impl Bar {
             return false;
         }
         self.pressed = None;
-        self.effects.push(Effect::Capture(false));
+        self.push(Effect::Capture(false));
         self.animate();
         true
     }
 
     pub(super) fn center_rebuilt(&mut self) {
-        let mut groups = self.model.groups();
+        let mut groups = self.visible_groups();
         self.center_drag.arrange(&mut groups, &self.pins);
         if self.center_drag.press.is_some()
             && !self
@@ -193,8 +193,9 @@ impl Bar {
     fn move_group(&mut self, from: usize, to: usize) {
         let mut groups = self.groups.clone();
         reorder::move_item(&mut groups, from, to);
-        let order = groups.iter().map(|g| id(g, &self.pins)).collect();
-        let pins: Vec<usize> = groups.iter().filter_map(|g| g.pin).collect();
+        let order: Vec<GroupId> = groups.iter().map(|g| id(g, &self.pins)).collect();
+        let shown: Vec<usize> = groups.iter().filter_map(|g| g.pin).collect();
+        let pins = reorder::merge(&(0..self.pins.len()).collect::<Vec<_>>(), &shown);
         if !pins.iter().copied().eq(0..self.pins.len()) {
             let sources: Vec<_> = pins.iter().filter_map(|&i| self.pins[i].source).collect();
             if !self.pin_order.save(&sources) {
@@ -212,7 +213,9 @@ impl Bar {
             }).collect();
             log::line("taskbar pin order saved to Favorites");
         }
-        self.center_drag.order = order;
+        for view in &mut self.views {
+            view.center_drag.order = reorder::merge(&view.center_drag.order, &order);
+        }
         self.rebuild();
     }
 

@@ -11,11 +11,11 @@ pub fn french() -> bool {
 
 pub fn track(owner: HWND, x: i32, y: i32, nodes: &[Node], centered: bool) -> u32 {
     actions::activate(owner);
-    ::menu::track_commands(owner, POINT { x, y }, nodes, centered).unwrap_or(0)
+    ::menu::track_commands(POINT { x, y }, nodes, centered).unwrap_or(0)
 }
 
 /// `track` for a menu the keyboard asked for: its access keys show underlined.
 pub fn track_from_keyboard(owner: HWND, x: i32, y: i32, nodes: &[Node], centered: bool) -> u32 {
     actions::activate(owner);
-    ::menu::track_commands_from_keyboard(owner, POINT { x, y }, nodes, centered).unwrap_or(0)
+    ::menu::track_commands_from_keyboard(POINT { x, y }, nodes, centered).unwrap_or(0)
 }

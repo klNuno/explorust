@@ -102,6 +102,14 @@ impl Layout {
         Layout::with_lang(width, clock_text_right, clock_w, icons, chevron, glyphs, 0.0)
     }
 
+    /// The right side of a bar on another monitor, as Windows has it: the clock and the show
+    /// desktop corner, without tray icons, quick settings or input indicator.
+    pub fn clock_only(width: f32, clock_text_right: f32, clock_w: f32) -> Layout {
+        let mut l = Layout::with_lang(width, clock_text_right, clock_w, 0, false, 0, 0.0);
+        l.quick = (l.clock.0, l.clock.0);
+        l
+    }
+
     /// The same with an input indicator `lang` DIPs wide (0: none) left of the quick settings.
     pub fn with_lang(width: f32, clock_text_right: f32, clock_w: f32, icons: usize, chevron: bool, glyphs: usize, lang: f32) -> Layout {
         let lc = (clock_text_right - clock_w).round();
@@ -239,6 +247,8 @@ mod tests {
         let mut muted = Some(Tip::Clock);
         assert_eq!(gate_tip(&mut muted, None), None);
         assert_eq!(muted, None, "leaving the item clears the mute");
+        let mut muted = tip(None, Some(0), false);
+        assert_eq!(gate_tip(&mut muted, Some(Tip::Start)), None, "Start's tip stays off its open menu");
         let mut none = None;
         assert_eq!(gate_tip(&mut none, Some(Tip::Tray(1))), Some(Tip::Tray(1)));
     }
@@ -308,6 +318,16 @@ mod tests {
         // No promoted icon: the indicator is the left end.
         let alone = Layout::with_lang(1280.0, 1261.0, 61.0, 0, false, 2, 44.0);
         assert_eq!(alone.left(), 1086.0);
+    }
+
+    #[test]
+    fn a_secondary_bar_has_the_clock_and_the_corner_only() {
+        let l = Layout::clock_only(1920.0, 1901.0, 60.0);
+        assert_eq!(l.hit(1919.0, 20.0), Some(Hit::ShowDesktop));
+        assert_eq!(l.hit(1850.0, 20.0), Some(Hit::Clock));
+        assert_eq!(l.hit(l.clock.0 - 1.0, 20.0), None);
+        assert_eq!(l.left(), l.clock.0, "the buttons may use everything before it");
+        assert!(l.icons.is_empty() && l.glyphs.is_empty() && l.lang.is_none() && l.chevron.is_none());
     }
 
     #[test]

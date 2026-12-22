@@ -22,7 +22,7 @@ use windows::Win32::Graphics::Gdi::{
     MonitorFromPoint, SetWindowRgn,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::IContextMenu;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -243,6 +243,17 @@ fn work_area(x: i32, y: i32) -> (i32, i32, i32, i32) {
         let r = mi.rcWork;
         (r.left, r.top, r.right, r.bottom)
     }
+}
+
+/// The scale of the monitor a menu opens on, which its owner may not be on.
+fn scale_at(x: i32, y: i32) -> f32 {
+    let (mut dpi, mut dpi_y) = (96, 96);
+    // SAFETY: monitor queries with out values; a failure leaves 96.
+    unsafe {
+        let m = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+        let _ = GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y);
+    }
+    dpi.max(1) as f32 / 96.0
 }
 
 fn round_window(hwnd: HWND, width: i32, height: i32, diameter: i32) {
@@ -806,7 +817,6 @@ pub struct Request<'a> {
     pub key: String,
     pub items: bool,
     pub more: &'static str,
-    pub owner: HWND,
     pub at: POINT,
     pub t0: Instant,
     /// Fills a local menu after the first frame and returns its entries.
@@ -830,9 +840,9 @@ pub(super) fn take_keyboard() -> bool {
 }
 
 /// `track_commands` for a menu the keyboard asked for.
-pub fn track_commands_from_keyboard(owner: HWND, at: POINT, items: &[CommandItem], centered: bool) -> Option<u32> {
+pub fn track_commands_from_keyboard(at: POINT, items: &[CommandItem], centered: bool) -> Option<u32> {
     opened_by_keyboard();
-    track_commands(owner, at, items, centered)
+    track_commands(at, items, centered)
 }
 
 thread_local! {
@@ -860,7 +870,7 @@ fn drain_late() {
 }
 
 /// Opens a menu above a screen position. Returns the chosen command id.
-pub fn track_commands(owner: HWND, at: POINT, items: &[CommandItem], centered: bool) -> Option<u32> {
+pub fn track_commands(at: POINT, items: &[CommandItem], centered: bool) -> Option<u32> {
     if items.is_empty() {
         let _ = take_keyboard();
         return None;
@@ -869,7 +879,7 @@ pub fn track_commands(owner: HWND, at: POINT, items: &[CommandItem], centered: b
     let root = model::command_rows(items, &mut submenus);
     let src = Src::Commands(Rc::new(Commands { root, submenus, centered }));
     let req = Request {
-        src, owner, at, t0: Instant::now(), key: String::new(), items: false, more: "", fill: None,
+        src, at, t0: Instant::now(), key: String::new(), items: false, more: "", fill: None,
     };
     match run(req) {
         Some(Pick::Command(id, _)) => Some(id),
@@ -889,7 +899,7 @@ pub fn run(req: Request) -> Option<Pick> {
         return None;
     }
     drain_late();
-    let Request { src, key, items, more, owner, at, t0, mut fill } = req;
+    let Request { src, key, items, more, at, t0, mut fill } = req;
     // Worker selections are passed as IDs, so only the previous family's static rows apply.
     let lookup = if matches!(src, Src::Worker(_)) { "items" } else { &key };
     let cached = with(|ui| ui.recent.get(lookup)).flatten();
@@ -901,11 +911,7 @@ pub fn run(req: Request) -> Option<Pick> {
         }
     }
     let started = with(|ui| {
-        // SAFETY: DPI of the owner's monitor.
-        ui.scale = unsafe { GetDpiForWindow(owner) } as f32 / 96.0;
-        if ui.scale <= 0.0 {
-            ui.scale = 1.0;
-        }
+        ui.scale = scale_at(at.x, at.y);
         ui.src = Some(src);
         ui.cues = cues;
         ui.key = key.clone();

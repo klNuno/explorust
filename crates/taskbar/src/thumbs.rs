@@ -1,6 +1,8 @@
 //! Taskbar chooser layout in DIPs. Show side-by-side previews when they fit and a scrollable
 //! column of window titles otherwise.
 
+use crate::model::Action;
+
 /// Largest thumbnail box.
 pub const THUMB_MAX_W: f32 = 200.0;
 pub const THUMB_MAX_H: f32 = 120.0;
@@ -215,6 +217,48 @@ pub fn hover_step(open: Option<usize>, want: Option<usize>, slot: Option<usize>,
     }
 }
 
+/// The mouse part of the hover rule, one per bar: a held button and a click that acted keep the
+/// flyout away, so a click never makes it vanish and come back.
+#[derive(Debug, Default)]
+pub struct HoverGate {
+    /// A mouse button is down over the bar (a press, a tray press, a drag).
+    held: bool,
+    /// The button whose click acted, until the pointer leaves it.
+    quiet: Option<usize>,
+}
+
+impl HoverGate {
+    /// The buttons held as a mouse message's wParam gives them (`MK_*`).
+    pub fn buttons(&mut self, wparam: usize) {
+        const LEFT_RIGHT_MIDDLE: usize = 0x1 | 0x2 | 0x10;
+        self.held = wparam & LEFT_RIGHT_MIDDLE != 0;
+    }
+
+    /// A click on `slot` did `action` (None: nothing). The chooser is a flyout asked for.
+    pub fn clicked(&mut self, slot: usize, action: Option<Action>) {
+        self.quiet = action.filter(|a| *a != Action::ChooseWindow).map(|_| slot);
+    }
+
+    /// `slot`'s menu opened: its flyout does not come back once the menu closes over it.
+    pub fn menu(&mut self, slot: usize) {
+        self.quiet = Some(slot);
+    }
+
+    /// `hover_step` for the pointer over `over`, whose button has windows to show or not.
+    pub fn step(&mut self, open: Option<usize>, want: Option<usize>, over: Option<usize>, windows: bool, menu_up: bool) -> HoverStep {
+        if over != self.quiet {
+            self.quiet = None;
+        }
+        let slot = over.filter(|_| windows && (self.quiet.is_none() || open == over));
+        hover_step(open, want, slot, menu_up || self.held)
+    }
+
+    /// The button whose flyout opens when the hover delay of `want` ends.
+    pub fn due(&self, want: Option<usize>, hover: Option<usize>, menu_up: bool) -> Option<usize> {
+        want.filter(|_| want == hover && want != self.quiet && !menu_up && !self.held)
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Release {
     Activate(usize),
@@ -295,6 +339,70 @@ mod tests {
         assert_eq!(hover_step(None, Some(8), Some(8), true), HoverStep::Disarm);
         assert_eq!(hover_step(Some(8), None, Some(8), true), HoverStep::Close);
         assert_eq!(hover_step(Some(8), None, Some(7), true), HoverStep::Close);
+    }
+
+    const LEFT: usize = 0x1;
+    const RIGHT: usize = 0x2;
+    const MIDDLE: usize = 0x10;
+
+    /// The press closed the flyout; the move that follows with the button still down must not
+    /// arm it again before the release.
+    #[test]
+    fn a_held_button_never_arms_nor_opens_a_flyout() {
+        for held in [LEFT, RIGHT, MIDDLE] {
+            let mut gate = HoverGate::default();
+            assert_eq!(gate.step(None, None, Some(3), true, false), HoverStep::Arm(3));
+            gate.buttons(held);
+            assert_eq!(gate.due(Some(3), Some(3), false), None, "the delay ends under the press");
+            assert_eq!(gate.step(None, None, Some(3), true, false), HoverStep::Disarm);
+            assert_eq!(gate.step(None, Some(4), Some(4), true, false), HoverStep::Disarm);
+            assert_eq!(gate.step(Some(3), None, Some(4), true, false), HoverStep::Close, "a drag past an open flyout");
+            gate.buttons(0);
+            assert_eq!(gate.step(None, None, Some(3), true, false), HoverStep::Arm(3), "nothing was clicked");
+            assert_eq!(gate.due(Some(3), Some(3), false), Some(3));
+        }
+    }
+
+    #[test]
+    fn a_click_that_acted_keeps_its_button_quiet_until_the_pointer_leaves() {
+        for action in [Action::Activate(1), Action::Minimize(1), Action::Launch] {
+            let mut gate = HoverGate::default();
+            gate.buttons(LEFT);
+            gate.buttons(0);
+            gate.clicked(3, Some(action));
+            assert_eq!(gate.step(None, None, Some(3), true, false), HoverStep::Disarm);
+            assert_eq!(gate.due(Some(3), Some(3), false), None);
+            assert_eq!(gate.step(None, None, Some(4), true, false), HoverStep::Arm(4), "another button at once");
+            assert_eq!(gate.step(None, Some(4), Some(3), true, false), HoverStep::Arm(3), "back on it");
+
+            gate.clicked(3, Some(action));
+            assert_eq!(gate.step(None, None, None, false, false), HoverStep::Disarm);
+            assert_eq!(gate.step(None, None, Some(3), true, false), HoverStep::Arm(3), "left the bar");
+        }
+    }
+
+    /// A launched pin gets its first window with the pointer still on it.
+    #[test]
+    fn a_launched_pin_stays_quiet_once_its_window_comes() {
+        let mut gate = HoverGate::default();
+        gate.clicked(2, Some(Action::Launch));
+        assert_eq!(gate.step(None, None, Some(2), false, false), HoverStep::Disarm);
+        assert_eq!(gate.step(None, None, Some(2), true, false), HoverStep::Disarm);
+    }
+
+    #[test]
+    fn a_click_that_opens_the_chooser_keeps_its_flyout() {
+        let mut gate = HoverGate::default();
+        gate.clicked(3, Some(Action::Activate(1)));
+        gate.buttons(LEFT);
+        gate.buttons(0);
+        gate.clicked(3, Some(Action::ChooseWindow));
+        assert_eq!(gate.step(Some(3), None, Some(3), true, false), HoverStep::Stay);
+        assert_eq!(gate.step(Some(3), None, Some(4), true, false), HoverStep::Switch(4));
+        gate.menu(4);
+        assert_eq!(gate.step(None, None, Some(4), true, false), HoverStep::Disarm, "its menu closed over it");
+        gate.clicked(4, None);
+        assert_eq!(gate.step(None, None, Some(4), true, false), HoverStep::Arm(4), "a click that did nothing");
     }
 
     #[test]

@@ -46,16 +46,42 @@ pub fn holds_bar(hwnd: HWND) -> bool {
     if hwnd.is_invalid() {
         return false;
     }
-    let class = class_name(hwnd);
-    // Only a CoreWindow needs its process name, read through a process handle.
-    let exe = if class == "Windows.UI.Core.CoreWindow" {
-        let pid = pid_of(hwnd);
-        let path = (pid != 0).then(|| shelldata::items::process_path(pid)).flatten().unwrap_or_default();
-        path.rsplit(['\\', '/']).next().unwrap_or("").to_string()
-    } else {
-        String::new()
-    };
+    let (class, exe) = surface(hwnd);
     crate::surfaces::holds_bar(&class, &exe)
+}
+
+/// True for explorust's own Start menu.
+pub fn is_start(hwnd: HWND) -> bool {
+    class_name(hwnd) == crate::surfaces::START_CLASS
+}
+
+/// True for Windows' quick settings.
+pub fn is_quick(hwnd: HWND) -> bool {
+    class_name(hwnd) == "ControlCenterWindow"
+}
+
+/// True for the frame of a UWP app.
+pub fn is_uwp(hwnd: HWND) -> bool {
+    class_name(hwnd) == "ApplicationFrameWindow"
+}
+
+/// True for the notification center's window.
+pub fn is_center(hwnd: HWND) -> bool {
+    let (class, exe) = surface(hwnd);
+    crate::surfaces::is_center(&class, &exe)
+}
+
+/// The class of a window and, for a CoreWindow only, the name of its image: that one is read
+/// through a process handle.
+fn surface(hwnd: HWND) -> (String, String) {
+    let class = class_name(hwnd);
+    if class != "Windows.UI.Core.CoreWindow" {
+        return (class, String::new());
+    }
+    let pid = pid_of(hwnd);
+    let path = (pid != 0).then(|| shelldata::items::process_path(pid)).flatten().unwrap_or_default();
+    let exe = path.rsplit(['\\', '/']).next().unwrap_or("").to_string();
+    (class, exe)
 }
 
 pub fn is_internal(hwnd: HWND) -> bool {

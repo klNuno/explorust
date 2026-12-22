@@ -17,6 +17,11 @@ pub fn holds_bar(class: &str, exe: &str) -> bool {
     }
 }
 
+/// True for the notification center's window, of `class` and from the image named `exe`.
+pub fn is_center(class: &str, exe: &str) -> bool {
+    class == "Windows.UI.Core.CoreWindow" && ["ShellExperienceHost.exe", "ShellHost.exe"].iter().any(|h| h.eq_ignore_ascii_case(exe))
+}
+
 /// The shell surface that holds the bar: the current foreground when it is one. `current` is
 /// None while the foreground reads null; only then does the window a foreground event named
 /// count (quick settings can take the foreground before GetForegroundWindow reports it). A late
@@ -39,9 +44,42 @@ pub fn reveal(autohide: bool, shown: bool, holds: bool, fullscreen: bool, refres
     !fullscreen || !refresh()
 }
 
+/// The window that comes back in front when a panel closes: the one before it when it is still
+/// shown, else the first shown one of `top` (front to back), else the desktop.
+pub fn back_to<H: Copy>(before: H, top: impl IntoIterator<Item = H>, desktop: H, shown: impl Fn(H) -> bool) -> Option<H> {
+    std::iter::once(before).chain(top).chain(std::iter::once(desktop)).find(|&h| shown(h))
+}
+
+/// Whether the window that takes the place of a panel in front got there without the user: Windows
+/// gives the front to the last UWP window when the notification center closes. `closed`: by Escape
+/// or the clock. Else a click on that window comes while the panel still shows, and a click in the
+/// panel opens an app.
+pub fn handed_over(uwp: bool, closed: bool, panel_shown: bool, clicked_in_panel: bool) -> bool {
+    uwp && (closed || !panel_shown && !clicked_in_panel)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_windows_own_pick_is_taken_back() {
+        assert!(handed_over(true, true, true, true), "Escape, with the pointer anywhere");
+        assert!(handed_over(true, false, false, false), "a click on an empty place");
+        assert!(!handed_over(true, false, true, false), "a click on the UWP window");
+        assert!(!handed_over(true, false, false, true), "a click on a notification");
+        assert!(!handed_over(false, true, false, false), "a window Windows did not pick");
+    }
+
+    #[test]
+    fn a_closed_panel_gives_the_front_back() {
+        let shown = |live: &'static [u32]| move |h: u32| live.contains(&h);
+        assert_eq!(back_to(5, [3, 4], 9, shown(&[3, 4, 5, 9])), Some(5), "the window before the panel");
+        assert_eq!(back_to(5, [3, 4], 9, shown(&[4, 9])), Some(4), "closed or minimized meanwhile: the top one");
+        assert_eq!(back_to(9, [3], 9, shown(&[3, 9])), Some(9), "the desktop was in front");
+        assert_eq!(back_to(0, [], 9, shown(&[9])), Some(9));
+        assert_eq!(back_to(0, [], 9, shown(&[])), None);
+    }
 
     #[test]
     fn start_over_a_fullscreen_app_reads_the_current_foreground() {
@@ -76,6 +114,15 @@ mod tests {
         assert!(holds_bar("Windows.UI.Core.CoreWindow", "shellhost.exe"));
         assert!(holds_bar("Windows.UI.Core.CoreWindow", "SearchHost.exe"));
         assert!(holds_bar("Windows.UI.Core.CoreWindow", "StartMenuExperienceHost.exe"));
+    }
+
+    #[test]
+    fn only_the_notification_center_is_taken_for_it() {
+        assert!(is_center("Windows.UI.Core.CoreWindow", "ShellExperienceHost.exe"));
+        assert!(is_center("Windows.UI.Core.CoreWindow", "shellhost.exe"));
+        assert!(!is_center(START_CLASS, "explorust.exe"), "Start opened right after a click on the clock was moved");
+        assert!(!is_center("ControlCenterWindow", "ShellHost.exe"), "quick settings");
+        assert!(!is_center("Windows.UI.Core.CoreWindow", "SearchHost.exe"));
     }
 
     #[test]

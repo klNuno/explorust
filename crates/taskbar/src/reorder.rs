@@ -11,6 +11,15 @@ pub fn move_item<T>(items: &mut [T], from: usize, to: usize) {
     }
 }
 
+/// `all` with the items of `some` in their new order, in the places those items had; what `all`
+/// did not hold goes last. A bar that shows only some buttons moves those alone.
+pub fn merge<T: Clone + PartialEq>(all: &[T], some: &[T]) -> Vec<T> {
+    let mut next = some.iter().filter(|x| all.contains(x));
+    let mut out: Vec<T> = all.iter().map(|x| if some.contains(x) { next.next().unwrap_or(x) } else { x }.clone()).collect();
+    out.extend(some.iter().filter(|x| !all.contains(x)).cloned());
+    out
+}
+
 pub fn shifted_slot(index: usize, from: usize, to: usize) -> usize {
     if index == from {
         to
@@ -22,7 +31,6 @@ pub fn shifted_slot(index: usize, from: usize, to: usize) -> usize {
         index
     }
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -47,5 +55,13 @@ mod tests {
             (0..4).map(|i| shifted_slot(i, 0, 2)).collect::<Vec<_>>(),
             [2, 0, 1, 3]
         );
+    }
+
+    #[test]
+    fn a_partial_order_moves_its_own_items_and_keeps_the_others_in_place() {
+        assert_eq!(merge(&[0, 1, 2, 3, 4], &[4, 1]), [0, 4, 2, 3, 1], "pins hidden on that bar stay");
+        assert_eq!(merge(&[0, 1, 2], &[2, 0, 1]), [2, 0, 1]);
+        assert_eq!(merge(&["a", "b"], &["c", "b", "a"]), ["b", "a", "c"]);
+        assert_eq!(merge(&[0, 1, 2], &[]), [0, 1, 2]);
     }
 }

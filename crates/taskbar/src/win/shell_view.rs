@@ -1,4 +1,5 @@
-//! Asks Windows to show or dismiss one of its shell views (the input switcher flyout) as
+//! Asks Windows to show or dismiss one of its shell views (the input switcher flyout, the
+//! notification center) as
 //! explorer's taskbar does: through `WindowsUdk.UI.Shell.ShellViewCoordinator`. The view's own
 //! server draws it (for the input switcher, the input switch control `input_switch` hosts in this
 //! process), so the flyout is Windows' own, with its light dismiss and its keyboard handling.
@@ -21,7 +22,9 @@ const IID_COORDINATOR: GUID = GUID::from_u128(0xBC6FD3A4_3561_5629_ABDD_170AB289
 const IID_SHOW_OPTIONS: GUID = GUID::from_u128(0x8F3C6994_B3E4_52A3_975C_AF266B6C6D8A);
 const IID_DISMISS_OPTIONS: GUID = GUID::from_u128(0x8C6C499B_9932_5F96_AF9C_9E1920C2BD7D);
 
-/// `WindowsUdk.UI.Shell.ShellView` values.
+/// `WindowsUdk.UI.Shell.ShellView` values. The notification center's comes from
+/// `CActionCenterExperienceManager::RuntimeClassInitialize` in twinui.pcshell.dll.
+pub const NOTIFICATION_CENTER: i32 = 0;
 pub const INPUT_SWITCHER: i32 = 8;
 /// `Visibility` when the view is not shown.
 const HIDDEN: i32 = 1;
