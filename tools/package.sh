@@ -20,6 +20,7 @@ python3 -I crates/notify/package/make-msix.py target/package/msix --shell
 "${EXPLORUST_MAKEAPPX:-tools/g1-makeappx.sh}" target/package/msix target/package/unsigned.msix
 python3 -I tools/authenticode-sign.py sign-msix target/package/unsigned.msix "$pay/explorust-shell.msix"
 python3 -I tools/authenticode-sign.py sign "$pay"/*.exe "$pay"/*.dll
+python3 -I tools/third-party-licenses.py "$pay/THIRD-PARTY-LICENSES.txt"
 # The installer embeds the payload at compile time; a changed file reruns its build script.
 EXPLORUST_PAYLOAD="$PWD/$pay" build --jobs 3 -p setup
 cp "$t/explorust-setup.exe" dist/explorust-setup.exe
