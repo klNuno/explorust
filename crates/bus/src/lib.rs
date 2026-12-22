@@ -255,10 +255,11 @@ pub fn class_of(owner: Owner) -> String {
 #[cfg(target_os = "windows")]
 mod win {
     use super::*;
-    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, WPARAM};
+    use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
     use windows::Win32::UI::WindowsAndMessaging::{
-        ChangeWindowMessageFilterEx, FindWindowExW, HWND_MESSAGE, MSGFLT_ALLOW, PostMessageW, SMTO_ABORTIFHUNG,
-        SMTO_BLOCK, SendMessageTimeoutW,
+        ChangeWindowMessageFilterEx, FindWindowExW, GetForegroundWindow, GetPropW, GetWindowThreadProcessId, HWND_MESSAGE, IsIconic,
+        IsWindowVisible, MSGFLT_ALLOW, PostMessageW, SMTO_ABORTIFHUNG, SMTO_BLOCK, SendMessageTimeoutW, SetPropW,
     };
     use windows::core::HSTRING;
 
@@ -316,8 +317,8 @@ mod win {
     }
 
     /// The mandatory integrity level of a process token (its label's last sub-authority).
-    fn integrity(process: windows::Win32::Foundation::HANDLE) -> Option<u32> {
-        use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    fn integrity(process: HANDLE) -> Option<u32> {
+        use windows::Win32::Foundation::CloseHandle;
         use windows::Win32::Security::{
             GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenIntegrityLevel,
         };
@@ -346,7 +347,6 @@ mod win {
     pub fn above_me(h: HWND) -> bool {
         use windows::Win32::Foundation::CloseHandle;
         use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
-        use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
         let mut pid = 0u32;
         // SAFETY: plain queries; the process handle is closed.
         unsafe {
@@ -362,6 +362,55 @@ mod win {
                 _ => true,
             }
         }
+    }
+
+    /// The window in front now, to give the foreground back to when `popup` closes. When another
+    /// popup of the shell is in front, the window that one came over: once closed it stays, cloaked,
+    /// and would take the keys.
+    pub fn behind(popup: HWND) -> HWND {
+        const BEHIND: windows::core::PCWSTR = windows::core::w!("explorust.behind");
+        // SAFETY: queries, and a property of the caller's own window that holds a number.
+        unsafe {
+            let front = GetForegroundWindow();
+            let inherited = HWND(GetPropW(front, BEHIND).0);
+            let window = if inherited.is_invalid() { front } else { inherited };
+            let _ = SetPropW(popup, BEHIND, Some(HANDLE(window.0)));
+            window
+        }
+    }
+
+    /// `window` when the user can see it, else the desktop: what takes the foreground after a popup.
+    pub fn or_desktop(window: HWND) -> HWND {
+        let mut cloaked = 0u32;
+        // SAFETY: queries on a window that may be gone (then they fail), into a sized local.
+        let seen = unsafe {
+            let _ = DwmGetWindowAttribute(window, DWMWA_CLOAKED, (&raw mut cloaked).cast(), 4);
+            IsWindowVisible(window).as_bool() && !IsIconic(window).as_bool() && cloaked == 0
+        };
+        if seen { window } else { desktop() }
+    }
+
+    /// The desktop's window, where the foreground goes when no other window can take it. Not
+    /// `GetShellWindow`: that is a hidden window of the UWP host while explorust is the shell, or
+    /// the black desktop of `ShellAppRuntime.exe`, of the same class, when Windows hosts the apps.
+    pub fn desktop() -> HWND {
+        let mut any = HWND::default();
+        let mut after = None;
+        // SAFETY: lookups by class name and a query of the owner; a window that goes ends the walk.
+        unsafe {
+            while let Ok(h) = FindWindowExW(None, after, windows::core::w!("Progman"), None) {
+                let mut pid = 0;
+                GetWindowThreadProcessId(h, Some(&mut pid));
+                if pid == std::process::id() {
+                    return h;
+                }
+                if any.is_invalid() {
+                    any = h;
+                }
+                after = Some(h);
+            }
+        }
+        any
     }
 
     /// Decodes a `MSG_COMMAND` message: `(command, argument)`.
