@@ -12,6 +12,11 @@
 pub const MSG_COMMAND: u32 = 0x8000 + 0x100;
 /// Windows updated the persistent Taskband pins.
 pub const MSG_TASKBAR_PINS_CHANGED: u32 = 0x8000 + 0x101;
+/// To the window that has the keys (`Command::LendKeys`): one of them went down, see `LentKey`.
+pub const MSG_LENT_KEY: u32 = 0x8000 + 0x103;
+/// To the same window, behind its last key: it has them no more. Those typed since are held back
+/// until it answers with `Command::HoldKeys` 0.
+pub const MSG_LENT_END: u32 = 0x8000 + 0x104;
 #[cfg(windows)]
 pub mod taskbar_pin;
 
@@ -96,6 +101,14 @@ pub enum Command {
     /// by explorust-keys.exe, whose UI access gets the keys past UIPI over an elevated foreground
     /// window, where the shell's own SendInput is dropped.
     WinA = 33,
+    /// Hold the keys the user types back (lParam 1), then send them on (0), while the foreground
+    /// goes from one window to another. Answered by the hook, which ends it by itself after a
+    /// second.
+    HoldKeys = 34,
+    /// Give the keys the user types to a window that does not have the foreground (lParam = its
+    /// HWND), or stop (0): the emoji panel is driven from the keyboard while the app it types in
+    /// stays in front. Answered by the hook with `MSG_LENT_KEY`.
+    LendKeys = 35,
 }
 
 impl Command {
@@ -135,6 +148,8 @@ impl Command {
             31 => TaskbarNthRecent,
             32 => SwitcherAltUp,
             33 => WinA,
+            34 => HoldKeys,
+            35 => LendKeys,
             _ => return None,
         })
     }
@@ -146,12 +161,13 @@ impl Command {
             StartToggle | Search => Owner::Start,
             TaskView | SwitcherNext | SwitcherCommit | SwitcherCancel | SwitcherMove | SwitcherClose | SwitcherAltUp
             | DesktopNew | DesktopSwitch | DesktopClose | SnapLayouts => Owner::Switcher,
-            NotificationCenter | QuickSettings | ClipboardHistory | EmojiPanel => Owner::Notify,
+            NotificationCenter | QuickSettings => Owner::Notify,
+            ClipboardHistory | EmojiPanel => Owner::Panels,
             WinX | TaskbarNth | TaskbarNthNew | TaskbarNthRecent | TaskbarFocus | TrayFocus => Owner::Taskbar,
             FilesOpen => Owner::Files,
             ShowDesktop | DesktopMinimize | DesktopRestore => Owner::Desktop,
             ShellAction => Owner::Shell,
-            Activate | Minimize | Restore | WinA => Owner::Keys,
+            Activate | Minimize | Restore | WinA | HoldKeys | LendKeys => Owner::Keys,
             // Sent to each owner with `post_to`.
             Shutdown => Owner::Taskbar,
         }
@@ -166,6 +182,8 @@ pub enum Owner {
     Switcher,
     Notify,
     Files,
+    /// The clipboard history and the emoji panel.
+    Panels,
     /// explorust's own command window, which runs the shell actions.
     Shell,
     /// The keyboard hook host (explorust-keys.exe, or explorust when the hook runs in-process).
@@ -174,8 +192,8 @@ pub enum Owner {
 
 impl Owner {
     /// The parts (the shell's own window is not one).
-    pub const ALL: [Owner; 6] =
-        [Owner::Taskbar, Owner::Desktop, Owner::Start, Owner::Switcher, Owner::Notify, Owner::Files];
+    pub const ALL: [Owner; 7] =
+        [Owner::Taskbar, Owner::Desktop, Owner::Start, Owner::Switcher, Owner::Notify, Owner::Files, Owner::Panels];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -185,9 +203,39 @@ impl Owner {
             Owner::Switcher => "switcher",
             Owner::Notify => "notify",
             Owner::Files => "files",
+            Owner::Panels => "panels",
             Owner::Shell => "shell",
             Owner::Keys => "keys",
         }
+    }
+}
+
+/// A key that went down, as `MSG_LENT_KEY` carries it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LentKey {
+    pub vk: u16,
+    /// Its scan code; the UTF-16 unit of a character a program typed (`VK_PACKET`).
+    pub scan: u16,
+    /// An arrow key rather than its double on the keypad, the right one of two.
+    pub extended: bool,
+    /// It was down already.
+    pub repeat: bool,
+    pub shift: bool,
+    pub ctrl: bool,
+    pub alt: bool,
+}
+
+impl LentKey {
+    /// The message's wParam and lParam.
+    pub fn pack(self) -> (usize, isize) {
+        let flags = [self.extended, self.repeat, self.shift, self.ctrl, self.alt];
+        let bits = flags.iter().enumerate().fold(0, |bits, (i, on)| bits | isize::from(*on) << (16 + i));
+        (self.vk.into(), self.scan as isize | bits)
+    }
+
+    pub fn unpack(wparam: usize, lparam: isize) -> Self {
+        let flag = |i: u32| lparam >> (16 + i) & 1 == 1;
+        Self { vk: wparam as u16, scan: lparam as u16, extended: flag(0), repeat: flag(1), shift: flag(2), ctrl: flag(3), alt: flag(4) }
     }
 }
 
@@ -451,12 +499,12 @@ mod tests {
 
     #[test]
     fn every_command_round_trips() {
-        for v in 1..=33 {
+        for v in 1..=35 {
             let c = Command::from_u32(v).unwrap();
             assert_eq!(c as u32, v);
         }
         assert!(Command::from_u32(0).is_none());
-        assert!(Command::from_u32(34).is_none());
+        assert!(Command::from_u32(36).is_none());
         assert_eq!(Command::DesktopMinimize.owner(), Owner::Desktop);
         assert_eq!(Command::DesktopRestore.owner(), Owner::Desktop);
         assert_eq!(Command::TaskbarNthNew.owner(), Owner::Taskbar);
@@ -466,7 +514,23 @@ mod tests {
         assert_eq!(Command::Minimize.owner(), Owner::Keys);
         assert_eq!(Command::Restore.owner(), Owner::Keys);
         assert_eq!(Command::WinA.owner(), Owner::Keys);
+        assert_eq!(Command::HoldKeys.owner(), Owner::Keys);
+        assert_eq!(Command::LendKeys.owner(), Owner::Keys);
         assert_eq!(class_of(Owner::Keys), "explorust.keys");
+        assert_eq!(Command::ClipboardHistory.owner(), Owner::Panels);
+        assert_eq!(Command::EmojiPanel.owner(), Owner::Panels);
+        assert_eq!(Command::NotificationCenter.owner(), Owner::Notify);
+    }
+
+    #[test]
+    fn a_lent_key_arrives_as_it_was_pressed() {
+        let plain = LentKey { vk: 0x27, scan: 0x4D, ..Default::default() };
+        let unit = LentKey { vk: 0xE7, scan: 0xDE00, ..Default::default() };
+        let all = LentKey { extended: true, repeat: true, shift: true, ctrl: true, alt: true, ..plain };
+        for key in [plain, unit, all, LentKey { repeat: true, ..plain }, LentKey { alt: true, ..plain }] {
+            let (wparam, lparam) = key.pack();
+            assert_eq!(LentKey::unpack(wparam, lparam), key);
+        }
     }
 
     #[test]

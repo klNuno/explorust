@@ -149,8 +149,8 @@ unsafe extern "system" fn cmd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
     }
 }
 
-/// Win+N, Win+V and Win+.: Windows' own panels, asked for through the immersive shell on a
-/// thread of their own (a cross-process call to the shell must never stall the UI thread).
+/// Win+N: Windows' own panel, asked for through the immersive shell on a thread of its own
+/// (a cross-process call to the shell must never stall the UI thread).
 fn panel(cmd: bus::Command, arg: isize) {
     let _ = std::thread::Builder::new().name("notify-panel".into()).spawn(move || {
         use windows::Win32::System::Com::COINIT_MULTITHREADED;
@@ -168,11 +168,6 @@ fn panel(cmd: bus::Command, arg: isize) {
                 std::thread::sleep(std::time::Duration::from_millis(300));
                 twinui::toggle_notification_center()
             }).map(|v| format!("visible {v}")),
-            bus::Command::ClipboardHistory => twinui::show_clipboard_history().map(|_| "shown".into()),
-            bus::Command::EmojiPanel => {
-                let kind = if arg > 0 { arg as u32 } else { twinui::HOTKEY_EMOJI };
-                twinui::shell_hotkey(kind).map(|_| format!("hotkey {kind} sent"))
-            }
             _ => Ok("not handled".into()),
         };
         let ms = t0.elapsed().as_secs_f64() * 1000.0;

@@ -1,0 +1,229 @@
+–	0	en dash	tiret demi-cadratin	
+—	0	em dash	tiret cadratin	
+•	0	bullet	puce	dot point
+·	0	middle dot	point médian	interpunct middot milieu
+…	0	ellipsis	points de suspension	dots omission ellipse
+‘	0	left apostrophe	apostrophe gauche	quote single smart guillemet simple typographique
+’	0	right apostrophe	apostrophe droite	quote single smart guillemet simple typographique
+“	0	left quotation mark	guillemet droit gauche	double quote smart guillemets doubles
+”	0	right quotation mark	guillemet droit droit	double quote smart guillemets typographiques
+«	0	left guillemet	guillemet gauche	angle brackets carets chevron quote anti lambda citation crochet oblique crochets
+»	0	right guillemet	guillemet droit	angle brackets carets chevron quote anti lambda citation crochet oblique crochets
+‹	0	single left-pointing angle quotation mark		
+›	0	single right-pointing angle quotation mark		
+„	0	low right quotation mark	guillemet droit bas	double quote smart guillemets typographiques
+¡	0	inverted exclamation mark	point d’exclamation inversé	bang
+¿	0	inverted question mark	point d’interrogation inversé	
+§	0	section	section	paragraph part silcrow paragraphe partie symbole
+¶	0	paragraph mark	marque de paragraphe	alinea paraph pilcrow paraphe pied mouche
+†	0	dagger sign	obèle	obelisk obelus dague
+‡	0	double dagger sign	double obèle	obelisk obelus dague
+°	0	degree	degré	hour proof heure preuve
+©	0	copyright	symbole copyright	c droits d auteur propriete intellectuelle
+®	0	registered	marque déposée	r commerciale
+™	0	trade mark	marque commerciale déposée	tm trademark
+№	0	numero sign		
+ª	0	feminine ordinal indicator		
+º	0	masculine ordinal indicator		
+′	0	prime	prime	
+″	0	double prime	double prime	
+€	0	euro	euro	currency eur devise
+£	0	pound	livre	currency egp gbp devise
+$	0	dollar	dollar	money peso usd argent
+¥	0	yen	yen	cny currency jpy yuan devise
+¢	0	cent	cent	
+₿	0	bitcoin	bitcoin	btc
+₹	0	indian rupee	roupie indienne	currency devise
+₽	0	ruble	rouble	currency devise
+₩	0	won	won	kpw krw
+₺	0	Turkish Lira	livre turque	
+₴	0	Ukrainian Hryvnia	hryvnia ukrainienne	
+₫	0	Vietnamese Dong	dông vietnamien	
+₪	0	Israeli New Shekel	nouveau shekel israélien	
+←	0	left-pointing arrow	flèche vers la gauche	
+↑	0	up-pointing arrow	flèche vers le haut	
+→	0	right-pointing arrow	flèche vers la droite	
+↓	0	down-pointing arrow	flèche vers le bas	
+↔	0	left-right arrow	flèche gauche droite	
+↕	0	up-down arrow	flèche haut bas	dans les deux sens
+↖	0	up-left arrow	flèche haut gauche	direction intercardinal northwest nord ouest sens
+↗	0	up-right arrow	flèche haut droite	direction intercardinal northeast nord est sens
+↘	0	down-right arrow	flèche bas droite	direction intercardinal southeast sens sud est
+↙	0	down-left arrow	flèche bas gauche	direction intercardinal southwest sens sud ouest
+⇐	0	leftwards double arrow	flèche double vers la gauche	
+⇒	0	rightwards double arrow	flèche double vers la droite	
+⇔	0	left right double arrow	flèche double vers la gauche et la droite	
+↩	0	right arrow curving left	flèche courbe gauche	
+↪	0	left arrow curving right	flèche courbe droite	
+↵	0	downwards arrow corner leftwards	flèche vers le bas avec coin vers la gauche	
+↻	0	clockwise open circle arrow	flèche circulaire ouverte sens horaire	
++	0	plus sign	signe plus	add ajouter
+−	0	minus sign	signe moins	subtract soustraire
+×	0	multiplication sign	signe de multiplication	multiply times fois multiplier
+÷	0	division sign	signe de division	divide obelus diviser
+=	0	equal	égal	equals est
+≠	0	not equal	non égal	inequality inequation inegalite
+≈	0	almost equal	presque égal	approximate approximation environ
+≡	0	identical to	identique à	exact triple
+±	0	plus-minus	plus-moins	
+≤	0	less-than or equal	inférieur ou égal	equals inequality est inegalite a
+≥	0	greater-than or equal	supérieur ou égal	equals inequality est inegalite
+<	0	less-than	inférieur à	open tag chevron ouvrant
+>	0	greater-than	supérieur à	close tag chevron fermant
+∞	0	infinity sign	symbole de l’infini	
+√	0	square root	racine carrée	radical radix surd base nombre sourd
+∑	0	n-ary summation	sommation de la famille	mathematics mathematiques
+∏	0	n-ary product	produit de la famille	logic logique aire
+∫	0	integral	intégrale	calculus
+∂	0	partial differential	dérivée partielle	
+∆	0	increment	incrément	triangle
+∇	0	nabla	nabla	triangle
+∈	0	element of	appartient à	contains membership set appartenance contient de ensemble
+∉	0	not an element	n’appartient pas	
+∋	0	contains as member	contient comme élément	
+∩	0	intersection	intersection	set ensemble
+∪	0	union	union	collection set ensemble
+⊂	0	subset of	sous-ensemble de	set
+⊃	0	superset	sur-ensemble de	mathematics operator set mathematiques
+⊆	0	subset equal	sous-ensemble égal à	
+⊇	0	superset equal	sur-ensemble égal à	equality mathematics egalite mathematiques
+∅	0	empty set	ensemble vide	mathematics operator mathematiques
+∀	0	for all	pour tout	any given universal universel
+∃	0	there exists	il existe	
+¬	0	negation	négation	not non
+∧	0	logical and	et logique	ac atque wedge
+∨	0	logical or		
+∝	0	proportional	proportionnel	proportionality proportionnalite
+∠	0	angle	angle	acute aigu
+⊥	0	up tack	taquet vers le haut	eet falsum
+∥	0	parallel	parallèle	
+%	0	percent	pourcent	cent per pour
+‰	0	per mille	pour mille	mil permil permille par
+½	0	vulgar fraction one half		
+⅓	0	vulgar fraction one third		
+⅔	0	vulgar fraction two thirds		
+¼	0	vulgar fraction one quarter		
+¾	0	vulgar fraction three quarters		
+⅛	0	vulgar fraction one eighth		
+⁰	0	superscript zero		
+¹	0	superscript one	exposant un	
+²	0	superscript two	exposant deux	squared au carre
+³	0	superscript three	exposant trois	cubed au cube
+⁴	0	superscript four		
+⁵	0	superscript five		
+⁶	0	superscript six		
+⁷	0	superscript seven		
+⁸	0	superscript eight		
+⁹	0	superscript nine		
+ⁿ	0	superscript latin small letter n		
+₀	0	subscript zero		
+₁	0	subscript one		
+₂	0	subscript two		
+₃	0	subscript three		
+₄	0	subscript four		
+₅	0	subscript five		
+₆	0	subscript six		
+₇	0	subscript seven		
+₈	0	subscript eight		
+₉	0	subscript nine		
+α	0	greek small letter alpha		
+β	0	greek small letter beta		
+γ	0	greek small letter gamma		
+δ	0	greek small letter delta		
+ε	0	greek small letter epsilon		
+ζ	0	greek small letter zeta		
+η	0	greek small letter eta		
+θ	0	greek small letter theta		
+ι	0	greek small letter iota		
+κ	0	greek small letter kappa		
+λ	0	greek small letter lamda		
+μ	0	greek small letter mu		
+ν	0	greek small letter nu		
+ξ	0	greek small letter xi		
+ο	0	greek small letter omicron		
+π	0	greek small letter pi		
+ρ	0	greek small letter rho		
+σ	0	greek small letter sigma		
+τ	0	greek small letter tau		
+υ	0	greek small letter upsilon		
+φ	0	greek small letter phi		
+χ	0	greek small letter chi		
+ψ	0	greek small letter psi		
+ω	0	greek small letter omega		
+Γ	0	greek capital letter gamma		
+Δ	0	greek capital letter delta		
+Θ	0	greek capital letter theta		
+Λ	0	greek capital letter lamda		
+Ξ	0	greek capital letter xi		
+Π	0	greek capital letter pi		
+Σ	0	greek capital letter sigma		
+Φ	0	greek capital letter phi		
+Ψ	0	greek capital letter psi		
+Ω	0	greek capital letter omega		
+À	0	latin capital letter a with grave		
+Â	0	latin capital letter a with circumflex		
+Æ	0	latin capital letter ae		
+Ç	0	latin capital letter c with cedilla		
+É	0	latin capital letter e with acute		
+È	0	latin capital letter e with grave		
+Ê	0	latin capital letter e with circumflex		
+Ë	0	latin capital letter e with diaeresis		
+Î	0	latin capital letter i with circumflex		
+Ï	0	latin capital letter i with diaeresis		
+Ô	0	latin capital letter o with circumflex		
+Œ	0	latin capital ligature oe		
+Ù	0	latin capital letter u with grave		
+Û	0	latin capital letter u with circumflex		
+Ü	0	latin capital letter u with diaeresis		
+Ÿ	0	latin capital letter y with diaeresis		
+à	0	latin small letter a with grave		
+â	0	latin small letter a with circumflex		
+æ	0	latin small letter ae		
+ç	0	latin small letter c with cedilla		
+é	0	latin small letter e with acute		
+è	0	latin small letter e with grave		
+ê	0	latin small letter e with circumflex		
+ë	0	latin small letter e with diaeresis		
+î	0	latin small letter i with circumflex		
+ï	0	latin small letter i with diaeresis		
+ô	0	latin small letter o with circumflex		
+œ	0	latin small ligature oe		
+ù	0	latin small letter u with grave		
+û	0	latin small letter u with circumflex		
+ü	0	latin small letter u with diaeresis		
+ÿ	0	latin small letter y with diaeresis		
+ñ	0	latin small letter n with tilde		
+ß	0	latin small letter sharp s		
+ø	0	latin small letter o with stroke		
+å	0	latin small letter a with ring above		
+Å	0	latin capital letter a with ring above		
+Ø	0	latin capital letter o with stroke		
+Ñ	0	latin capital letter n with tilde		
+■	0	filled square	carré plein	
+□	0	hollow square	carré creux	
+▪	0	black small square	petit carré noir	geometric forme geometrique geometrie
+▫	0	white small square	petit carré blanc	geometric forme geometrique geometrie
+▲	0	filled up-pointing triangle	triangle plein vers le haut	arrow fleche
+△	0	hollow up-pointing triangle	triangle creux pointant vers le haut	
+▶	0	play button	bouton lecture	arrow right triangle droite fleche lire
+▷	0	hollow right-pointing triangle	triangle creux pointant vers la droite	
+▼	0	filled down-pointing triangle	triangle plein vers le bas	arrow fleche
+▽	0	hollow down-pointing triangle	triangle creux pointant vers le bas	
+◀	0	reverse button	bouton retour	arrow left triangle fleche gauche
+◁	0	hollow left-pointing triangle	triangle creux pointant vers la gauche	
+◆	0	filled diamond	losange plein	
+◇	0	hollow diamond	losange creux	
+○	0	hollow circle	cercle vide	ring anneau
+●	0	filled circle	cercle plein	
+◎	0	concentric circles	cercles concentriques	circle double target
+★	0	black star		
+☆	0	white star		
+♠	0	spade suit	pique	card game carte couleur jeu
+♣	0	club suit	trèfle cartes	card clubs game a jouer couleur jeu noir
+♥	0	heart suit	cœur cartes	card emotion game hearts a jouer couleur jeu rouge
+♦	0	diamond suit	carreau	card game carreaux carte couleur jeu
+♪	0	eighth note	croche	music musique
+♫	0	beamed eighth notes		
+✓	0	check mark	coche	
+✗	0	ballot x	croix	
+✦	0	black four pointed star	étoile à quatre branches	

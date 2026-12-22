@@ -1494,6 +1494,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "panels"
+version = "0.1.0"
+dependencies = [
+ "bus",
+ "logfile",
+ "render",
+ "windows",
+ "windows-core",
+ "windows-future",
+ "windows-numerics",
+]
+
+[[package]]
 name = "parking_lot"
 version = "0.12.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1921,6 +1934,7 @@ dependencies = [
  "keys",
  "logfile",
  "notify",
+ "panels",
  "render",
  "start",
  "switcher",

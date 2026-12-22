@@ -64,7 +64,7 @@ pub fn stop() {
 
 fn in_process() {
     match keys::spawn(log::line) {
-        Ok(()) => log::line("hotkeys armed in-process"),
+        Ok(_) => log::line("hotkeys armed in-process"),
         Err(e) => log::line(&format!("hotkeys: {e}")),
     }
 }
