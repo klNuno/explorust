@@ -22,6 +22,9 @@ const VERDICT_LIMIT: Duration = Duration::from_secs(
     launch_timing::NATIVE_BUDGET.as_secs()
         + launch_timing::IMMERSIVE_BUDGET.as_secs()
         + launch_timing::VERDICT_BUDGET.as_secs()
+        // A shell started again with Windows' app host after its own failed.
+        + launch_timing::NATIVE_BUDGET.as_secs()
+        + launch_timing::RUNTIME_BUDGET.as_secs()
         + 30,
 );
 pub fn launch_from_setup() -> Result<(), String> {
@@ -386,8 +389,8 @@ fn wait_for_verdict(exe: &Path, supervisor: &Child, rollback: &Event) -> Result<
             && taskbar::explorer_window().is_none()
         {
             log::line(&match started {
-                launch_timing::Started::WaitingForNetwork => format!(
-                    "switch: explorust pid {pid} owns an answering taskbar; its UWP host waits for the network, the build stays unverified"
+                launch_timing::Started::Unverified => format!(
+                    "switch: explorust pid {pid} owns an answering taskbar; its UWP host waits for the network or Windows' replaced it, the build stays unverified"
                 ),
                 _ => format!("switch: explorust pid {pid} passed the build verdict and owns an answering taskbar"),
             });

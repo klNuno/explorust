@@ -78,8 +78,23 @@ pub enum HostStatus {
     /// The PDBs could not be fetched because the network is not up: the shell window is
     /// registered and pumped, the controller waits, and the host keeps trying in the background.
     SymbolsPending(String),
-    Failed(String),
+    Failed {
+        error: String,
+        /// Nothing of twinui ran in this process yet: once the host thread has ended, the embedder
+        /// can go on without it.
+        untouched: bool,
+    },
 }
+
+/// Asks a host that reported `SymbolsPending` to give its shell window back and end. The fetch
+/// goes on in the background, so the next start has its symbols.
+#[cfg(target_os = "windows")]
+pub fn release_waiting_host() {
+    RELEASED.store(true, std::sync::atomic::Ordering::Release);
+}
+
+#[cfg(target_os = "windows")]
+static RELEASED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 #[cfg(target_os = "windows")]
 #[derive(Default)]
@@ -104,7 +119,8 @@ impl HostReadiness {
     fn failed(&mut self, phase: &'static str, error: impl std::fmt::Display) {
         hlog!("phase={phase} result=failed error={error}");
         if let Some(sender) = self.ready.take() {
-            let _ = sender.send(HostStatus::Failed(format!("{phase}: {error}")));
+            let untouched = matches!(phase, "host-com" | "host-symbols");
+            let _ = sender.send(HostStatus::Failed { error: format!("{phase}: {error}"), untouched });
         }
     }
 
@@ -120,7 +136,10 @@ impl HostReadiness {
 impl Drop for HostReadiness {
     fn drop(&mut self) {
         if let Some(sender) = self.ready.take() {
-            let _ = sender.send(HostStatus::Failed("UWP shell host exited before ready".into()));
+            let _ = sender.send(HostStatus::Failed {
+                error: "UWP shell host exited before ready".into(),
+                untouched: false,
+            });
         }
     }
 }
@@ -384,6 +403,8 @@ enum SymbolWait {
     Failed(String),
     /// WM_QUIT or the parent process ended.
     Stopped,
+    /// The embedder goes on without this host (`release_waiting_host`).
+    Released,
 }
 
 /// explorust: keeps the shell window's queue pumped while a worker fetches the PDBs once the
@@ -421,6 +442,9 @@ fn wait_for_symbols(window: windows::Win32::Foundation::HWND, parent: Option<&Pa
             if parent.is_some_and(ParentHandle::exited) {
                 break SymbolWait::Stopped;
             }
+            if RELEASED.load(Ordering::Acquire) {
+                break SymbolWait::Released;
+            }
             match receiver.try_recv() {
                 Ok(Ok(())) => break SymbolWait::Fetched,
                 Ok(Err(error)) => break SymbolWait::Failed(error),
@@ -436,7 +460,7 @@ fn wait_for_symbols(window: windows::Win32::Foundation::HWND, parent: Option<&Pa
             DispatchMessageW(&message);
         }
     };
-    stop.store(true, Ordering::Relaxed);
+    stop.store(!matches!(outcome, SymbolWait::Released), Ordering::Relaxed);
     // SAFETY: the timer was set on this thread's window above.
     let _ = unsafe { KillTimer(Some(window), TIMER) };
     outcome
@@ -505,6 +529,11 @@ fn run_host_with_parent(
                     readiness.failed("host-symbols", error);
                     unsafe { CoUninitialize() };
                     return ExitCode::FAILURE;
+                }
+                SymbolWait::Released => {
+                    hlog!("phase=host-symbols result=released; the fetch goes on in the background");
+                    unsafe { CoUninitialize() };
+                    return ExitCode::SUCCESS;
                 }
                 SymbolWait::Stopped => {
                     hlog!("phase=host-symbols result=stopped before the network came back");

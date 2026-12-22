@@ -1,6 +1,7 @@
 //! Session, setup and recovery routines shared with the standalone switch command.
 
 pub mod account;
+pub mod app_host;
 mod apps;
 pub mod desktop_recovery;
 mod folders;

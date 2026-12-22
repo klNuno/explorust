@@ -2,6 +2,7 @@
 //! watchdog asks explorust's; the fallback and the uninstall wait for explorer's before they say
 //! Windows is back.
 
+use crate::app_host::WINDOWS_HOST;
 use crate::policy::{ANSWER_WITHIN, Probe};
 use crate::proc::Child;
 use std::path::Path;
@@ -125,8 +126,39 @@ pub fn any() -> bool {
     !trays().is_empty()
 }
 
+/// Which process holds the desktop: the owner of its window, or of a taskbar while there is none.
+/// Windows' app host registers that window for the explorust that started it, whose taskbar tells.
 pub fn desktop_owner() -> Option<u32> {
-    desktop_window_owner().or_else(|| trays().first().map(|&(_, pid)| pid))
+    let window = desktop_window_owner();
+    owner_of(window, window.is_some_and(is_app_runtime), || trays().first().map(|&(_, pid)| pid))
+}
+
+fn owner_of(window: Option<u32>, runtime: bool, tray: impl FnOnce() -> Option<u32>) -> Option<u32> {
+    match window {
+        Some(pid) if !runtime => Some(pid),
+        _ => tray().or(window),
+    }
+}
+
+/// Whether `pid` is Windows' `ShellAppRuntime.exe`.
+fn is_app_runtime(pid: u32) -> bool {
+    use windows::Win32::UI::Shell::FOLDERID_System;
+    let Some(host) = crate::install::known(&FOLDERID_System).map(|dir| dir.join(WINDOWS_HOST)) else { return false };
+    image_path(pid).is_some_and(|path| path.eq_ignore_ascii_case(&host.to_string_lossy()))
+}
+
+/// Waits for a `ShellAppRuntime.exe` that is ending with its explorust to give the desktop window
+/// back: an Explorer started before that opens a folder instead of the desktop. False when it
+/// still holds it after `limit`.
+pub fn wait_app_runtime_gone(limit: Duration) -> bool {
+    let started = Instant::now();
+    while desktop_window_owner().is_some_and(is_app_runtime) {
+        if started.elapsed() >= limit {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    true
 }
 
 /// True while Explorer runs a file operation the switch or the uninstall must wait for
@@ -242,5 +274,21 @@ pub fn wait_explorer(child: &Child, limit: Duration) -> Start {
             return Start::Timeout;
         }
         std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::owner_of;
+
+    #[test]
+    fn windows_app_host_holds_the_desktop_for_the_shell_whose_taskbar_shows() {
+        let tray = || Some(20);
+        assert_eq!(owner_of(Some(10), false, tray), Some(10));
+        assert_eq!(owner_of(Some(10), true, tray), Some(20));
+        assert_eq!(owner_of(None, false, tray), Some(20));
+        // Left alone while it ends: the desktop is still taken.
+        assert_eq!(owner_of(Some(10), true, || None), Some(10));
+        assert_eq!(owner_of(None, false, || None), None);
     }
 }
