@@ -163,6 +163,8 @@ struct Pending {
     core: Option<Window>,
     last_error: String,
     slow_reported: bool,
+    /// What the app's windows were when only a change of them could still help.
+    parked: Option<AppWindows>,
 }
 
 impl Pending {
@@ -174,6 +176,7 @@ impl Pending {
             core: None,
             last_error: String::new(),
             slow_reported: false,
+            parked: None,
         }
     }
 
@@ -201,6 +204,45 @@ struct CoreWindow {
     window: Window,
     app_id: String,
     parent: Option<usize>,
+}
+
+/// Several frames share the app's identity, by which the private uncloak finds its view.
+const AMBIGUOUS_VIEW: &str = "cannot uncloak an ambiguous application view";
+/// Nothing says which of the app's views belongs to the frame.
+const AMBIGUOUS_CORE: &str = "waiting for an unambiguous CoreWindow";
+
+/// The frames and views of one app, each view with its parent.
+#[derive(PartialEq, Eq)]
+struct AppWindows {
+    frames: Vec<Window>,
+    cores: Vec<(Window, Option<usize>)>,
+}
+
+impl AppWindows {
+    fn of(app_id: &str, frames: &[(Window, String)], cores: &[CoreWindow]) -> Self {
+        let mut frames: Vec<_> = frames
+            .iter()
+            .filter(|(_, id)| id == app_id)
+            .map(|(window, _)| *window)
+            .collect();
+        let mut cores: Vec<_> = cores
+            .iter()
+            .filter(|core| core.app_id == app_id)
+            .map(|core| (core.window, core.parent))
+            .collect();
+        // Windows are enumerated in z order, which says nothing here.
+        frames.sort_unstable_by_key(|window| window.hwnd);
+        cores.sort_unstable_by_key(|(window, _)| window.hwnd);
+        Self { frames, cores }
+    }
+
+    /// Whether an attempt that ended on `error` ends the same way until these windows change. The
+    /// text input app keeps four cloaked frames of one identity for the whole session, and an app
+    /// that ended can leave a frame without a view.
+    fn settle(&self, error: &str) -> bool {
+        self.frames.len() > 1 && error == AMBIGUOUS_VIEW
+            || (self.frames.len() > 1 || self.cores.is_empty()) && error == AMBIGUOUS_CORE
+    }
 }
 
 trait Presentation {
@@ -378,6 +420,12 @@ impl AutoPresent {
                 .pending
                 .entry(*frame)
                 .or_insert_with(|| Pending::new(now));
+            if let Some(parked) = &pending.parked {
+                if *parked == AppWindows::of(app_id, frames, cores) {
+                    continue;
+                }
+                *pending = Pending::new(now);
+            }
             if now < pending.next_attempt {
                 continue;
             }
@@ -400,7 +448,7 @@ impl AutoPresent {
                             &self.preexisting_cores,
                         )
                     })
-                    .ok_or_else(|| "waiting for an unambiguous CoreWindow".to_string())?;
+                    .ok_or_else(|| AMBIGUOUS_CORE.to_string())?;
                 if pending.core != Some(core) {
                     pending.core = Some(core);
                     pending.stable_since = None;
@@ -437,15 +485,24 @@ impl AutoPresent {
                 self.complete.insert((*frame, core));
                 self.pending.remove(frame);
             } else {
-                if !pending.slow_reported
-                    && now.duration_since(pending.started) >= Duration::from_secs(15)
-                {
-                    hlog!(
-                        "phase=auto-present app={app_id:?} frame={:#x} result=slow after_ms=15000 last_error={}; retrying every 5 s",
-                        frame.hwnd,
-                        pending.last_error
-                    );
-                    pending.slow_reported = true;
+                if now.duration_since(pending.started) >= Duration::from_secs(15) {
+                    let windows = AppWindows::of(app_id, frames, cores);
+                    if windows.settle(&pending.last_error) {
+                        pending.parked = Some(windows);
+                    }
+                    if !pending.slow_reported {
+                        let next = if pending.parked.is_some() {
+                            "left alone until its windows change"
+                        } else {
+                            "retrying every 5 s"
+                        };
+                        hlog!(
+                            "phase=auto-present app={app_id:?} frame={:#x} result=slow after_ms=15000 last_error={}; {next}",
+                            frame.hwnd,
+                            pending.last_error
+                        );
+                        pending.slow_reported = true;
+                    }
                 }
                 pending.retry(now);
             }
@@ -562,7 +619,7 @@ impl Presentation for NativePresentation {
             // The verified private lookup is by AUMID. Do not uncloak another
             // view when multiple frames share that identity.
             if !allow_uncloak {
-                return Err("cannot uncloak an ambiguous application view".into());
+                return Err(AMBIGUOUS_VIEW.into());
             }
             uncloak(app_id).map_err(|e| format!("uncloak: {e}"))?;
         }
@@ -730,9 +787,12 @@ mod recovery_tests {
         client: usize,
         result: Result<bool, String>,
         attempts: Vec<Window>,
+        /// Calls to `wrapper`, each a scan of this process's memory in the real one.
+        scans: usize,
     }
     impl Presentation for FakePresentation {
         fn wrapper(&mut self, _: Window) -> Result<Wrapper, String> {
+            self.scans += 1;
             Ok(Wrapper {
                 interface: 0,
                 client: self.client,
@@ -773,6 +833,7 @@ mod recovery_tests {
             client: 0,
             result: Ok(false),
             attempts: Vec::new(),
+            scans: 0,
         }
     }
     fn tick(
@@ -1005,5 +1066,99 @@ mod recovery_tests {
             &mut platform,
         );
         assert!(host.complete.contains(&(window(1), window(3))));
+    }
+
+    /// Windows' text input app keeps several cloaked frames at all times; which one a view belongs
+    /// to stays unknown, so nothing is ever presented.
+    fn text_input() -> (Vec<(Window, String)>, Vec<CoreWindow>) {
+        let frames = (1..=4).map(|hwnd| (window(hwnd), "app".to_string())).collect();
+        (frames, (11..=14).map(|hwnd| core(hwnd, None)).collect())
+    }
+
+    fn run(
+        host: &mut AutoPresent,
+        start: Instant,
+        seconds: std::ops::RangeInclusive<u64>,
+        frames: &[(Window, String)],
+        cores: &[CoreWindow],
+        platform: &mut FakePresentation,
+    ) {
+        for quarter in seconds.start() * 4..=seconds.end() * 4 {
+            host.reconcile(start + Duration::from_millis(quarter * 250), frames, cores, platform);
+        }
+    }
+
+    #[test]
+    fn views_that_stay_ambiguous_are_left_alone_after_the_slow_deadline() {
+        let now = Instant::now();
+        let (frames, cores) = text_input();
+        let mut host = host();
+        let mut platform = platform();
+        run(&mut host, now, 0..=20, &frames, &cores, &mut platform);
+        let settled = platform.scans;
+        run(&mut host, now, 21..=3600, &frames, &cores, &mut platform);
+        assert_eq!(platform.scans, settled);
+    }
+
+    #[test]
+    fn a_frame_left_without_a_view_is_left_alone_until_the_app_comes_back() {
+        let now = Instant::now();
+        let frames = [(window(1), "app".to_string())];
+        let mut host = host();
+        let mut platform = platform();
+        run(&mut host, now, 0..=20, &frames, &[], &mut platform);
+        let settled = platform.scans;
+        run(&mut host, now, 21..=3600, &frames, &[], &mut platform);
+        assert_eq!(platform.scans, settled);
+        platform.client = 2;
+        platform.result = Ok(true);
+        run(&mut host, now, 3601..=3603, &frames, &[core(2, Some(1))], &mut platform);
+        assert!(host.complete.contains(&(window(1), window(2))));
+    }
+
+    #[test]
+    fn a_parked_view_is_tried_again_once_its_windows_change() {
+        let now = Instant::now();
+        let (frames, mut cores) = text_input();
+        let mut host = host();
+        let mut platform = platform();
+        run(&mut host, now, 0..=60, &frames, &cores, &mut platform);
+        cores[0].parent = Some(1);
+        platform.client = 11;
+        platform.result = Ok(true);
+        run(&mut host, now, 61..=63, &frames, &cores, &mut platform);
+        assert!(host.complete.contains(&(window(1), window(11))));
+    }
+
+    #[test]
+    fn a_parked_view_ignores_the_windows_of_other_apps() {
+        let now = Instant::now();
+        let (mut frames, mut cores) = text_input();
+        let mut host = host();
+        let mut platform = platform();
+        run(&mut host, now, 0..=20, &frames, &cores, &mut platform);
+        frames.push((window(5), "other".into()));
+        host.complete.insert((window(5), window(15)));
+        cores.push(CoreWindow { app_id: "other".into(), ..core(15, Some(5)) });
+        let settled = platform.scans;
+        run(&mut host, now, 21..=60, &frames, &cores, &mut platform);
+        assert_eq!(platform.scans, settled);
+    }
+
+    #[test]
+    fn the_last_frame_of_an_app_is_uncloaked_after_the_others_close() {
+        let now = Instant::now();
+        let mut frames = vec![(window(1), "app".to_string()), (window(3), "app".to_string())];
+        let cores = [core(2, Some(1)), core(4, Some(3))];
+        let mut host = host();
+        host.complete.insert((window(1), window(2)));
+        let mut platform = platform();
+        platform.client = 4;
+        platform.result = Err(AMBIGUOUS_VIEW.into());
+        run(&mut host, now, 0..=60, &frames, &cores, &mut platform);
+        frames.remove(0);
+        platform.result = Ok(true);
+        run(&mut host, now, 61..=63, &frames, &cores[1..], &mut platform);
+        assert!(host.complete.contains(&(window(3), window(4))));
     }
 }

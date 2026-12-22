@@ -1,7 +1,10 @@
 //! The logon loop: start explorust, wait for its ready signal, watch it, and at the first problem
-//! start explorer.exe for the rest of the session and tell the user once (`notice`). Also falls
-//! back on the hotkey, on Shift held at logon or when explorust.exe is missing, without a word.
+//! start explorer.exe for the rest of the session and tell the user once (`notice`). A failure of
+//! explorust's own app host first gets one more start with Windows' (`app_host`), without a word.
+//! Also falls back on the hotkey, on Shift held at logon or when explorust.exe is missing, without
+//! a word.
 
+use crate::app_host::{self, AppHost, Stage};
 use crate::notice::{self, Notice};
 use crate::launch_timing::{self, HostOutcome, Settle};
 use crate::policy::{AtLogon, MAX_STREAK, PROBE, Watchdog, at_logon};
@@ -20,6 +23,9 @@ enum End {
     HandoffAborted,
     /// Something went wrong: explorer takes over and the user is told.
     Problem(String),
+    /// explorust stopped at `stage` with `code`, or had to be stopped there (`None`): Windows'
+    /// app host may cure it, else it is a problem.
+    Stopped { stage: Stage, code: Option<u32>, why: String },
     /// Asked for (hotkey, `--fallback`, `--restore`, a clean exit): explorer, no message.
     Fallback(String),
     /// explorust exited with code 5 (`explorust --reload`).
@@ -61,6 +67,8 @@ pub fn run(adopt: Option<(u32, Option<String>)>, mut rollback: Option<Event>, ex
     let mut adopted = None;
     let mut startup = SessionStartup::default();
     let mut graphics_restarted_at = None;
+    let mut host = AppHost::default();
+    let mut host_problem = None;
     if let Some((pid, name)) = adopt {
         log::line(&format!("guard adopts explorust pid {pid}: its guard ended"));
         match Child::open(pid) {
@@ -103,12 +111,14 @@ pub fn run(adopt: Option<(u32, Option<String>)>, mut rollback: Option<Event>, ex
             Some((child, None)) => watch(&child, &fallback, TaskbarWatch::new()),
             None => {
                 attempt += 1;
-                run_once(&exe, attempt, self_test, &build, &fallback, &mut startup, rollback.take())
+                run_once(&exe, attempt, host, self_test, &build, &fallback, &mut startup, rollback.take())
             }
         };
         let why = match end {
             End::HandoffAborted => return 1,
             End::Reload => {
+                host = app_host::after_restart(host, true);
+                host_problem = None;
                 swap_next(&exe);
                 continue;
             }
@@ -122,12 +132,22 @@ pub fn run(adopt: Option<(u32, Option<String>)>, mut rollback: Option<Event>, ex
                 let recovery = launch_timing::NATIVE_BUDGET + launch_timing::IMMERSIVE_BUDGET;
                 if graphics_restarted_at.is_none_or(|then| now.duration_since(then) >= recovery) {
                     graphics_restarted_at = Some(now);
+                    host = app_host::after_restart(host, false);
                     log::line("graphics device lost: restarting explorust");
                     continue;
                 }
                 "graphics device lost again during shell recovery".into()
             }
-            End::Problem(why) => why,
+            End::Stopped { stage, code, why } if app_host::try_windows_host(host, stage, code) => {
+                log::line(&format!("{why}: starting explorust again with Windows' {}", app_host::WINDOWS_HOST));
+                host = AppHost::Windows;
+                host_problem = Some(why);
+                continue;
+            }
+            End::Problem(why) | End::Stopped { why, .. } => match host_problem.take() {
+                Some(first) => format!("{why} (with Windows' app host, after: {first})"),
+                None => why,
+            },
         };
         let _ = fallback.signal();
         if live {
@@ -172,6 +192,8 @@ struct PhaseEvents {
     verified: Event,
     /// The shell holds the session while its UWP host waits for the network.
     pending: Event,
+    /// The shell goes on with Windows' app host.
+    runtime: Event,
 }
 
 impl PhaseEvents {
@@ -182,11 +204,13 @@ impl PhaseEvents {
             immersive: Event::named(&launch_timing::immersive_event(name))?,
             verified: Event::named(name)?,
             pending: Event::named(&launch_timing::pending_event(name))?,
+            runtime: Event::named(&launch_timing::app_runtime_event(name))?,
         })
     }
 }
 
-fn run_once(exe: &Path, attempt: u32, self_test: bool, build: &str, fallback: &Event, startup: &mut SessionStartup, rollback: Option<Event>) -> End {
+#[allow(clippy::too_many_arguments)]
+fn run_once(exe: &Path, attempt: u32, host: AppHost, self_test: bool, build: &str, fallback: &Event, startup: &mut SessionStartup, rollback: Option<Event>) -> End {
     let name = format!(r"Local\explorust-ready-{}-{attempt}", std::process::id());
     let phases = match PhaseEvents::open(&name) {
         Ok(phases) => phases,
@@ -209,7 +233,12 @@ fn run_once(exe: &Path, attempt: u32, self_test: bool, build: &str, fallback: &E
     if self_test {
         args.push_str(" --self-test");
     }
+    if host == AppHost::Windows {
+        args.push(' ');
+        args.push_str(app_host::WINDOWS_HOST_FLAG);
+    }
     let _ = std::fs::remove_file(problem_file());
+    app_runtime_gone();
     if rollback.is_some_and(|event| {
         event.signalled() || Event::is_signalled(CANCEL_FOR_RESTORE) || taskbar::explorer_window().is_some()
     }) {
@@ -230,7 +259,7 @@ fn run_once(exe: &Path, attempt: u32, self_test: bool, build: &str, fallback: &E
             child.kill();
             End::Fallback("hotkey or --fallback during readiness negotiation".into())
         }
-        Some(1) => ended(&child, Some("readiness negotiation")),
+        Some(1) => ended(&child, Stage::Native, Some("readiness negotiation")),
         Some(2) => supervise(&child, fallback, &phases, self_test, build, exe, startup),
         Some(_) => {
             log::line("explorust ready (legacy protocol)");
@@ -246,7 +275,8 @@ fn run_once(exe: &Path, attempt: u32, self_test: bool, build: &str, fallback: &E
 }
 
 fn supervise(child: &Child, fallback: &Event, phases: &PhaseEvents, self_test: bool, build: &str, exe: &Path, startup: &mut SessionStartup) -> End {
-    if let Err(end) = wait_phase(child, fallback, &phases.native, "native desktop", launch_timing::NATIVE_BUDGET, None) {
+    let native = (Stage::Native, "native desktop");
+    if let Err(end) = wait_phase(child, fallback, &phases.native, native, launch_timing::NATIVE_BUDGET, None) {
         return end;
     }
     log::line("explorust native desktop ready");
@@ -256,17 +286,32 @@ fn supervise(child: &Child, fallback: &Event, phases: &PhaseEvents, self_test: b
     // and still never sends a verdict.
     let host = "immersive host";
     let budget = launch_timing::IMMERSIVE_BUDGET;
-    let outcome = match wait_first(child, fallback, &[&phases.pending, &phases.immersive], host, budget, Some(&mut taskbar)) {
+    let first = [&phases.pending, &phases.runtime, &phases.immersive];
+    let outcome = match wait_first(child, fallback, &first, (Stage::OwnHost, host), budget, Some(&mut taskbar)) {
         Ok(Some(0)) => HostOutcome::SymbolsPendingNetwork,
+        Ok(Some(1)) => HostOutcome::AppRuntime,
         Ok(Some(_)) => HostOutcome::Immersive,
         Ok(None) => HostOutcome::NotReady,
         Err(end) => return end,
     };
     match launch_timing::settle(outcome, self_test) {
         Settle::Problem => {
-            let _ = fallback.signal();
             child.kill();
-            End::Problem(format!("explorust {host} was not ready after {} s", budget.as_secs()))
+            let why = format!("explorust {host} was not ready after {} s", budget.as_secs());
+            End::Stopped { stage: Stage::OwnHost, code: None, why }
+        }
+        Settle::AwaitAppRuntime => {
+            log::line(&format!("explorust leaves its own app host out and starts Windows' {}", app_host::WINDOWS_HOST));
+            let shown = (Stage::WindowsHost, "app shown by Windows' host");
+            if let Err(end) = wait_phase(child, fallback, &phases.verified, shown, launch_timing::RUNTIME_BUDGET, Some(&mut taskbar)) {
+                return end;
+            }
+            log::line(&format!(
+                "app host: Windows' {}, an app was shown; windows {build} stays unverified, explorust's own host is tried again at the next start",
+                app_host::WINDOWS_HOST
+            ));
+            folders::handler(true);
+            watch(child, fallback, taskbar)
         }
         Settle::Unverified => {
             log::line(&format!(
@@ -279,10 +324,12 @@ fn supervise(child: &Child, fallback: &Event, phases: &PhaseEvents, self_test: b
         Settle::AwaitVerdict { record_good } => {
             log::line(&format!("explorust {host} ready"));
             let verdict = "build verdict";
-            if let Err(end) = wait_phase(child, fallback, &phases.verified, verdict, launch_timing::VERDICT_BUDGET, Some(&mut taskbar)) {
+            let step = (Stage::OwnHost, verdict);
+            if let Err(end) = wait_phase(child, fallback, &phases.verified, step, launch_timing::VERDICT_BUDGET, Some(&mut taskbar)) {
                 return end;
             }
             log::line(&format!("explorust {verdict} ready"));
+            log::line("app host: explorust's own");
             record_ready(record_good, build);
             watch(child, fallback, taskbar)
         }
@@ -296,20 +343,21 @@ fn record_ready(record_good: bool, build: &str) {
     }
 }
 
-fn wait_phase(child: &Child, fallback: &Event, phase: &Event, label: &str, budget: Duration, taskbar: Option<&mut TaskbarWatch>) -> Result<(), End> {
-    match wait_first(child, fallback, &[phase], label, budget, taskbar)? {
+/// `step`: where explorust is while it waits, and what for.
+fn wait_phase(child: &Child, fallback: &Event, phase: &Event, step: (Stage, &str), budget: Duration, taskbar: Option<&mut TaskbarWatch>) -> Result<(), End> {
+    match wait_first(child, fallback, &[phase], step, budget, taskbar)? {
         Some(_) => Ok(()),
         None => {
-            let _ = fallback.signal();
             child.kill();
-            Err(End::Problem(format!("explorust {label} was not ready after {} s", budget.as_secs())))
+            let (stage, label) = step;
+            Err(End::Stopped { stage, code: None, why: format!("explorust {label} was not ready after {} s", budget.as_secs()) })
         }
     }
 }
 
 /// Waits for the first of `phases` (lowest index wins when several are set): `Ok(None)` when the
 /// budget runs out, the caller deciding what that means.
-fn wait_first(child: &Child, fallback: &Event, phases: &[&Event], label: &str, budget: Duration, mut taskbar: Option<&mut TaskbarWatch>) -> Result<Option<usize>, End> {
+fn wait_first(child: &Child, fallback: &Event, phases: &[&Event], (stage, label): (Stage, &str), budget: Duration, mut taskbar: Option<&mut TaskbarWatch>) -> Result<Option<usize>, End> {
     let start = Instant::now();
     let mut handles = vec![fallback.0, child.handle];
     handles.extend(phases.iter().map(|phase| phase.0));
@@ -321,7 +369,7 @@ fn wait_first(child: &Child, fallback: &Event, phases: &[&Event], label: &str, b
                 child.kill();
                 return Err(End::Fallback(format!("hotkey or --fallback during {label}")));
             }
-            Some(1) => return Err(ended(child, Some(label))),
+            Some(1) => return Err(ended(child, stage, Some(label))),
             Some(index) => return Ok(Some(index - 2)),
             None if start.elapsed() >= budget => return Ok(None),
             None => {
@@ -353,7 +401,7 @@ impl TaskbarWatch {
     }
 }
 
-fn ended(child: &Child, starting: Option<&str>) -> End {
+fn ended(child: &Child, stage: Stage, starting: Option<&str>) -> End {
     let code = child.exit_code();
     match code {
         0 if starting.is_none() => End::Fallback("explorust exited cleanly".into()),
@@ -361,10 +409,11 @@ fn ended(child: &Child, starting: Option<&str>) -> End {
         launch_timing::GRAPHICS_LOST => End::GraphicsLost,
         _ => {
             let reason = problem_reason(code).unwrap_or_else(|| format!("exit code {code:#x}"));
-            match starting {
-                Some(phase) => End::Problem(format!("explorust stopped during {phase}: {reason}")),
-                None => End::Problem(reason),
-            }
+            let why = match starting {
+                Some(phase) => format!("explorust stopped during {phase}: {reason}"),
+                None => reason,
+            };
+            End::Stopped { stage, code: Some(code), why }
         }
     }
 }
@@ -377,7 +426,7 @@ fn watch(child: &Child, fallback: &Event, mut taskbar: TaskbarWatch) -> End {
                 child.kill();
                 return End::Fallback("hotkey or --fallback".into());
             }
-            Some(_) => return ended(child, None),
+            Some(_) => return ended(child, Stage::Running, None),
             None => {
                 if let Some(end) = taskbar.probe(child, fallback) {
                     return end;
@@ -537,8 +586,16 @@ fn released_explorer() -> u32 {
     0
 }
 
+/// Waits for the app host of the shell that just ended: the next one needs the desktop window.
+fn app_runtime_gone() {
+    if !taskbar::wait_app_runtime_gone(Duration::from_secs(5)) {
+        log::line(&format!("Windows' {} still holds the desktop window after 5 s", app_host::WINDOWS_HOST));
+    }
+}
+
 /// Starts explorer.exe, three tries 2 s apart.
 fn spawn_explorer(path: &Path) -> Option<Child> {
+    app_runtime_gone();
     for i in 1..=3 {
         match Child::spawn(path, "") {
             Ok(c) => {
@@ -572,20 +629,20 @@ mod tests {
             "--exact supervise::tests::idle_shell --ignored",
         ).unwrap();
         phases.native.signal().unwrap();
-        assert!(wait_phase(&child, &fallback, &phases.native, "native", Duration::ZERO, None).is_ok());
+        assert!(wait_phase(&child, &fallback, &phases.native, (Stage::Native, "native"), Duration::ZERO, None).is_ok());
         let name = launch_timing::immersive_event(&prefix);
         let delay = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(250));
             Event::set_existing(&name).unwrap();
         });
-        let ready = wait_phase(&child, &fallback, &phases.immersive, "immersive", Duration::from_secs(2), None);
+        let ready = wait_phase(&child, &fallback, &phases.immersive, (Stage::OwnHost, "immersive"), Duration::from_secs(2), None);
         delay.join().unwrap();
         assert!(ready.is_ok());
 
         phases.verified.signal().unwrap();
         fallback.signal().unwrap();
         assert!(matches!(
-            wait_phase(&child, &fallback, &phases.verified, "build verdict", Duration::from_secs(1), None),
+            wait_phase(&child, &fallback, &phases.verified, (Stage::OwnHost, "build verdict"), Duration::from_secs(1), None),
             Err(End::Fallback(_))
         ));
         assert!(child.ended());

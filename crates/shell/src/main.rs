@@ -7,6 +7,9 @@
 //! - `--staged-ready`: also signal native and immersive readiness on separate events.
 //! - `--guard <pid>`: the guard that started it; if it ends, explorust starts one that adopts it.
 //! - `--self-test`: before signalling ready, open Calculator and wait for its frame on screen.
+//! - `--app-runtime`: leave `uwp-host` out and run Windows' `ShellAppRuntime.exe` in its place. The
+//!   guard asks for it after an own host that failed; explorust also does it by itself when that
+//!   host fails before it touched the process.
 //! - `--prefetch-symbols`: populate this user's cache for the installed Windows build and exit.
 //! - `--quit`: ask the running explorust of this session to exit cleanly (code 0).
 //! - `--reload`: ask it to exit with code 5; the guard then swaps in `explorust.next.exe` beside it,
@@ -16,12 +19,20 @@
 //! `keyhost`); a dev build hooks the keyboard in-process.
 //!
 //! Exit codes: 0 clean quit, 2 the UWP host failed, 3 another shell owns the session, 4 self-test
-//! failed, 5 reload. The guard restarts explorust on any code but 0.
+//! failed, 5 reload, 6 a problem (`problem`), 7 the graphics device was lost. The guard starts
+//! explorust again on 5 and 7, and once with `--app-runtime` when its own host is to blame
+//! (`app_host`); anything else brings Explorer back.
 
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 #[cfg(target_os = "windows")]
 mod actions;
+#[cfg(any(target_os = "windows", test))]
+#[path = "../../guard/src/app_host.rs"]
+#[allow(dead_code)]
+mod app_host;
+#[cfg(target_os = "windows")]
+mod app_runtime;
 #[cfg(target_os = "windows")]
 mod components;
 #[cfg(target_os = "windows")]
@@ -53,6 +64,8 @@ mod run;
 mod reopen;
 #[cfg(target_os = "windows")]
 mod selftest;
+#[cfg(target_os = "windows")]
+mod signature;
 #[cfg(target_os = "windows")]
 mod startup;
 #[cfg(any(target_os = "windows", test))]

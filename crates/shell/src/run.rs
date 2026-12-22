@@ -2,6 +2,8 @@
 //! then wait for a quit request or the host's end.
 
 use crate::startup_retry::SessionStartup;
+use crate::app_host::{WINDOWS_HOST, WINDOWS_HOST_FLAG};
+use crate::app_runtime::Runtime;
 use crate::{actions, components, events, guardwatch, keyhost, launch_timing, log, minimized, problem, reopen, selftest};
 use std::sync::mpsc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,12 +25,14 @@ struct Args {
     staged_ready: bool,
     guard: Option<u32>,
     self_test: bool,
+    app_runtime: bool,
     quit: bool,
     reload: bool,
 }
 
 fn parse() -> Result<Args, String> {
-    let mut args = Args { ready_event: None, staged_ready: false, guard: None, self_test: false, quit: false, reload: false };
+    let mut args =
+        Args { ready_event: None, staged_ready: false, guard: None, self_test: false, app_runtime: false, quit: false, reload: false };
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -36,6 +40,7 @@ fn parse() -> Result<Args, String> {
             "--staged-ready" => args.staged_ready = true,
             "--guard" => args.guard = it.next().and_then(|p| p.parse().ok()),
             "--self-test" => args.self_test = true,
+            WINDOWS_HOST_FLAG => args.app_runtime = true,
             "--quit" => args.quit = true,
             "--reload" => args.reload = true,
             other => return Err(format!("unknown argument {other}")),
@@ -50,6 +55,8 @@ struct PhaseEvents {
     verified: events::Owned,
     /// Offered by guards that keep a shell whose UWP host waits for the network.
     pending: Option<events::Owned>,
+    /// Offered by guards that wait for Windows' app host when ours fails.
+    runtime: Option<events::Owned>,
 }
 
 impl PhaseEvents {
@@ -60,8 +67,47 @@ impl PhaseEvents {
             immersive: events::Owned::create(&launch_timing::immersive_event(name))?,
             verified: events::Owned::create(name)?,
             pending: events::Owned::open_for_signal(&launch_timing::pending_event(name)),
+            runtime: events::Owned::open_for_signal(&launch_timing::app_runtime_event(name)),
         })
     }
+}
+
+/// Our UWP host and the thread it runs on.
+struct OwnHost {
+    registered: mpsc::Receiver<()>,
+    ready: mpsc::Receiver<uwp_host::HostStatus>,
+    done: mpsc::Receiver<()>,
+}
+
+impl OwnHost {
+    fn spawn() -> Result<Self, String> {
+        let (registered_tx, registered) = mpsc::sync_channel(1);
+        // Room for "symbols pending network" and the late answer after it.
+        let (ready_tx, ready) = mpsc::sync_channel(2);
+        uwp_host::set_network_wait(launch_timing::NETWORK_WAIT);
+        let (done_tx, done) = mpsc::channel::<()>();
+        std::thread::Builder::new()
+            .name("uwp-host".into())
+            .spawn(move || {
+                let code = uwp_host::run_shell_host(registered_tx, ready_tx);
+                log::line(&format!("uwp host ended: {code:?}"));
+                let _ = done_tx.send(());
+            })
+            .map_err(|e| format!("uwp host thread: {e}"))?;
+        Ok(Self { registered, ready, done })
+    }
+
+    /// The host thread ended, or panicked (its sender dropped).
+    fn ended_within(&self, limit: Duration) -> bool {
+        !matches!(self.done.recv_timeout(limit), Err(mpsc::RecvTimeoutError::Timeout))
+    }
+}
+
+/// What shows Windows' apps.
+enum Apps {
+    /// `waiting`: for the network, to fetch its symbols; the shell runs without it meanwhile.
+    Own { host: OwnHost, waiting: bool },
+    Windows(Runtime),
 }
 
 pub fn main() -> i32 {
@@ -140,21 +186,16 @@ fn shell(args: &Args) -> i32 {
         log::line(&format!("process DPI: {e}"));
         return HOST_FAILED;
     }
-    let (registered_tx, registered_rx) = mpsc::sync_channel(1);
-    // Room for "symbols pending network" and the late answer after it.
-    let (ready_tx, ready_rx) = mpsc::sync_channel(2);
-    uwp_host::set_network_wait(launch_timing::NETWORK_WAIT);
-    let (done_tx, done_rx) = mpsc::channel::<()>();
-    let spawned = std::thread::Builder::new().name("uwp-host".into()).spawn(move || {
-        let code = uwp_host::run_shell_host(registered_tx, ready_tx);
-        log::line(&format!("uwp host ended: {code:?}"));
-        let _ = done_tx.send(());
-    });
-    if let Err(e) = spawned {
-        log::line(&format!("uwp host thread: {e}"));
-        return HOST_FAILED;
-    }
-    if let Err(code) = exits.wait_reply(&registered_rx, launch_timing::REGISTRATION, HOST_FAILED, "shell window registration") {
+    let own = match (!args.app_runtime).then(OwnHost::spawn).transpose() {
+        Ok(own) => own,
+        Err(e) => {
+            log::line(&e);
+            return HOST_FAILED;
+        }
+    };
+    if let Some(own) = &own
+        && let Err(code) = exits.wait_reply(&own.registered, launch_timing::REGISTRATION, HOST_FAILED, "shell window registration")
+    {
         return code;
     }
     // Dark menus and shell views for every part (uxtheme's app mode is process-wide).
@@ -191,109 +232,166 @@ fn shell(args: &Args) -> i32 {
     }
     let legacy_ready_sent = launch_timing::legacy_ready_at_native(args.guard.is_some(), phases.is_some(), args.self_test)
         && signal_legacy_ready(args.ready_event.as_deref());
-    // Without a guard nobody falls back; a guard must have offered the pending event.
-    let can_defer = match &phases {
-        Some(phases) => phases.pending.is_some(),
-        None => args.ready_event.is_none(),
-    };
-    let deferred = match exits.wait_reply(&ready_rx, launch_timing::HOST, HOST_FAILED, "immersive host startup") {
-        Ok(uwp_host::HostStatus::Ready) => false,
-        Ok(uwp_host::HostStatus::SymbolsPending(e)) if can_defer => {
-            log::line(&format!(
-                "uwp host waits for the network ({e}): running without it (UWP app frames, Settings, \
-                 the notification center and quick settings, Win+V and Win+.); this Windows build stays unverified"
-            ));
-            if let Some(event) = phases.as_ref().and_then(|phases| phases.pending.as_ref()) {
-                signal(event, "symbols pending network");
+    // Without a guard nobody falls back; a guard must have offered the event it waits on.
+    let offers = |event: fn(&PhaseEvents) -> bool| phases.as_ref().map_or(args.ready_event.is_none(), event);
+    let can_defer = offers(|phases| phases.pending.is_some());
+    let can_replace = offers(|phases| phases.runtime.is_some());
+    let started = match own {
+        None => start_windows_host(&exits, phases.as_ref(), None, "left out as asked"),
+        Some(own) => match exits.wait_reply(&own.ready, launch_timing::HOST, HOST_FAILED, "immersive host startup") {
+            Ok(uwp_host::HostStatus::Ready) => {
+                log::line("uwp host ready");
+                start_immersive_parts(&exits).map(|()| Apps::Own { host: own, waiting: false })
             }
-            true
-        }
-        Ok(uwp_host::HostStatus::SymbolsPending(e) | uwp_host::HostStatus::Failed(e)) => {
-            log::line(&format!("uwp host failed: {e}"));
-            return shutdown(HOST_FAILED);
-        }
+            Ok(uwp_host::HostStatus::SymbolsPending(e)) if can_replace => {
+                uwp_host::release_waiting_host();
+                start_windows_host(&exits, phases.as_ref(), Some(own), &format!("no network for its symbols: {e}"))
+            }
+            Ok(uwp_host::HostStatus::SymbolsPending(e)) if can_defer => {
+                log::line(&format!(
+                    "uwp host waits for the network ({e}): running without it (UWP app frames, Settings, \
+                     the notification center and quick settings, Win+V and Win+.); this Windows build stays unverified"
+                ));
+                Ok(Apps::Own { host: own, waiting: true })
+            }
+            Ok(uwp_host::HostStatus::Failed { error, untouched: true }) if can_replace => {
+                start_windows_host(&exits, phases.as_ref(), Some(own), &error)
+            }
+            Ok(uwp_host::HostStatus::SymbolsPending(error) | uwp_host::HostStatus::Failed { error, .. }) => {
+                log::line(&format!("uwp host failed: {error}"));
+                Err(shutdown(HOST_FAILED))
+            }
+            Err(code) => Err(code),
+        },
+    };
+    let mut apps = match started {
+        Ok(apps) => apps,
         Err(code) => return code,
     };
-    if !deferred {
-        log::line("uwp host ready");
-        if let Err(code) = start_immersive_parts(&exits) {
-            return code;
-        }
-        if let Some(phases) = &phases {
-            signal(&phases.immersive, "immersive ready");
+    // Only our own host, up, says something about this Windows build.
+    let verified = matches!(apps, Apps::Own { waiting: false, .. });
+    if let Some(phases) = &phases {
+        match &apps {
+            Apps::Own { waiting: false, .. } => _ = signal(&phases.immersive, "immersive ready"),
+            Apps::Own { waiting: true, .. } => _ = phases.pending.as_ref().map(|event| signal(event, "symbols pending network")),
+            Apps::Windows(_) => {}
         }
     }
     // No self-test and no verdict while the host waits: the guard keeps this build unverified.
-    let mut deferred_host = deferred.then_some(&ready_rx);
-    if args.self_test && !deferred {
-        let (tx, rx) = mpsc::sync_channel(1);
-        if let Err(e) = std::thread::Builder::new().name("self-test".into()).spawn(move || {
-            let _ = tx.send(selftest::calculator());
-        }) {
-            log::line(&format!("self-test thread: {e}"));
+    let shown = match &apps {
+        Apps::Own { waiting, .. } if !args.self_test || *waiting => Ok(Ok(())),
+        _ => self_test(&exits),
+    };
+    match (shown, &apps) {
+        (Ok(Ok(())), _) => {}
+        (Ok(Err(e)), Apps::Own { .. }) => {
+            log::line(&format!("self-test failed: {e}"));
             return shutdown(SELF_TEST_FAILED);
         }
-        match exits.wait_reply(&rx, launch_timing::SELF_TEST, SELF_TEST_FAILED, "self-test") {
-            Ok(Ok(ms)) => log::line(&format!("self-test passed: Calculator frame shown in {ms} ms")),
-            Ok(Err(e)) => {
-                log::line(&format!("self-test failed: {e}"));
-                return shutdown(SELF_TEST_FAILED);
-            }
-            Err(code) => return code,
+        (Ok(Err(e)), Apps::Windows(_)) => {
+            problem::report(format!("no app shows through Windows' {WINDOWS_HOST}: {e}"));
+            return exits.requested(0).unwrap_or_else(|| shutdown(PROBLEM));
         }
+        (Err(code), _) => return code,
     }
     if let Some(code) = exits.requested(0) {
         return code;
     }
-    if phases.is_none() && !legacy_ready_sent && !deferred {
+    if phases.is_none() && !legacy_ready_sent && verified {
         signal_legacy_ready(args.ready_event.as_deref());
     }
-    let verdict_signalled = !deferred && phases.as_ref().is_none_or(|phases| signal(&phases.verified, "build verdict"));
-    // Publish the same verdict for setup even when the running guard uses the legacy protocol.
-    // The switch waits on this shell by PID: a host that waits for the network still ends it.
-    let _switch_pending = if args.guard.is_some() && deferred {
-        events::Owned::create(&launch_timing::symbols_pending_pid_event(std::process::id()))
-            .inspect(|event| { signal(event, "switch symbols pending"); })
-            .inspect_err(|error| log::line(&format!("switch symbols pending: {error}")))
-            .ok()
-    } else {
-        None
+    let settled = !matches!(apps, Apps::Own { waiting: true, .. });
+    let verdict_signalled = settled && phases.as_ref().is_none_or(|phases| signal(&phases.verified, "build verdict"));
+    // Setup and the switch know this shell by PID, whatever protocol its guard uses: the same
+    // verdict for them, or the word that the shell holds the session without one.
+    let by_pid = match verified {
+        true if verdict_signalled => Some((launch_timing::build_verdict_event(std::process::id()), "setup build verdict")),
+        true => None,
+        false => Some((launch_timing::symbols_pending_pid_event(std::process::id()), "build left unverified")),
     };
-    let _setup_verdict = if args.guard.is_some() && verdict_signalled {
-        events::Owned::create(&launch_timing::build_verdict_event(std::process::id()))
-            .inspect(|event| { signal(event, "setup build verdict"); })
-            .inspect_err(|error| log::line(&format!("setup build verdict: {error}")))
+    let _by_pid = by_pid.filter(|_| args.guard.is_some()).and_then(|(name, label)| {
+        events::Owned::create(&name)
+            .inspect(|event| { signal(event, label); })
+            .inspect_err(|error| log::line(&format!("{label}: {error}")))
             .ok()
-    } else {
-        None
-    };
+    });
     loop {
         if let Some(code) = exits.requested(250) {
             return code;
         }
-        if let Some(receiver) = deferred_host {
-            match receiver.try_recv() {
-                Ok(uwp_host::HostStatus::Ready) => {
-                    log::line(&format!("uwp host ready after the network came back, {} s after start", launched.elapsed().as_secs()));
-                    deferred_host = None;
-                    if let Err(code) = start_immersive_parts(&exits) {
-                        return code;
+        match &mut apps {
+            Apps::Own { host, waiting } => {
+                match host.ready.try_recv() {
+                    Ok(uwp_host::HostStatus::Ready) if *waiting => {
+                        log::line(&format!("uwp host ready after the network came back, {} s after start", launched.elapsed().as_secs()));
+                        *waiting = false;
+                        if let Err(code) = start_immersive_parts(&exits) {
+                            return code;
+                        }
                     }
+                    Ok(uwp_host::HostStatus::Failed { error, .. }) => {
+                        log::line(&format!("uwp host failed: {error}"));
+                        return exits.replace_host();
+                    }
+                    _ => {}
                 }
-                Ok(uwp_host::HostStatus::Failed(e)) => {
-                    log::line(&format!("uwp host failed: {e}"));
-                    return shutdown(HOST_FAILED);
+                if host.ended_within(Duration::ZERO) {
+                    log::line("uwp host thread ended: stopping");
+                    return exits.replace_host();
                 }
-                Ok(uwp_host::HostStatus::SymbolsPending(_)) | Err(mpsc::TryRecvError::Empty) => {}
-                Err(mpsc::TryRecvError::Disconnected) => deferred_host = None,
+            }
+            Apps::Windows(runtime) => {
+                if let Some(code) = runtime.exited() {
+                    problem::report(format!("Windows' {WINDOWS_HOST} ended, code {code:#x}"));
+                }
             }
         }
-        // The host thread ended, or panicked (its sender dropped): the UWP frames are gone.
-        if !matches!(done_rx.try_recv(), Err(mpsc::TryRecvError::Empty)) {
-            log::line("uwp host thread ended: stopping");
-            return shutdown(HOST_FAILED);
-        }
     }
+}
+
+/// Windows' app host in the place of ours, which failed (`why`) before it touched this process, or
+/// was never started. When it fails too, that is a problem and Explorer takes the session.
+fn start_windows_host(exits: &ExitRequests, phases: Option<&PhaseEvents>, own: Option<OwnHost>, why: &str) -> Result<Apps, i32> {
+    log::line(&format!("own uwp host out ({why}): starting Windows' {WINDOWS_HOST}"));
+    if let Some(event) = phases.and_then(|phases| phases.runtime.as_ref()) {
+        signal(event, "app runtime");
+    }
+    let failed = |error: String| {
+        problem::report(format!("no app host starts: {why}; Windows' {WINDOWS_HOST}: {error}"));
+        exits.requested(0).unwrap_or_else(|| shutdown(PROBLEM))
+    };
+    // Its thread gives the desktop window back as it ends.
+    if own.is_some_and(|own| !own.ended_within(Duration::from_secs(5))) {
+        return Err(failed("our own host did not end".into()));
+    }
+    let (tx, rx) = mpsc::sync_channel(1);
+    let spawned = std::thread::Builder::new().name("app-runtime".into()).spawn(move || {
+        // Dropped, and the process with it, when nobody waits for the answer any more.
+        let _ = tx.send(Runtime::start(launch_timing::RUNTIME));
+    });
+    if let Err(e) = spawned {
+        return Err(failed(format!("thread: {e}")));
+    }
+    let limit = launch_timing::RUNTIME + launch_timing::RUNTIME_END;
+    let runtime = match exits.wait_reply(&rx, limit, PROBLEM, "the start of Windows' app host")? {
+        Ok(runtime) => runtime,
+        Err(e) => return Err(failed(e)),
+    };
+    start_immersive_parts(exits)?;
+    Ok(Apps::Windows(runtime))
+}
+
+/// Opens an app and waits for its window: `Err` is an exit code, the inner one a failed test.
+fn self_test(exits: &ExitRequests) -> Result<Result<(), String>, i32> {
+    let (tx, rx) = mpsc::sync_channel(1);
+    let spawned = std::thread::Builder::new().name("self-test".into()).spawn(move || {
+        let _ = tx.send(selftest::run());
+    });
+    if let Err(e) = spawned {
+        return Ok(Err(format!("thread: {e}")));
+    }
+    let shown = exits.wait_reply(&rx, launch_timing::SELF_TEST, SELF_TEST_FAILED, "self-test")?;
+    Ok(shown.map(|(app, ms)| log::line(&format!("self-test passed: {app} frame shown in {ms} ms"))))
 }
 
 /// The parts that need the UWP host: today the notification center and quick settings.
@@ -357,7 +455,12 @@ impl ExitRequests {
                 Ok(value) => return Ok(value),
                 Err(mpsc::RecvTimeoutError::Timeout) if started.elapsed() < limit => {}
                 Err(e) => {
-                    log::line(&format!("{phase} did not finish within {} s: {e}", limit.as_secs()));
+                    let why = format!("{phase} did not finish within {} s: {e}", limit.as_secs());
+                    if failure == PROBLEM {
+                        problem::report(why);
+                        return Err(self.requested(0).unwrap_or_else(|| shutdown(PROBLEM)));
+                    }
+                    log::line(&why);
                     return Err(shutdown(failure));
                 }
             }
@@ -379,6 +482,11 @@ impl ExitRequests {
             return None;
         };
         Some(shutdown(code))
+    }
+
+    /// The guard starts explorust again, with Windows' app host: the open folders come back.
+    fn replace_host(&self) -> i32 {
+        restart(HOST_FAILED, &files::prepare_graphics_restart())
     }
 
     fn recover_graphics(&self) -> i32 {

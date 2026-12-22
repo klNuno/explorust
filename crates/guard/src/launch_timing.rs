@@ -28,6 +28,11 @@ pub const SELF_TEST: Duration = Duration::from_secs(50);
 /// both required PDBs uwp-host's full 25 s try and leaves `HOST`'s last 40 s to the controller
 /// (3 s measured), so neither `HOST` nor `SELF_TEST` (which starts once the host is up) grows.
 pub const NETWORK_WAIT: Duration = Duration::from_secs(60);
+/// From the start of Windows' `ShellAppRuntime.exe` until it takes apps (1 s measured).
+pub const RUNTIME: Duration = Duration::from_secs(20);
+/// What a host that must go gets on top: explorust's own before that start, or a runtime that
+/// answered too late.
+pub const RUNTIME_END: Duration = Duration::from_secs(5);
 const HANDOFF: Duration = Duration::from_secs(5);
 
 pub const NATIVE_BUDGET: Duration =
@@ -35,6 +40,11 @@ pub const NATIVE_BUDGET: Duration =
 pub const IMMERSIVE_BUDGET: Duration =
     Duration::from_secs(HOST.as_secs() + PARTS.as_secs() + HANDOFF.as_secs());
 pub const VERDICT_BUDGET: Duration = Duration::from_secs(SELF_TEST.as_secs() + HANDOFF.as_secs());
+/// Windows' host in the place of explorust's: the end of that one, its start, the parts that wait
+/// for a host, and an app shown.
+pub const RUNTIME_BUDGET: Duration = Duration::from_secs(
+    2 * RUNTIME_END.as_secs() + RUNTIME.as_secs() + PARTS.as_secs() + SELF_TEST.as_secs() + HANDOFF.as_secs(),
+);
 
 /// Pre-stage shell versions send a single readiness signal after the whole startup.
 pub fn legacy_budget(self_test: bool) -> Duration {
@@ -60,7 +70,15 @@ pub fn pending_event(ready: &str) -> String {
     format!("{ready}-symbols-pending")
 }
 
-/// Set by the shell, by PID like the build verdict, while its UWP host waits for the network.
+/// Set by the shell instead of the immersive event when it goes on with Windows' app host
+/// (`app_host`). The guard creates it; a shell that cannot open it treats a failure of its own
+/// host like shells before it.
+pub fn app_runtime_event(ready: &str) -> String {
+    format!("{ready}-app-runtime")
+}
+
+/// Set by the shell, by PID like the build verdict, once it holds the session without a verdict on
+/// this Windows build: its UWP host waits for the network, or Windows' own replaced it.
 pub fn symbols_pending_pid_event(pid: u32) -> String {
     format!(r"Local\explorust-symbols-pending-{pid}")
 }
@@ -70,8 +88,9 @@ pub fn symbols_pending_pid_event(pid: u32) -> String {
 pub enum Started {
     /// The build verdict came: the switch is done.
     Verified,
-    /// The UWP host waits for the network: the switch is done, the build stays unverified.
-    WaitingForNetwork,
+    /// The UWP host waits for the network, or Windows' own replaced it: the switch is done, the
+    /// build stays unverified.
+    Unverified,
     /// Neither yet.
     NotYet,
 }
@@ -79,7 +98,7 @@ pub enum Started {
 pub fn switch_started(verdict: bool, symbols_pending: bool) -> Started {
     match (verdict, symbols_pending) {
         (true, _) => Started::Verified,
-        (false, true) => Started::WaitingForNetwork,
+        (false, true) => Started::Unverified,
         (false, false) => Started::NotYet,
     }
 }
@@ -91,7 +110,9 @@ pub enum HostOutcome {
     Immersive,
     /// The shell holds the session but its UWP host waits for the network to fetch symbols.
     SymbolsPendingNetwork,
-    /// Neither came within the immersive budget.
+    /// The shell's own UWP host failed: it is starting Windows' in its place.
+    AppRuntime,
+    /// None came within the immersive budget.
     NotReady,
 }
 
@@ -102,7 +123,10 @@ pub enum Settle {
     AwaitVerdict { record_good: bool },
     /// Keep explorust as the shell and record nothing, so the next logon runs the self-test again.
     Unverified,
-    /// Start explorer.exe and tell the user.
+    /// Wait until an app was shown through Windows' host, and record nothing: the build is
+    /// unverified as long as the shell's own host fails on it.
+    AwaitAppRuntime,
+    /// The shell's own host failed: `app_host` says what comes next.
     Problem,
 }
 
@@ -111,6 +135,7 @@ pub fn settle(outcome: HostOutcome, self_test: bool) -> Settle {
         HostOutcome::Immersive => Settle::AwaitVerdict { record_good: self_test },
         // A network that is not up says nothing about the Windows build: no fallback, no verdict.
         HostOutcome::SymbolsPendingNetwork => Settle::Unverified,
+        HostOutcome::AppRuntime => Settle::AwaitAppRuntime,
         HostOutcome::NotReady => Settle::Problem,
     }
 }
@@ -177,6 +202,17 @@ mod tests {
     }
 
     #[test]
+    fn windows_host_never_makes_the_build_good() {
+        assert_eq!(settle(HostOutcome::AppRuntime, true), Settle::AwaitAppRuntime);
+        assert_eq!(settle(HostOutcome::AppRuntime, false), Settle::AwaitAppRuntime);
+    }
+
+    #[test]
+    fn the_guard_waits_longer_than_the_shell_for_windows_host() {
+        assert!(RUNTIME_BUDGET > RUNTIME_END * 2 + RUNTIME + PARTS + SELF_TEST);
+    }
+
+    #[test]
     fn the_download_deadline_fits_two_full_downloads_inside_the_host_budget() {
         // One deadline covers every PDB fetched before the host is ready. It still gives both
         // required PDBs uwp-host's full 25 s try, and leaves HOST room to start the controller.
@@ -188,7 +224,7 @@ mod tests {
 
     #[test]
     fn a_switch_keeps_a_shell_whose_host_waits_for_the_network() {
-        assert_eq!(switch_started(false, true), Started::WaitingForNetwork);
+        assert_eq!(switch_started(false, true), Started::Unverified);
         assert_eq!(switch_started(true, false), Started::Verified);
         assert_eq!(switch_started(true, true), Started::Verified);
         assert_eq!(switch_started(false, false), Started::NotYet);

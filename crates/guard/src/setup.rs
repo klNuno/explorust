@@ -5,7 +5,9 @@
 //! refuses: that account's settings would change instead of the signed-in user's.
 
 use crate::ui::{self, Icon, tr};
-use crate::launch_timing::{FALLBACK_EVENT, RELOAD_EVENT, build_verdict_event, reload_postponed_event, reload_preserves_files_event};
+use crate::launch_timing::{
+    self, FALLBACK_EVENT, RELOAD_EVENT, build_verdict_event, reload_postponed_event, reload_preserves_files_event, symbols_pending_pid_event,
+};
 use crate::manage::OTHER_ACCOUNT;
 use crate::proc::Event;
 use crate::setup_mode::{self, Mode, Restart, RestartProgress};
@@ -253,7 +255,7 @@ fn wait_for_restart(exe: &Path, previous: u32) -> Restart {
         let elapsed = now.duration_since(started);
         if let Some(outcome) = setup_mode::restart_outcome(progress, elapsed, now.duration_since(last_tray)) {
             match outcome {
-                Restart::Updated(pid) => log::line(&format!("setup: new explorust pid {pid} passed the build verdict and owns an answering taskbar (was {previous})")),
+                Restart::Updated(pid) => log::line(&format!("setup: new explorust pid {pid} owns an answering taskbar, build verified: {} (was {previous})", Event::is_signalled(&build_verdict_event(pid)))),
                 Restart::Windows(pid) => log::line(&format!("setup: Windows took over (explorer pid {pid})")),
                 Restart::Deferred => log::line(&format!("setup: reload still pending after {} s with the original shell pid {previous}", elapsed.as_secs())),
                 Restart::Postponed => log::line(&format!("setup: shell pid {previous} postponed the reload while a file operation was still running")),
@@ -281,7 +283,11 @@ fn restart_progress(exe: &Path, previous: u32) -> RestartProgress {
     let Some(pid) = taskbar::explorust(exe).filter(|&pid| pid != previous) else {
         return RestartProgress::Missing;
     };
-    if Event::is_signalled(&build_verdict_event(pid)) && taskbar::probe(pid) == crate::policy::Probe::Answered
+    let started = launch_timing::switch_started(
+        Event::is_signalled(&build_verdict_event(pid)),
+        Event::is_signalled(&symbols_pending_pid_event(pid)),
+    );
+    if started != launch_timing::Started::NotYet && taskbar::probe(pid) == crate::policy::Probe::Answered
         && !Event::is_signalled(FALLBACK_EVENT)
     {
         RestartProgress::Verified(pid)
