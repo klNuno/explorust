@@ -87,16 +87,20 @@ mod win {
                 return 0;
             };
             let quit = OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, false, &HSTRING::from(format!(r"Local\explorust-keys-quit-{shell}")));
-            if let Err(e) = keys::spawn_for_shell(shell, line) {
-                line(&format!("{e}: exiting"));
-                return 4;
-            }
+            let hook = match keys::spawn_for_shell(shell, line) {
+                Ok(hook) => hook,
+                Err(e) => {
+                    line(&format!("{e}: exiting"));
+                    return 4;
+                }
+            };
             line(&format!("hotkeys armed for explorust pid {shell} (UIAccess={})", ui_access() as u8));
             let mut handles = vec![process];
             handles.extend(quit.ok());
             let r = WaitForMultipleObjects(&handles, false, INFINITE);
             let why = if r == WAIT_OBJECT_0 { "explorust ended" } else { "explorust asked it to stop" };
             line(&format!("{why}: exiting"));
+            hook.end();
         }
         0
     }

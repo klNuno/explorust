@@ -4,6 +4,8 @@
 //! hook.
 
 use crate::chords::*;
+use crate::lend::Held;
+use crate::{hold, lend};
 use bus::Command;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
@@ -11,7 +13,7 @@ use windows::Win32::Foundation::{CloseHandle, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::Threading::{EVENT_MODIFY_STATE, GetCurrentThreadId, OpenEventW, SetEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
     ASFW_ANY, AllowSetForegroundWindow, CallNextHookEx, DispatchMessageW, GetMessageW, HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_ALTDOWN, MSG,
-    PostThreadMessageW, SetWindowsHookExW, WH_KEYBOARD_LL, WM_KEYDOWN, WM_SYSKEYDOWN,
+    PostThreadMessageW, SetWindowsHookExW, WH_KEYBOARD_LL, WM_KEYDOWN, WM_QUIT, WM_SYSKEYDOWN, WM_TIMER,
 };
 use windows::core::w;
 
@@ -41,6 +43,10 @@ static TAP_PENDING: AtomicBool = AtomicBool::new(false);
 static THREAD: AtomicU32 = AtomicU32::new(0);
 /// Thread message: grant the foreground again, now that the injected keys are processed.
 const MSG_REGRANT: u32 = 0x8000 + 0x101;
+/// Thread message: hold the keys back (wParam 1) or send them on (`crate::hold`).
+const MSG_HOLD: u32 = 0x8000 + 0x102;
+/// Thread message: give the keys to a window (wParam its HWND) or stop (`crate::lend`).
+const MSG_LEND: u32 = 0x8000 + 0x103;
 
 /// Unassigned virtual key, sent before a swallowed Win up so Windows never sees a bare Win tap.
 const VK_MASK: u16 = 0xE8;
@@ -55,15 +61,28 @@ fn log(msg: &str) {
     }
 }
 
+/// The hook's thread.
+pub struct Hook(std::sync::mpsc::Receiver<()>);
+
+impl Hook {
+    /// Takes the hook out before the process ends, after the keys held back went on: one of them
+    /// can be the release of a key that would stay down.
+    pub fn end(self) {
+        // SAFETY: ends the message loop of the hook thread.
+        let _ = unsafe { PostThreadMessageW(THREAD.load(Relaxed), WM_QUIT, WPARAM(0), LPARAM(0)) };
+        let _ = self.0.recv_timeout(std::time::Duration::from_millis(500));
+    }
+}
+
 /// Installs the hook on a thread of its own, which then pumps messages for it, and the activation
 /// pipe on another. Returns once the hook is in place, or the reason it is not.
 /// `log` writes one line to the host's log.
-pub fn spawn(log_line: fn(&str)) -> Result<(), String> {
+pub fn spawn(log_line: fn(&str)) -> Result<Hook, String> {
     spawn_for_shell(std::process::id(), log_line)
 }
 
 /// Installs the hook in the external keys host for the shell that launched it.
-pub fn spawn_for_shell(shell: u32, log_line: fn(&str)) -> Result<(), String> {
+pub fn spawn_for_shell(shell: u32, log_line: fn(&str)) -> Result<Hook, String> {
     let _ = LOG.set(log_line);
     let base = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
     if std::fs::read_to_string(base.join("explorust").join("parts-off.txt")).is_ok_and(|s| s.lines().any(|l| l.trim() == "altmask")) {
@@ -77,9 +96,12 @@ pub fn spawn_for_shell(shell: u32, log_line: fn(&str)) -> Result<(), String> {
         log(&e);
     }
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let (alive, ended) = std::sync::mpsc::channel();
     std::thread::Builder::new()
         .name("hotkeys".into())
         .spawn(move || {
+            // Dropped when the thread ends (`Hook::end`).
+            let _alive = alive;
             // SAFETY: installs a hook on this thread, which then pumps messages for it.
             let hook = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook), None, 0) };
             if let Err(e) = hook {
@@ -100,11 +122,26 @@ pub fn spawn_for_shell(shell: u32, log_line: fn(&str)) -> Result<(), String> {
                     }
                     continue;
                 }
+                if msg.hwnd.is_invalid() && msg.message == MSG_HOLD {
+                    if msg.wParam.0 == 1 { hold::start() } else { hold::end() }
+                    continue;
+                }
+                if msg.hwnd.is_invalid() && msg.message == MSG_LEND {
+                    lend::to(msg.wParam.0 as isize);
+                    continue;
+                }
+                if msg.hwnd.is_invalid() && msg.message == WM_TIMER && hold::over(msg.wParam.0) {
+                    log("held keys: no end after a second");
+                    hold::end();
+                    continue;
+                }
                 unsafe { DispatchMessageW(&msg) };
             }
+            hold::end();
         })
         .map_err(|e| format!("hook thread: {e}"))?;
-    rx.recv().map_err(|_| "hook thread ended".to_string())?
+    rx.recv().map_err(|_| "hook thread ended".to_string())??;
+    Ok(Hook(ended))
 }
 
 unsafe extern "system" fn hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -122,6 +159,10 @@ unsafe extern "system" fn hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRE
             }
             // SAFETY: our own mask key and Win up go on untouched.
             return unsafe { CallNextHookEx(None, code, wparam, lparam) };
+        }
+        let held = Held { win: WIN.load(Relaxed), shift: SHIFT.load(Relaxed), ctrl: CTRL.load(Relaxed), alt: ALT.load(Relaxed) };
+        if hold::take(kb) || lend::take(kb, down, held) {
+            return LRESULT(1);
         }
         if let Some(r) = key(kb.vkCode, down, kb.flags.0 & LLKHF_ALTDOWN.0 != 0) {
             return r;
@@ -268,6 +309,18 @@ fn release_masked(released: u32, extended: bool) -> bool {
         return false;
     }
     true
+}
+
+/// Holds the keys back from now, or sends them on (`bus::Command::HoldKeys`).
+pub(crate) fn hold_keys(on: bool) {
+    // SAFETY: posts to the hook thread, which pumps messages.
+    let _ = unsafe { PostThreadMessageW(THREAD.load(Relaxed), MSG_HOLD, WPARAM(usize::from(on)), LPARAM(0)) };
+}
+
+/// Gives the keys to `window`, or stops (`bus::Command::LendKeys`).
+pub(crate) fn lend_keys(window: isize) {
+    // SAFETY: posts to the hook thread, which pumps messages.
+    let _ = unsafe { PostThreadMessageW(THREAD.load(Relaxed), MSG_LEND, WPARAM(window as usize), LPARAM(0)) };
 }
 
 /// Sends Win+A for the shell (`bus::Command::WinA`), marked as the hook's own input, so the hook

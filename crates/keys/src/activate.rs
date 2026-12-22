@@ -73,7 +73,7 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
 }
 
 pub(crate) fn run(command: bus::Command, window: isize) {
-    use bus::Command::{Activate, Minimize, Restore, WinA};
+    use bus::Command::{Activate, HoldKeys, LendKeys, Minimize, Restore, WinA};
     let h = HWND(window as _);
     match command {
         Activate => {
@@ -81,7 +81,7 @@ pub(crate) fn run(command: bus::Command, window: isize) {
             let (frame, how) = activate(h);
             crate::hook::log_line(&format!(
                 "activate {:?} ({}): {how} in {:.1} ms",
-                title(frame),
+                frame.0,
                 class(frame),
                 start.elapsed().as_secs_f32() * 1000.0
             ));
@@ -91,7 +91,7 @@ pub(crate) fn run(command: bus::Command, window: isize) {
             let action = if min { "minimize" } else { "restore" };
             if let Err(why) = show_desktop_target(h, min) {
                 crate::hook::log_line(&format!(
-                    "{action} refused for {:?} ({}): {why}", title(h), class(h)
+                    "{action} refused for {:?} ({}): {why}", h.0, class(h)
                 ));
                 return;
             }
@@ -102,10 +102,12 @@ pub(crate) fn run(command: bus::Command, window: isize) {
                 crate::restore::restore(h)
             };
             crate::hook::log_line(&format!(
-                "{action} {:?} ({}) for show desktop: {ok}", title(h), class(h)
+                "{action} {:?} ({}) for show desktop: {ok}", h.0, class(h)
             ));
         }
         WinA => crate::hook::send_win_a(),
+        HoldKeys => crate::hook::hold_keys(window == 1),
+        LendKeys => crate::hook::lend_keys(window),
         _ => {}
     }
 }

@@ -10,6 +10,7 @@ use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectComposition::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows_core::Result;
+use windows_numerics::Matrix3x2;
 
 pub struct Surface {
     /// The window it draws into: its settled plan gives the base and High Contrast's colours.
@@ -106,6 +107,32 @@ impl Surface {
                 width * 4,
                 &props,
             ))
+        }
+    }
+
+    /// A clear bitmap to draw into once (`draw_into`) and from at every frame.
+    pub fn canvas(&self, width: u32, height: u32) -> Result<ID2D1Bitmap1> {
+        let props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+            ..Default::default()
+        };
+        self.swap.check(unsafe { self.ctx.CreateBitmap(D2D_SIZE_U { width, height }, None, 0, &props) })
+    }
+
+    /// Runs `draw` on the canvas in place of the window. Not between `begin` and `end`.
+    pub fn draw_into(&self, canvas: &ID2D1Bitmap1, draw: impl FnOnce(&ID2D1DeviceContext) -> Result<()>) -> Result<()> {
+        unsafe {
+            let window = self.ctx.GetTarget()?;
+            self.ctx.SetTarget(canvas);
+            self.ctx.BeginDraw();
+            let drawn = draw(&self.ctx);
+            self.ctx.SetTransform(&Matrix3x2::identity());
+            let ended = self.swap.check(self.ctx.EndDraw(None, None));
+            self.ctx.SetTarget(&window);
+            ended.and(drawn)
         }
     }
 

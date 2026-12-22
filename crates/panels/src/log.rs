@@ -1,0 +1,22 @@
+//! Append-only log in `%LOCALAPPDATA%\explorust\panels.log`. Never a word about a clipboard entry in it.
+
+use std::path::PathBuf;
+use windows::Win32::System::SystemInformation::GetLocalTime;
+
+pub fn dir() -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    base.join("explorust")
+}
+
+pub fn line(msg: &str) {
+    let dir = dir();
+    let _ = std::fs::create_dir_all(&dir);
+    // SAFETY: GetLocalTime only writes the returned struct.
+    let t = unsafe { GetLocalTime() };
+    let text = format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03} [{}] {msg}\r\n",
+        t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds,
+        std::process::id()
+    );
+    logfile::append(&dir.join("panels.log"), text.as_bytes());
+}

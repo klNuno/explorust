@@ -1,8 +1,9 @@
 //! The shell's parts, each on a thread of its own: taskbar, desktop, Start, switcher, notification
-//! center and File Explorer. A panic in one is logged and that part starts again once; a second
-//! panic within 5 minutes, or a part window that stops answering (`watchdog`), is a problem: the
-//! shell exits and the guard hands the session to explorer.exe (`problem`). The injector only
-//! styles other apps, so its crashes stay a log line (at most 3 restarts in 5 minutes).
+//! center, File Explorer, and the clipboard and emoji panels. A panic in one is logged and that part
+//! starts again once; a second panic within 5 minutes, or a part window that stops answering
+//! (`watchdog`), is a problem: the shell exits and the guard hands the session to explorer.exe
+//! (`problem`). The panels and the injector, which only styles other apps, are not worth that: their
+//! crashes stay a log line (at most 3 restarts in 5 minutes for the injector).
 
 use crate::{log, problem};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,14 +12,21 @@ use std::time::{Duration, Instant};
 /// Set by `shutdown_all`: a part that returns after it was asked to close is not a problem.
 static STOPPING: AtomicBool = AtomicBool::new(false);
 
-const PARTS: [(bus::Owner, fn()); 6] = [
+const PARTS: [(bus::Owner, fn()); 7] = [
     (bus::Owner::Taskbar, taskbar::run),
     (bus::Owner::Desktop, desktop::run),
     (bus::Owner::Start, start::run),
     (bus::Owner::Switcher, switcher::run),
     (bus::Owner::Notify, notify::run),
     (bus::Owner::Files, files::run),
+    (bus::Owner::Panels, panels::run),
 ];
+
+/// Whether the session cannot do without a part: its repeated crash, or its silence, hands the
+/// session to explorer.exe. Losing Win+V and Win+. is not worth that.
+fn critical(owner: bus::Owner) -> bool {
+    owner != bus::Owner::Panels
+}
 
 /// Crashes within `CRASH_WINDOW` that stop a part: 2 for the parts (a problem), 3 for the injector.
 const MAX_CRASHES: usize = 2;
@@ -55,9 +63,12 @@ pub fn spawn_parts(host_ready: bool) {
             log::line(&format!("{name}: off (parts-off.txt)"));
             continue;
         }
-        let spawned = std::thread::Builder::new().name(name.into()).spawn(move || supervise(name, run, true));
+        let spawned = std::thread::Builder::new().name(name.into()).spawn(move || supervise(name, run, critical(owner)));
         if let Err(e) = spawned {
-            problem::report(format!("the {name} part did not start: {e}"));
+            log::line(&format!("{name}: thread not started: {e}"));
+            if critical(owner) {
+                problem::report(format!("the {name} part did not start: {e}"));
+            }
         }
     }
     if host_ready {
@@ -103,12 +114,13 @@ fn supervise(name: &str, run: fn(), critical: bool) {
     }
 }
 
-/// The running parts (not off in parts-off.txt) and whether one of their command windows exists in
-/// this process: a stand-in dev exe of the same part in the session is not ours to probe.
+/// The running parts the session needs (`critical`, not off in parts-off.txt) and whether one of
+/// their command windows exists in this process: a stand-in dev exe of the same part in the session
+/// is not ours to probe.
 pub fn enabled(immersive: bool) -> Vec<(usize, bus::Owner)> {
     let off = parts_off();
     PARTS.iter().enumerate()
-        .filter(|(_, (owner, _))| (*owner == bus::Owner::Notify) == immersive && !off.iter().any(|name| name == owner.name()))
+        .filter(|(_, (owner, _))| critical(*owner) && (*owner == bus::Owner::Notify) == immersive && !off.iter().any(|name| name == owner.name()))
         .map(|(i, (owner, _))| (i, *owner)).collect()
 }
 

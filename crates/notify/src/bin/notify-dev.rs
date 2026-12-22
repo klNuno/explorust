@@ -1,4 +1,4 @@
-//! notify-dev.exe: runs explorust's toasts beside the running shell. `--post center|clipboard|emoji
+//! notify-dev.exe: runs explorust's toasts beside the running shell. `--post center|quick
 //! [arg]` sends that bus command to a running notify instead (test sessions where the shell's
 //! hotkey hook does not see the keys). `--toast <text>` sends a toast as the helper's package.
 //! `--shell-ready` publishes the shell-ready signal twinui's notification center waits for, when
@@ -25,8 +25,6 @@ fn main() {
     }
     if let Some(i) = args.iter().position(|a| a == "--post") {
         let cmd = match args.get(i + 1).map(String::as_str) {
-            Some("clipboard") => bus::Command::ClipboardHistory,
-            Some("emoji") => bus::Command::EmojiPanel,
             Some("quick") => bus::Command::QuickSettings,
             _ => bus::Command::NotificationCenter,
         };
