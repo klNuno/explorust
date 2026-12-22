@@ -1,12 +1,15 @@
 //! Start's windows and message loop: a message-only command window on the bus, and the resident
 //! menu window, cloaked until a command shows it. Handlers compute what to do under a short borrow
-//! of the state and act after it, since SetForegroundWindow and menus re-enter the window procedure.
+//! of the state and act after it, since SetForegroundWindow re-enters the window procedure.
+//! While something moves, the message loop draws a frame per refresh between messages ([`frame`]);
+//! at rest it waits for the next message and draws nothing.
 
 use crate::apps;
 use crate::layout::{self as L, Hit};
 use crate::power::{self, Power};
-use crate::scene::{RecKind, Start, View};
-use crate::{index, log, menu, model, shortcuts, strings};
+use crate::layout::flyout::At;
+use crate::scene::{Choice, Start, TIP_TIMER, View};
+use crate::{index, log, model, shortcuts, sources, strings};
 use shortcuts::{Key, Shortcut};
 use render::style::{self, Part, WindowStyle};
 use std::cell::{Cell, RefCell};
@@ -15,14 +18,14 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_CLOAK, DwmFlush, DwmSetWindowAttribute,
 };
-use windows::Win32::Graphics::Gdi::ClientToScreen;
+use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::Security::Authentication::Identity::{GetUserNameExW, NameDisplay};
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, INPUT, INPUT_MOUSE, ReleaseCapture, SendInput, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_APPS, VK_DOWN, VK_ESCAPE, VK_F10, VK_LEFT,
+    GetKeyState, INPUT, INPUT_MOUSE, ReleaseCapture, SendInput, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VIRTUAL_KEY, VK_APPS, VK_DOWN, VK_END, VK_ESCAPE, VK_F10, VK_HOME, VK_LEFT,
     VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -31,6 +34,7 @@ use windows_core::{HSTRING, PCWSTR, PWSTR, w};
 mod data;
 mod app_menu;
 mod field;
+mod flyout;
 mod pointer;
 mod position;
 mod search;
@@ -46,6 +50,19 @@ thread_local! {
     static ST: RefCell<Option<Start>> = const { RefCell::new(None) };
     static MENU: Cell<isize> = const { Cell::new(0) };
     static TRACKING: Cell<bool> = const { Cell::new(false) };
+    /// The screen point of the last pointer message, packed as `GetMessagePos` does. Windows also
+    /// sends a move when the window appears or slides under a pointer that rests.
+    static POINTER: Cell<u32> = const { Cell::new(0) };
+    static OPENING: RefCell<Option<Opening>> = const { RefCell::new(None) };
+}
+
+/// The slide up of the window as it opens. Keys typed meanwhile are answered between two steps.
+struct Opening {
+    since: Instant,
+    /// Where it ends, and from how far below, in pixels.
+    at: (i32, i32),
+    slide: f32,
+    frames: u32,
 }
 
 fn with<R>(f: impl FnOnce(&mut Start) -> R) -> Option<R> {
@@ -64,23 +81,10 @@ pub fn run() {
     // SAFETY: COM for this thread only (STA, the UI thread).
     let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
     log::line("start: run");
-    menu::dark();
     if let Err(e) = create() {
         log::line(&format!("start: windows not created: {e}"));
     } else {
-        let mut msg = MSG::default();
-        // SAFETY: a plain message loop on this thread.
-        while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
-            unsafe {
-                // Space on a focused control invokes it, so it must not also queue search text.
-                if !(msg.hwnd == menu_hwnd() && msg.message == WM_KEYDOWN
-                    && msg.wParam.0 as u16 == VK_SPACE.0 && space_activates())
-                {
-                    let _ = TranslateMessage(&msg);
-                }
-                DispatchMessageW(&msg);
-            }
-        }
+        pump();
     }
     ST.with(|c| c.borrow_mut().take());
     // SAFETY: destroys our own window if the loop ended without Shutdown.
@@ -98,6 +102,89 @@ pub fn run() {
         // SAFETY: balances the CoInitializeEx above.
         unsafe { CoUninitialize() };
     }
+}
+
+/// The message loop, until WM_QUIT.
+fn pump() {
+    let mut msg = MSG::default();
+    let mut last = None;
+    loop {
+        if moving() {
+            // SAFETY: a plain message loop on this thread.
+            while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+                if msg.message == WM_QUIT {
+                    return;
+                }
+                dispatch(&msg);
+            }
+            frame(&mut last);
+        } else {
+            last = None;
+            // SAFETY: as above.
+            if unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 <= 0 {
+                return;
+            }
+            dispatch(&msg);
+        }
+    }
+}
+
+fn dispatch(msg: &MSG) {
+    // SAFETY: the message just taken from this thread's queue.
+    unsafe {
+        // Space on a highlighted item opens it, so it must not also queue search text.
+        if !(msg.hwnd == menu_hwnd() && msg.message == WM_KEYDOWN && msg.wParam.0 as u16 == VK_SPACE.0 && space_activates()) {
+            let _ = TranslateMessage(msg);
+        }
+        DispatchMessageW(msg);
+    }
+}
+
+fn moving() -> bool {
+    OPENING.with_borrow(Option::is_some) || with(|s| s.moving()) == Some(true)
+}
+
+/// One frame of everything that moves, then the wait for the screen to show it.
+fn frame(last: &mut Option<Instant>) {
+    /// The first step of a movement, which has no frame before it.
+    const FIRST: f32 = 1.0 / 144.0;
+    let now = Instant::now();
+    let dt = last.replace(now).map_or(FIRST, |last| (now - last).as_secs_f32());
+    slide();
+    with(|s| {
+        if !s.moving() {
+            return;
+        }
+        s.tick(dt);
+        if let Err(e) = s.draw() {
+            log::line(&format!("start frame: {e}"));
+            s.settle();
+        }
+    });
+    // SAFETY: waits for DWM's next composition.
+    let _ = unsafe { DwmFlush() };
+}
+
+/// Moves the opening window one step up.
+fn slide() {
+    let Some((x, y, done)) = OPENING.with_borrow_mut(|opening| {
+        let o = opening.as_mut()?;
+        o.frames += 1;
+        let p = model::open_progress(o.since.elapsed().as_secs_f32() * 1000.0, L::OPEN_MS);
+        Some((o.at.0, o.at.1 + ((1.0 - p) * o.slide).round() as i32, p >= 1.0))
+    }) else {
+        return;
+    };
+    // SAFETY: moves our own window; no state is borrowed, since this re-enters the procedure.
+    let _ = unsafe { SetWindowPos(menu_hwnd(), None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) };
+    if done && let Some(o) = OPENING.take() {
+        log::line(&format!("open: slide {} frames in {:.0} ms", o.frames, o.since.elapsed().as_secs_f32() * 1000.0));
+    }
+}
+
+/// The window goes somewhere else, or away: it no longer slides to where it was opening.
+fn end_opening() {
+    OPENING.take();
 }
 
 fn create() -> windows_core::Result<()> {
@@ -119,8 +206,8 @@ fn create() -> windows_core::Result<()> {
             WS_POPUP,
             0,
             0,
-            L::W as i32,
-            L::H as i32,
+            1,
+            1,
             None,
             None,
             Some(inst.into()),
@@ -138,23 +225,15 @@ fn create() -> windows_core::Result<()> {
         }));
         let scale = position::window_scale(hwnd, 1.0);
         let s = strings::for_langid(render::lang::ui_language());
-        let mut start = Start::new(hwnd, scale, s, user_name())?;
-        if let Some(placement) = position::initial(hwnd, scale) {
-            let (x, y, w, h) = placement.pixels;
+        let placement = position::initial(hwnd, scale);
+        if let Some(L::Placement { pixels: (x, y, w, h), .. }) = placement {
             let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-            start.scale = placement.scale;
-            start.geometry = placement.geometry;
         }
-        let pills = start.buttons;
-        ST.with(|c| *c.borrow_mut() = Some(start));
-        log::line(&format!(
-            "start: resident window ready, cloaked, scale {scale}, {}, pills all {} back {}",
-            if s.french { "fr" } else { "en" },
-            pills.all,
-            pills.back
-        ));
-        data::initialize();
-        search::start(hwnd, (L::LIST_ICON * scale).round() as i32);
+        let (scale, geometry) = placement.map_or((scale, L::Geometry { rows: L::rows_for(0) }), |p| (p.scale, p.geometry));
+        ST.set(Some(Start::new(hwnd, scale, geometry, s, user_name())?));
+        log::line(&format!("start: resident window ready, cloaked, scale {scale}, {}", if s.french { "fr" } else { "en" }));
+        data::request();
+        search::start(hwnd, (L::TILE_ICON * scale).round() as i32);
     }
     Ok(())
 }
@@ -216,42 +295,40 @@ fn foreground(h: HWND) -> bool {
     }
 }
 
-fn toggle(search: bool, msg_time: i32) {
-    let shown = with(|s| (s.shown, s.search_focus)).unwrap_or((false, false));
-    match shown {
-        (true, focus) if search && !focus => {
-            with(|s| s.focus_search());
+/// `monitor` is that of the clicked Start button, 0 from the keyboard.
+fn toggle(search: bool, monitor: isize, msg_time: i32) {
+    match with(|s| (s.shown, s.by_search)).unwrap_or((false, false)) {
+        (true, false) if search => {
+            with(|s| {
+                s.by_search = true;
+                s.focus_search();
+            });
             redraw();
         }
         (true, _) => hide(true, "toggled"),
-        (false, _) => open(search, msg_time),
+        (false, _) => open(search, monitor, msg_time),
     }
 }
 
-fn open(search: bool, msg_time: i32) {
+fn open(search: bool, monitor: isize, msg_time: i32) {
     let t0 = Instant::now();
     search::reset_input();
-    // SAFETY: tick count and window queries.
-    let (queued, prev) = unsafe { ((GetTickCount() as i32).wrapping_sub(msg_time), GetForegroundWindow()) };
+    // SAFETY: a tick count.
+    let queued = unsafe { (GetTickCount() as i32).wrapping_sub(msg_time) };
     let hwnd = menu_hwnd();
-    let Some(bounds) = position::prepare_open(hwnd) else { return };
+    let prev = bus::behind(hwnd);
+    let Some(bounds) = position::prepare_open(hwnd, monitor) else { return };
     let (x, y, w, h) = bounds.pixels;
-    // Rows loaded while recommended files were on must not reach the first frame.
-    let tracked = crate::recent::tracked();
+    let animate = render::kit::animations();
     if with(|s| {
         s.reset();
-        s.gate_files(tracked);
         if let Err(e) = s.resize_surface(w as u32, h as u32) {
             log::line(&format!("start resize: {e}"));
             return false;
         }
-        s.scale = bounds.scale;
-        let old = s.geometry.per_page();
-        s.geometry = bounds.geometry;
-        s.reconcile_pages(old);
-        if search {
-            s.focus_search();
-        }
+        s.resized(bounds.scale, bounds.geometry);
+        s.animate = animate;
+        s.by_search = search;
         if let Err(e) = s.draw() {
             log::line(&format!("start draw: {e}"));
             return false;
@@ -263,31 +340,27 @@ fn open(search: bool, msg_time: i32) {
         return;
     }
     data::request();
+    let mut pointer = POINT::default();
+    // SAFETY: writes a point into a local.
+    if unsafe { GetCursorPos(&mut pointer) }.is_ok() {
+        POINTER.set((pointer.x as u16 as u32) | (pointer.y as u16 as u32) << 16);
+    }
+    let slide = if animate { (L::SLIDE * bounds.scale).round() } else { 0.0 };
     // SAFETY: positions, uncloaks and focuses our own window.
     unsafe {
-        let slide = (L::SLIDE * bounds.scale).round();
         let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y + slide as i32, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
         cloak(hwnd, false);
         let fg = foreground(hwnd);
         let _ = DwmFlush();
-        let first = t0.elapsed().as_secs_f32() * 1000.0;
-        let a = Instant::now();
-        let mut frames = 0;
-        loop {
-            let p = model::open_progress(a.elapsed().as_secs_f32() * 1000.0, L::OPEN_MS);
-            let dy = ((1.0 - p) * slide).round() as i32;
-            let _ = SetWindowPos(hwnd, None, x, y + dy, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-            if p >= 1.0 {
-                break;
-            }
-            let _ = DwmFlush();
-            frames += 1;
-        }
         log::line(&format!(
-            "open{}: key to handler {queued} ms (message time), handler to first presented frame {first:.1} ms, foreground {fg}, slide {frames} frames in {:.0} ms",
+            "open{}: key to handler {queued} ms (message time), handler to first presented frame {:.1} ms, foreground {fg}",
             if search { " on search" } else { "" },
-            a.elapsed().as_secs_f32() * 1000.0
+            t0.elapsed().as_secs_f32() * 1000.0
         ));
+    }
+    // Losing the foreground on the way already closed it again.
+    if animate && with(|s| s.shown) == Some(true) {
+        OPENING.set(Some(Opening { since: Instant::now(), at: (x, y), slide, frames: 0 }));
     }
 }
 
@@ -297,22 +370,25 @@ fn hide(restore: bool, why: &str) {
             return None;
         }
         s.shown = false;
-        s.menu_open = false;
         s.pending_search_keys = None;
         Some(s.prev_fg)
     }) else {
         return;
     };
     let hwnd = menu_hwnd();
+    end_opening();
     end_search_drag();
     pointer::cancel(hwnd);
+    flyout::cancel();
     cloak(hwnd, true);
-    // SAFETY: hands the foreground back to the window that had it, when we still hold it. On a
-    // helper thread: in g1 the call never returned for a UWP frame (ApplicationFrameWindow) and
-    // hung Start's UI thread.
+    // SAFETY: a timer of our own window, on its thread; it may not run.
+    let _ = unsafe { KillTimer(Some(hwnd), TIP_TIMER) };
+    // SAFETY: hands the foreground back to the window that had it, or to the desktop: cloaked,
+    // Start would keep the keys. On a helper thread: in g1 the call never returned for a UWP frame
+    // (ApplicationFrameWindow) and hung Start's UI thread.
     unsafe {
-        if restore && GetForegroundWindow() == hwnd && !prev.is_invalid() && prev != hwnd && IsWindow(Some(prev)).as_bool() {
-            let p = prev.0 as isize;
+        if restore && GetForegroundWindow() == hwnd {
+            let p = bus::or_desktop(prev).0 as isize;
             let _ = std::thread::Builder::new().name("start-restore".into()).spawn(move || {
                 let t = Instant::now();
                 let ok = SetForegroundWindow(HWND(p as _)).as_bool();
@@ -337,7 +413,7 @@ enum Target {
 fn launch(t: Target, from: &'static str) {
     if let Target::App(a) = &t {
         if let Some(u) = with(|s| s.count_use(a)) {
-            crate::sources::save_usage(&u);
+            sources::save_usage(&u);
         }
     }
     let _ = std::thread::Builder::new().name("start-launch".into()).spawn(move || {
@@ -346,7 +422,8 @@ fn launch(t: Target, from: &'static str) {
         let t0 = Instant::now();
         let (what, r) = match &t {
             Target::App(a) => (a.clone(), apps::launch(a)),
-            Target::File(f) => (f.clone(), apps::open_path(f)),
+            // A file by its kind only: the log never says which one.
+            Target::File(f) => ("a file".into(), apps::open_path(f)),
         };
         let ms = t0.elapsed().as_millis();
         match r {
@@ -367,13 +444,6 @@ fn dips(lp: LPARAM, scale: f32) -> (f32, f32) {
     (x / scale, y / scale)
 }
 
-fn screen_point(hwnd: HWND, x: f32, y: f32, scale: f32) -> (i32, i32) {
-    let mut p = POINT { x: (x * scale) as i32, y: (y * scale) as i32 };
-    // SAFETY: converts a point of our own window.
-    let _ = unsafe { ClientToScreen(hwnd, &mut p) };
-    (p.x, p.y)
-}
-
 fn end_search_drag() -> bool {
     if with(|s| std::mem::take(&mut s.search_drag)) != Some(true) {
         return false;
@@ -387,161 +457,120 @@ fn end_search_drag() -> bool {
 fn activate(hit: Hit) {
     enum Act {
         None,
-        Launch(Target, &'static str),
-        PowerMenu,
-        UserMenu,
+        Launch(String, &'static str),
+        Files,
+        Settings,
+        User,
+        Power,
+        Choice(usize),
         Search(usize),
     }
     let act = with(|s| {
         match hit {
-            Hit::Search => {
-                s.focus_search();
-                Act::None
-            }
-            Hit::AllApps => {
-                s.view = View::AllApps;
-                s.scroll = 0.0;
-                s.focus = Hit::Back;
-                s.search_focus = false;
-                s.dirty = true;
-                Act::None
-            }
-            Hit::Back => {
-                if s.view == View::Letters {
-                    s.close_letters();
-                } else {
-                    s.view = View::Main;
-                    s.focus = Hit::AllApps;
-                    s.search_focus = false;
-                    s.dirty = true;
-                }
-                Act::None
-            }
-            Hit::Letter(letter) => {
-                s.select_letter(letter);
-                Act::None
-            }
-            Hit::PageDot(p) => {
-                s.page = p;
-                s.dirty = true;
-                Act::None
-            }
-            Hit::Tile(i) => s.tile_app(i).map_or(Act::None, |a| Act::Launch(Target::App(s.apps[a].aumid.clone()), "grid")),
+            Hit::None => {}
+            Hit::Search => s.focus_search(),
+            Hit::Pinned => s.go(View::Main),
+            Hit::AllApps => s.go(View::AllApps),
+            Hit::Letter(letter) => s.select_letter(letter),
+            Hit::PageDot(page) => s.set_page(page),
+            Hit::Files => return Act::Files,
+            Hit::Settings => return Act::Settings,
+            Hit::User => return Act::User,
+            Hit::Power => return Act::Power,
+            Hit::Choice(i) => return Act::Choice(i),
+            Hit::Action(i) => return Act::Search(i),
             Hit::Row(i) if s.view == View::Search => {
                 s.found.sel = Some(i);
-                Act::Search(0)
+                return Act::Search(0);
             }
-            Hit::Action(i) => Act::Search(i),
-            Hit::Row(i) => {
-                let from = if s.view == View::AllApps { "all apps" } else { "search" };
-                s.row_app(i).map_or(Act::None, |a| Act::Launch(Target::App(s.apps[a].aumid.clone()), from))
-            }
-            Hit::Rec(i) => match s.recs.get(i).map(|r| &r.kind) {
-                Some(RecKind::File(f)) => Act::Launch(Target::File(f.link.clone()), "recommended"),
-                Some(RecKind::App(a)) => Act::Launch(Target::App(a.clone()), "recommended"),
-                None => Act::None,
-            },
-            Hit::Power => Act::PowerMenu,
-            Hit::User => Act::UserMenu,
-            Hit::None => Act::None,
+            Hit::Tile(i) => return s.tile_app(i).map_or(Act::None, |a| Act::Launch(s.apps[a].aumid.clone(), "grid")),
+            Hit::Row(i) => return s.row_app(i).map_or(Act::None, |a| Act::Launch(s.apps[a].aumid.clone(), "all apps")),
         }
+        Act::None
     });
     match act {
-        Some(Act::Launch(t, from)) => launch(t, from),
-        Some(Act::PowerMenu) => power_menu(),
-        Some(Act::UserMenu) => user_menu(),
+        Some(Act::Launch(app, from)) => launch(Target::App(app), from),
+        Some(Act::Files) => {
+            let sent = bus::post(bus::Command::FilesOpen, 0);
+            log::line(&format!("start files: {}", if sent { "asked for" } else { "no component answers" }));
+            hide(false, "files");
+        }
+        Some(Act::Settings) => {
+            search::background("settings", || sources::shell_execute("ms-settings:", None, None));
+            hide(false, "settings");
+        }
+        Some(Act::User) => user_menu(),
+        Some(Act::Power) => power_menu(),
+        Some(Act::Choice(i)) => flyout::choose(i),
         Some(Act::Search(i)) => search::run_action(i),
-        _ => redraw(),
+        Some(Act::None) | None => redraw(),
     }
 }
 
+/// Shows what changed: at once, or with the next frame of [`pump`] while something moves.
 fn redraw() {
     with(|s| {
-        if s.dirty {
+        s.aim();
+        if s.dirty && !s.moving() {
             let _ = s.draw();
         }
     });
 }
 
-/// Runs a popup menu with the state released, marking it open so deactivation keeps Start up.
-fn popup(x: f32, y: f32, items: &[(u32, &str)], up: bool) -> u32 {
-    let Some((hwnd, scale)) = with(|s| {
-        if !s.shown || s.menu_open {
-            return None;
-        }
-        s.menu_open = true;
-        Some((s.hwnd, s.scale))
-    }).flatten() else {
-        return 0;
-    };
-    let (sx, sy) = screen_point(hwnd, x, y, scale);
-    let id = menu::pick(hwnd, sx, sy, items, up);
-    with(|s| s.menu_open = false);
-    data::apply_later(hwnd);
-    id
+const GLYPH_SLEEP: &str = "\u{E708}";
+const GLYPH_SHUTDOWN: &str = "\u{E7E8}";
+const GLYPH_RESTART: &str = "\u{E777}";
+const GLYPH_LOCK: &str = "\u{E72E}";
+const GLYPH_SIGN_OUT: &str = "\u{F3B1}";
+
+/// What a rail button offers, beside it and up from its bottom.
+fn rail_menu(button: Hit, why: &'static str, choices: impl FnOnce(&strings::Strings) -> Vec<(Power, &'static str, &'static str)>) {
+    let Some((list, Some(b), keyboard)) = with(|s| (choices(s.s), s.geometry.rail(button), !s.by_pointer)) else { return };
+    let rows = list.iter().enumerate().map(|(i, &(_, glyph, name))| Choice::new(i as u32, glyph, name)).collect();
+    flyout::open(At::Beside(b), rows, keyboard, move |i| {
+        hide(false, why);
+        power::run(list[i as usize].0);
+    });
 }
 
 fn power_menu() {
-    let Some((st, p)) = with(|s| (s.s, s.geometry.power())) else { return };
-    let id = popup(p.x, p.y - 4.0, &[(10, st.sleep), (11, st.shutdown), (12, st.restart)], true);
-    let action = match id {
-        10 => Power::Sleep,
-        11 => Power::Shutdown,
-        12 => Power::Restart,
-        _ => return,
-    };
-    hide(false, "power");
-    power::run(action);
+    rail_menu(Hit::Power, "power", |s| {
+        vec![(Power::Sleep, GLYPH_SLEEP, s.sleep), (Power::Shutdown, GLYPH_SHUTDOWN, s.shutdown), (Power::Restart, GLYPH_RESTART, s.restart)]
+    });
 }
 
 fn user_menu() {
-    let Some((st, u)) = with(|s| (s.s, s.geometry.user())) else { return };
-    let id = popup(u.x, u.y - 4.0, &[(20, st.lock), (21, st.sign_out)], true);
-    let action = match id {
-        20 => Power::Lock,
-        21 => Power::SignOut,
-        _ => return,
-    };
-    hide(false, "session");
-    power::run(action);
+    rail_menu(Hit::User, "session", |s| vec![(Power::Lock, GLYPH_LOCK, s.lock), (Power::SignOut, GLYPH_SIGN_OUT, s.sign_out)]);
 }
 
+/// The right button on the page opens what the item under it can do. On an open choice it picks it.
 fn context(x: f32, y: f32) {
+    match with(|s| s.hit(x, y)) {
+        Some(Hit::Choice(i)) => return flyout::choose(i),
+        _ if flyout::is_open() => _ = flyout::close(),
+        _ => {}
+    }
     if let Some(hit) = with(|s| s.hit(x, y)) {
-        context_on(hit, x, y);
+        context_on(hit, x, y, false);
     }
 }
 
-fn context_on(hit: Hit, x: f32, y: f32) {
-    if let Hit::Rec(i) = hit {
-        if let Some((file, label)) = with(|s| match &s.recs.get(i)?.kind {
-            RecKind::File(file) => Some((file.clone(), s.s.remove_from_list)),
-            RecKind::App(_) => None,
-        }).flatten()
-            && popup(x, y, &[(31, label)], false) == 31
-        {
-            data::dismiss(file);
-        }
-        return;
+fn context_on(hit: Hit, x: f32, y: f32, keyboard: bool) {
+    match hit {
+        Hit::Row(i) if with(|s| s.view == View::Search) == Some(true) => search::context(i, x, y, keyboard),
+        _ => app_menu::show(hit, x, y, keyboard),
     }
-    if let Hit::Row(i) = hit {
-        if with(|s| s.view == View::Search) == Some(true) {
-            search::context(i, x, y);
-            return;
-        }
-    }
-    app_menu::show(hit, x, y);
 }
 
 fn space_activates() -> bool {
-    with(|s| focused_shortcut(s, Key::Space, false)).flatten().is_some()
+    flyout::is_open() || with(|s| focused_shortcut(s, Key::Space, false)).flatten().is_some()
 }
 
 fn focused_shortcut(s: &Start, key: Key, shift: bool) -> Option<Shortcut> {
     if !s.shown {
         return None;
     }
-    shortcuts::shortcut(key, shift, s.focus, s.view == View::Search, s.search_focus)
+    shortcuts::shortcut(key, shift, s.focus, s.view == View::Search, s.typing())
 }
 
 fn control_key(vk: u16) -> Option<Key> {
@@ -560,7 +589,7 @@ fn shift_down() -> bool {
 }
 
 fn key(vk: u16, repeat: bool) {
-    if field::key(vk) {
+    if flyout::key(vk, repeat) || field::key(vk) {
         return;
     }
     enum Act {
@@ -585,57 +614,35 @@ fn key(vk: u16, repeat: bool) {
                 Shortcut::SearchContext => Act::SearchContext,
             };
         }
-        match vk {
-            v if v == VK_ESCAPE.0 && s.view == View::Letters => Act::Activate(Hit::Back),
-            v if v == VK_ESCAPE.0 => Act::Hide,
-            v if v == VK_TAB.0 => {
-                s.tab(shift_down());
-                Act::None
-            }
-            v if (v == VK_LEFT.0 || v == VK_RIGHT.0 || v == VK_UP.0 || v == VK_DOWN.0) && s.view != View::Search => {
-                let (dx, dy) = match v {
-                    _ if v == VK_LEFT.0 => (-1, 0),
-                    _ if v == VK_RIGHT.0 => (1, 0),
-                    _ if v == VK_UP.0 => (0, -1),
-                    _ => (0, 1),
-                };
-                s.arrow(dx, dy);
-                Act::None
-            }
-            v if v == VK_RETURN.0 && s.view == View::Search => Act::Search(match s.focus {
-                Hit::Action(i) => i,
-                _ => 0,
-            }),
-            v if (v == VK_DOWN.0 || v == VK_UP.0) && s.view == View::Search => {
-                s.focus = Hit::None;
-                s.move_selection(if v == VK_DOWN.0 { 1 } else { -1 });
-                Act::None
-            }
-            v if v == VK_NEXT.0 && s.view == View::Main => {
-                s.page = (s.page + 1).min(s.pages() - 1);
-                s.dirty = true;
-                Act::None
-            }
-            v if v == VK_PRIOR.0 && s.view == View::Main => {
-                s.page = s.page.saturating_sub(1);
-                s.dirty = true;
-                Act::None
-            }
-            _ => Act::None,
+        match VIRTUAL_KEY(vk) {
+            VK_ESCAPE if s.view == View::Letters => s.close_letters(),
+            VK_ESCAPE => return Act::Hide,
+            VK_RETURN if s.view == View::Search => return Act::Search(0),
+            VK_TAB => s.tab(shift_down()),
+            VK_LEFT => s.arrow(-1, 0),
+            VK_RIGHT => s.arrow(1, 0),
+            VK_UP => s.arrow(0, -1),
+            VK_DOWN => s.arrow(0, 1),
+            VK_PRIOR => s.page_key(-1),
+            VK_NEXT => s.page_key(1),
+            VK_HOME => s.edge(false),
+            VK_END => s.edge(true),
+            _ => {}
         }
+        Act::None
     });
     match act {
         Some(Act::Hide) => hide(true, "esc"),
         Some(Act::Search(i)) => search::run_action(i),
         Some(Act::SearchContext) => {
             if let Some((i, b)) = with(|s| s.found.sel.and_then(|i| s.result_box(i).map(|b| (i, b)))).flatten() {
-                search::context(i, b.x + 40.0, b.y + b.h / 2.0);
+                search::context(i, b.x + 40.0, b.middle(), true);
             }
         }
         Some(Act::Activate(h)) => activate(h),
         Some(Act::Context(h)) => {
             if let Some(b) = with(|s| s.box_of(h)).flatten() {
-                context_on(h, b.x + b.w / 2.0, b.y + b.h / 2.0);
+                context_on(h, b.x + b.w / 2.0, b.middle(), true);
             }
         }
         // A key whose character TranslateMessage already queued draws with that character
@@ -653,29 +660,25 @@ fn char_follows() -> bool {
     unsafe { PeekMessageW(&mut msg, Some(hwnd), WM_CHAR, WM_CHAR, PM_NOREMOVE | PM_NOYIELD) }.as_bool()
 }
 
-fn wheel(delta: i16) {
+fn wheel(delta: i16, at: (f32, f32)) {
     with(|s| {
-        match s.view {
-            View::Main if s.pages() > 1 => {
-                s.page = if delta < 0 { (s.page + 1).min(s.pages() - 1) } else { s.page.saturating_sub(1) };
-            }
-            View::Main => return,
-            _ => s.scroll = (s.scroll - delta as f32 / 120.0 * 2.0 * L::ROW_H).clamp(0.0, s.max_scroll()),
-        }
-        s.dirty = true;
-        let _ = s.draw();
+        s.pointer = Some(at);
+        s.wheel(f32::from(delta) / WHEEL_DELTA as f32);
     });
+    redraw();
 }
 
-fn hover(x: Option<(f32, f32)>) {
-    with(|s| {
-        let h = x.map_or(Hit::None, |(x, y)| s.hit(x, y));
-        if h != s.hover {
-            s.hover = h;
-            s.dirty = true;
-            let _ = s.draw();
-        }
-    });
+fn hover(at: Option<(f32, f32)>) {
+    with(|s| s.point(at));
+    redraw();
+}
+
+/// The pointer in the window, in DIPs, from a screen point packed as in a message.
+fn pointer_at(hwnd: HWND, packed: u32, scale: f32) -> (f32, f32) {
+    let mut p = POINT { x: i32::from(packed as i16), y: i32::from((packed >> 16) as i16) };
+    // SAFETY: converts a point for our own window.
+    let _ = unsafe { ScreenToClient(hwnd, &mut p) };
+    (p.x as f32 / scale, p.y as f32 / scale)
 }
 
 unsafe extern "system" fn cmd_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -683,8 +686,8 @@ unsafe extern "system" fn cmd_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
         // SAFETY: the time of the message being handled.
         let mt = unsafe { GetMessageTime() };
         match bus::decode(wp, lp) {
-            Some((bus::Command::StartToggle, _)) => toggle(false, mt),
-            Some((bus::Command::Search, _)) => toggle(true, mt),
+            Some((bus::Command::StartToggle, monitor)) => toggle(false, monitor, mt),
+            Some((bus::Command::Search, _)) => toggle(true, 0, mt),
             Some((bus::Command::Shutdown, _)) => {
                 log::line("start: shutdown asked");
                 ST.with(|c| {
@@ -764,13 +767,6 @@ unsafe extern "system" fn menu_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
             return LRESULT(0);
         }
         WM_DPICHANGED | WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
-            if msg == WM_SETTINGCHANGE {
-                // Settings > Start "Show recommended files..." may have changed.
-                let tracked = crate::recent::tracked();
-                if with(|s| s.gate_files(tracked) && s.shown) == Some(true) {
-                    redraw();
-                }
-            }
             if with(|s| s.shown) == Some(true) {
                 position::queue_rescale(h);
             }
@@ -781,7 +777,7 @@ unsafe extern "system" fn menu_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
             return LRESULT(0);
         }
         WM_ACTIVATE => {
-            if (wp.0 & 0xFFFF) as u32 == WA_INACTIVE && with(|s| s.shown && !s.menu_open) == Some(true) {
+            if (wp.0 & 0xFFFF) as u32 == WA_INACTIVE && with(|s| s.shown) == Some(true) {
                 hide(false, &format!("deactivated, to {}", describe_window(HWND(lp.0 as _))));
             }
         }
@@ -807,6 +803,9 @@ unsafe extern "system" fn menu_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
         }
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
             let (x, y) = dips(lp, scale);
+            if flyout::dismissed_by_press(x, y) {
+                return LRESULT(0);
+            }
             if field::press(x, y, msg == WM_LBUTTONDBLCLK) {
                 if msg == WM_LBUTTONDOWN {
                     // SAFETY: capture our own window to follow a selection outside the field.
@@ -833,7 +832,11 @@ unsafe extern "system" fn menu_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                 // SAFETY: asks for WM_MOUSELEAVE on our window.
                 let _ = unsafe { TrackMouseEvent(&mut tme) };
             }
-            hover(Some((x, y)));
+            // SAFETY: the pointer's place when this message was posted.
+            let at = unsafe { GetMessagePos() };
+            if POINTER.replace(at) != at {
+                hover(Some((x, y)));
+            }
             return LRESULT(0);
         }
         WM_MOUSELEAVE => {
@@ -856,8 +859,25 @@ unsafe extern "system" fn menu_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
             return LRESULT(0);
         }
         WM_MOUSEWHEEL => {
-            wheel(((wp.0 >> 16) & 0xFFFF) as u16 as i16);
+            wheel(((wp.0 >> 16) & 0xFFFF) as u16 as i16, pointer_at(h, lp.0 as u32, scale));
             return LRESULT(0);
+        }
+        WM_TIMER if wp.0 == TIP_TIMER => {
+            // SAFETY: our own timer, which runs once.
+            let _ = unsafe { KillTimer(Some(h), TIP_TIMER) };
+            with(|s| s.show_tip());
+            redraw();
+            return LRESULT(0);
+        }
+        WM_SETCURSOR if (lp.0 & 0xFFFF) as u32 == HTCLIENT => {
+            // SAFETY: the pointer's place, and a cursor shared by the system.
+            unsafe {
+                let (x, y) = pointer_at(h, GetMessagePos(), scale);
+                if with(|s| s.hit(x, y)) == Some(Hit::Search) && let Ok(beam) = LoadCursorW(None, IDC_IBEAM) {
+                    SetCursor(Some(beam));
+                    return LRESULT(1);
+                }
+            }
         }
         _ => {}
     }

@@ -1,5 +1,5 @@
 //! Pure logic behind Start: the pins file, Windows' default pins, the All apps list with its letter
-//! headers, the open easing, Recommended's relative times and the type-to-filter of step 1.
+//! headers, the open easing, a file's place and the type-to-filter of step 1.
 
 /// Windows 11's default Start pins (clean 24H2/25H2 install, no OEM layout), as AUMIDs. Pins whose
 /// app is not installed are dropped when the list is resolved against `shell:AppsFolder`.
@@ -185,19 +185,11 @@ pub fn open_progress(ms: f32, duration: f32) -> f32 {
     bezier(ms / duration, 0.1, 0.9, 0.2, 1.0)
 }
 
-/// Recommended's subtitle for an item touched `secs` ago (English, as Windows writes it).
-pub fn ago(secs: i64, french: bool) -> String {
-    let m = secs / 60;
-    let h = m / 60;
-    let d = h / 24;
-    match (secs, french) {
-        (s, false) if s < 60 => "Just now".into(),
-        (s, true) if s < 60 => "À l'instant".into(),
-        _ if m < 60 => if french { format!("Il y a {m} min") } else { format!("{m}m ago") },
-        _ if h < 24 => if french { format!("Il y a {h} h") } else { format!("{h}h ago") },
-        _ if d < 2 => if french { "Hier".into() } else { "Yesterday".into() },
-        _ => if french { format!("Il y a {d} jours") } else { format!("{d} days ago") },
-    }
+/// Where a file is, as shown beside its name: its folder, without the user's own folder in front.
+pub fn place<'a>(path: &'a str, home: &str) -> &'a str {
+    let folder = path.trim_end_matches('\\').rsplit_once('\\').map_or(path, |(folder, _)| folder);
+    let rest = folder.get(home.len()..).filter(|_| !home.is_empty() && folder[..home.len()].eq_ignore_ascii_case(home));
+    rest.and_then(|rest| rest.strip_prefix('\\')).unwrap_or(folder)
 }
 
 #[cfg(test)]
@@ -243,11 +235,13 @@ mod tests {
     }
 
     #[test]
-    fn relative_times() {
-        assert_eq!(ago(5, false), "Just now");
-        assert_eq!(ago(17 * 60, false), "17m ago");
-        assert_eq!(ago(3 * 3600, true), "Il y a 3 h");
-        assert_eq!(ago(30 * 3600, false), "Yesterday");
-        assert_eq!(ago(5 * 86400, false), "5 days ago");
+    fn a_place_drops_the_users_folder() {
+        let home = r"C:\Users\Zoé";
+        assert_eq!(place(r"C:\Users\zoé\Documents\plans\a.pdf", home), r"Documents\plans");
+        assert_eq!(place(r"D:\work\a.pdf", home), r"D:\work");
+        assert_eq!(place(r"C:\Users\Zoé\a.pdf", home), home, "a file of the folder itself");
+        assert_eq!(place(r"C:\Users\Zoélie\a.pdf", home), r"C:\Users\Zoélie");
+        assert_eq!(place(r"C:\Users\Zo", home), r"C:\Users");
+        assert_eq!(place(r"D:\a.pdf", ""), "D:");
     }
 }

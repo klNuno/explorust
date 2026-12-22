@@ -1,14 +1,11 @@
 //! Refreshes the resident Start catalog without blocking its first frame.
 
-use super::{redraw, with};
+use super::{position, redraw, with};
 use crate::apps::{self, App};
-use crate::layout as L;
-use crate::recent::{self, Recent};
-use crate::recommendations::{Dismissals, RecentKey};
-use crate::scene::RecKind;
-use crate::{layout::Hit, log, refresh::{self, Refresh}, sources};
+use crate::{avatar, layout as L, log, refresh::{self, Refresh}, sources};
+use shelldata::Image;
 use std::cell::RefCell;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
@@ -16,17 +13,11 @@ use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 pub(super) const WM_LOADED: u32 = WM_APP + 1;
 pub(super) const WM_APPLY_DATA: u32 = WM_APP + 4;
 
-pub(super) type Snapshot = refresh::Snapshot<(Vec<App>, i32), Vec<Recent>>;
+pub(super) type Snapshot = refresh::Snapshot<(Vec<App>, i32), Image>;
 
 thread_local! {
     static REFRESH: RefCell<Refresh> = RefCell::default();
     static PENDING: RefCell<Option<Snapshot>> = const { RefCell::new(None) };
-    static DISMISSED: RefCell<Dismissals> = RefCell::default();
-}
-
-pub(super) fn initialize() {
-    DISMISSED.with(|list| list.replace(recent::load_dismissals()));
-    request();
 }
 
 pub(super) fn request() {
@@ -38,35 +29,11 @@ pub(super) fn request() {
 pub(super) fn reset() {
     REFRESH.with(|r| r.replace(Refresh::default()));
     PENDING.with(|p| p.take());
-    DISMISSED.with(|list| list.replace(Dismissals::default()));
-}
-
-pub(super) fn dismiss(file: RecentKey) {
-    let mut next = DISMISSED.with(|list| list.borrow().clone());
-    next.dismiss(file);
-    if let Err(e) = recent::save_dismissals(&next) {
-        log::line(&format!("start: recommendation was not removed: {e}"));
-        return;
-    }
-    with(|s| {
-        s.recs.retain(|rec| !matches!(&rec.kind, RecKind::File(key) if next.contains(key)));
-        if matches!(s.focus, Hit::Rec(_)) {
-            s.focus = Hit::None;
-        }
-        s.hover = Hit::None;
-        s.dirty = true;
-    });
-    DISMISSED.with(|list| list.replace(next));
-    log::line("start: removed one recent file from Recommended");
-    redraw();
-    request();
 }
 
 fn load() {
-    let Some((target, icon_px)) = with(|s| (s.hwnd.0 as isize, (L::TILE_ICON * s.scale).round() as i32)) else {
-        return;
-    };
-    let dismissed = DISMISSED.with(|list| list.borrow().clone());
+    let Some((target, scale)) = with(|s| (s.hwnd.0 as isize, s.scale)) else { return };
+    let icon_px = (L::TILE_ICON * scale).round() as i32;
     let worker = std::thread::Builder::new().name("start-apps".into()).spawn(move || {
         // SAFETY: COM belongs to the worker; the window receives the boxed snapshot by message.
         unsafe {
@@ -74,17 +41,16 @@ fn load() {
             let t = Instant::now();
             let apps = com.then(|| apps::load(icon_px)).flatten();
             let apps_ms = t.elapsed().as_millis();
-            // With no Recommended section (`L::RECOMMENDED`), no recent file is read for it.
-            let recents = if L::RECOMMENDED { recent::load(icon_px, L::REC_COLS * L::REC_ROWS, &dismissed) } else { Vec::new() };
+            let picture = com.then(|| avatar::load((L::AVATAR * scale).round() as u32)).flatten();
             if let Some(apps) = &apps {
                 log::line(&format!(
-                    "apps: {} from shell:AppsFolder in {apps_ms} ms ({} with icons), {} recent files",
+                    "apps: {} from shell:AppsFolder in {apps_ms} ms ({} with icons), account picture {}",
                     apps.len(),
                     apps.iter().filter(|a| a.icon.is_some()).count(),
-                    recents.len(),
+                    if picture.is_some() { "found" } else { "none" },
                 ));
             }
-            let data = Box::into_raw(Box::new(Snapshot { apps: apps.map(|apps| (apps, icon_px)), recents }));
+            let data = Box::into_raw(Box::new(Snapshot { apps: apps.map(|apps| (apps, icon_px)), picture }));
             if PostMessageW(Some(HWND(target as _)), WM_LOADED, WPARAM(0), LPARAM(data as isize)).is_err() {
                 drop(Box::from_raw(data));
             }
@@ -112,14 +78,14 @@ pub(super) fn loaded(snapshot: Snapshot) {
 
 pub(super) fn apply_later(hwnd: HWND) {
     if PENDING.with(|p| p.borrow().is_some()) {
-        // SAFETY: lets the selected menu action finish with the rows it was offered for.
+        // SAFETY: lets the picked choice finish with the rows it was offered for.
         let _ = unsafe { PostMessageW(Some(hwnd), WM_APPLY_DATA, WPARAM(0), LPARAM(0)) };
     }
 }
 
 pub(super) fn apply() {
     let shown = with(|s| {
-        if s.menu_open || s.search_drag {
+        if s.flyout_open() || s.search_drag {
             return false;
         }
         let Some(snapshot) = PENDING.with(|p| p.take()) else { return false };
@@ -141,19 +107,12 @@ pub(super) fn apply() {
                 s.loaded = true;
             }
         }
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
-        let mut recents = snapshot.recents;
-        DISMISSED.with(|list| {
-            let list = list.borrow();
-            recents.retain(|file| !list.contains(&file.key));
-        });
-        if L::RECOMMENDED {
-            s.set_recommended(recents, now);
-        }
-        // A load that began before recommended files were turned off still carries them.
-        s.gate_files(recent::tracked());
+        s.set_picture(snapshot.picture.as_ref());
         if first {
             s.warm();
+            if s.shown && s.geometry.rows != L::rows_for(s.pinned().len()) {
+                position::queue_rescale(s.hwnd);
+            }
         }
         s.shown
     });

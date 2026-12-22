@@ -128,10 +128,10 @@ fn worker(rx: Receiver<(u64, String)>, hwnd: HWND, icon_px: i32) {
         match r {
             Ok((n, next)) => {
                 pending = next;
-                log::line(&format!("index: \"{q}\": {n} files in {:.1} ms{}", t.elapsed().as_secs_f32() * 1000.0, if pending.is_some() { ", cut by a newer query" } else { "" }));
+                log::line(&format!("index: {n} files in {:.1} ms{}", t.elapsed().as_secs_f32() * 1000.0, if pending.is_some() { ", cut by a newer query" } else { "" }));
             }
             Err(e) => {
-                log::line(&format!("index: \"{q}\" failed: {e}"));
+                log::line(&format!("index: query failed: {e}"));
                 post(hwnd, Batch { source: "index", generation, hits: Vec::new(), done: true, ms: t.elapsed().as_secs_f32() * 1000.0 });
             }
         }
@@ -242,7 +242,7 @@ fn run_query(d: &Db, q: &str, generation: u64, hwnd: HWND, icon_px: i32, rx: &Re
             let _ = rowset.ReleaseRows(got, handles.as_ptr(), std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut());
             total += hits.len();
             if first {
-                log::line(&format!("index: \"{q}\": first {} rows at {:.1} ms", hits.len(), t.elapsed().as_secs_f32() * 1000.0));
+                log::line(&format!("index: first {} rows at {:.1} ms", hits.len(), t.elapsed().as_secs_f32() * 1000.0));
                 first = false;
             }
             post(hwnd, Batch { source: "index", generation, hits, done: false, ms: t.elapsed().as_secs_f32() * 1000.0 });

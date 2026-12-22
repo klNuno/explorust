@@ -4,15 +4,15 @@ use super::{redraw, with};
 use crate::{layout as L, log};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
-    MonitorFromWindow,
+    GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
+    MonitorFromPoint, MonitorFromWindow,
 };
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow,
     SetThreadDpiAwarenessContext,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, FindWindowW, GetCursorPos, GetWindowRect, PostMessageW, SWP_NOACTIVATE, SWP_NOZORDER,
+    CreateWindowExW, DestroyWindow, FindWindowExW, FindWindowW, GetWindowRect, PostMessageW, SWP_NOACTIVATE, SWP_NOZORDER,
     SetWindowPos, WINDOW_EX_STYLE, WM_APP, WS_POPUP,
 };
 use windows_core::w;
@@ -45,21 +45,32 @@ fn monitor_info(monitor: HMONITOR) -> Option<MONITORINFO> {
 fn bounds(info: MONITORINFO, scale: f32) -> L::Placement {
     let work = info.rcWork;
     let bottom = L::start_bottom(work.bottom, info.rcMonitor.bottom, taskbar_height(info.rcMonitor));
-    L::fit_work_area(work.left, work.top, work.right, bottom, scale)
+    let pins = with(|s| s.pinned().len()).unwrap_or(0);
+    L::fit_work_area(work.left, work.top, work.right, bottom, scale, L::rows_for(pins))
 }
 
 /// The height of the taskbar on `monitor`, shown or auto-hidden (the hidden bar waits just below
-/// the monitor's bottom edge), None when the primary taskbar is elsewhere.
+/// the monitor's bottom edge), None when that monitor has no bar.
 fn taskbar_height(monitor: RECT) -> Option<i32> {
-    let mut bar = RECT::default();
-    // SAFETY: plain lookups and a rect read on the taskbar window.
-    unsafe {
-        let h = FindWindowW(w!("Shell_TrayWnd"), None).ok()?;
-        GetWindowRect(h, &mut bar).ok()?;
+    let of = |h: HWND| {
+        let mut bar = RECT::default();
+        // SAFETY: a rect read on a taskbar window.
+        unsafe { GetWindowRect(h, &mut bar) }.ok()?;
+        L::bar_height((bar.left, bar.top, bar.right, bar.bottom), (monitor.left, monitor.top, monitor.right, monitor.bottom))
+    };
+    // SAFETY: a plain window lookup.
+    if let Some(height) = unsafe { FindWindowW(w!("Shell_TrayWnd"), None) }.ok().and_then(of) {
+        return Some(height);
     }
-    let height = bar.bottom - bar.top;
-    let on_monitor = bar.left < monitor.right && bar.right > monitor.left && bar.top >= monitor.top && bar.top <= monitor.bottom;
-    (height > 0 && on_monitor).then_some(height)
+    let mut last = None;
+    // SAFETY: as above, from the top-level window found just before.
+    while let Ok(h) = unsafe { FindWindowExW(None, last, w!("Shell_SecondaryTrayWnd"), None) } {
+        if let Some(height) = of(h) {
+            return Some(height);
+        }
+        last = Some(h);
+    }
+    None
 }
 
 fn monitor_scale(rect: RECT, fallback: f32) -> f32 {
@@ -79,26 +90,22 @@ fn monitor_scale(rect: RECT, fallback: f32) -> f32 {
     }
 }
 
+/// Where the window waits, cloaked, before the first opening.
 pub(super) fn initial(hwnd: HWND, scale: f32) -> Option<L::Placement> {
     // SAFETY: reads work-area geometry for our own window.
     let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
     Some(bounds(monitor_info(monitor)?, scale))
 }
 
-pub(super) fn prepare_open(hwnd: HWND) -> Option<L::Placement> {
-    // SAFETY: queries monitor geometry and the current pointer position.
-    unsafe {
-        let current = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-        let mut pt = POINT::default();
-        let target = if GetCursorPos(&mut pt).is_ok() {
-            MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST)
-        } else {
-            current
-        };
-        let info = monitor_info(target)?;
-        let current_scale = with(|s| s.scale)?;
-        Some(bounds(info, monitor_scale(info.rcMonitor, window_scale(hwnd, current_scale))))
-    }
+/// Where to open: on `asked`, the monitor of the Start button that was clicked, else on the
+/// primary one, where Windows opens it from the keyboard whatever the pointer or the focus.
+pub(super) fn prepare_open(hwnd: HWND, asked: isize) -> Option<L::Placement> {
+    let asked = (asked != 0).then(|| monitor_info(HMONITOR(asked as _))).flatten();
+    // SAFETY: a plain query; the primary monitor holds the origin.
+    let primary = unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) };
+    let info = asked.or_else(|| monitor_info(primary))?;
+    let current_scale = with(|s| s.scale)?;
+    Some(bounds(info, monitor_scale(info.rcMonitor, window_scale(hwnd, current_scale))))
 }
 
 pub(super) fn queue_rescale(hwnd: HWND) {
@@ -116,6 +123,8 @@ pub(super) fn rescale(hwnd: HWND) {
     // SAFETY: reads our window's screen coordinates.
     let at_bounds = unsafe { GetWindowRect(hwnd, &mut current) }.is_ok()
         && (current.left, current.top, current.right, current.bottom) == (x, y, x + w, y + h);
+    // The choices open were placed for the old size.
+    super::flyout::close();
     let Some(scale_changed) = with(|s| {
         if at_bounds && next.scale == s.scale && next.geometry == s.geometry {
             return None;
@@ -125,14 +134,11 @@ pub(super) fn rescale(hwnd: HWND) {
             return None;
         }
         let scale_changed = next.scale != s.scale;
-        s.scale = next.scale;
-        let old = s.geometry.per_page();
-        s.geometry = next.geometry;
-        s.reconcile_pages(old);
-        s.scroll = s.scroll.min(s.max_scroll());
-        s.dirty = true;
+        s.resized(next.scale, next.geometry);
+        s.settle();
         Some(scale_changed)
     }).flatten() else { return };
+    super::end_opening();
     // SAFETY: resizes and anchors our borderless, already visible window.
     if !at_bounds {
         let _ = unsafe { SetWindowPos(hwnd, None, x, y, w, h, SWP_NOACTIVATE | SWP_NOZORDER) };

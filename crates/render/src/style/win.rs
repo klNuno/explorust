@@ -119,6 +119,11 @@ fn reg_dword(path: PCWSTR, name: PCWSTR) -> Option<u32> {
         .map(|_| v)
 }
 
+/// The accent colour stored by Settings (`0xAABBGGRR`).
+pub(crate) fn accent_setting() -> Option<u32> {
+    reg_dword(w!(r"Software\Microsoft\Windows\DWM"), w!("AccentColor"))
+}
+
 /// Theme, transparency effects and energy saver as Windows reports them now. `dark` is the
 /// system (shell) theme; [`material::surface_dark`] refines it per surface.
 fn read_env() -> Env {
