@@ -64,6 +64,7 @@ function Sign-Files([string[]]$Paths) {
 
 try {
     Sign-Files (Get-ChildItem -File $payload).FullName
+    python tools/third-party-licenses.py "$payload\THIRD-PARTY-LICENSES.txt"
     $env:EXPLORUST_PAYLOAD = $payload
     cargo +stable-x86_64-pc-windows-gnu build --release --locked -p setup
     Copy-Item target/release/explorust-setup.exe .

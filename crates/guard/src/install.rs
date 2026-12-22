@@ -28,7 +28,7 @@ const STORES: [&str; 2] = ["Root", "TrustedPublisher"];
 /// handlers (image viewer, Task Manager for Win+X).
 pub const GUARD_EXE: &str = "explorust-guard.exe";
 pub const SUPERVISOR_EXE: &str = "explorust-supervisor.exe";
-const FILES: [&str; 15] = [
+const FILES: [&str; 16] = [
     GUARD_EXE,
     SUPERVISOR_EXE,
     crate::switch_events::SWITCH_EXE,
@@ -44,6 +44,7 @@ const FILES: [&str; 15] = [
     crate::folders::VIEWER_EXE,
     "explorust-taskman.exe",
     crate::apps::SETTINGS_EXE,
+    "THIRD-PARTY-LICENSES.txt",
 ];
 
 /// The MFT/USN index (`crates/index`), registered as the service `explorust-index`.
