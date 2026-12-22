@@ -370,7 +370,7 @@ fn watch(arguments: impl Iterator<Item = String>) -> Result<u32, String> {
                 log::line(&format!("switch: requested Exit Explorer for pid {explorer_pid}"));
                 let started = Instant::now();
                 wait_for_original_exit(&retiring, &owner_process, &signals)?;
-                explorer::wait_for_desktop_windows(&preloaded)?;
+                explorer::wait_for_desktop_windows(explorer_pid, &preloaded)?;
                 log::line(&format!("switch: Explorer desktop exited after {} ms", started.elapsed().as_millis()));
                 Ok(true)
             }
@@ -465,37 +465,28 @@ fn finish_recovery(
 fn wait_for_original_exit(original: &Child, owner: &Child, signals: &Signals) -> Result<(), String> {
     let events = [original.handle, owner.handle, signals.rollback.0];
     let started = Instant::now();
-    let mut missing_since = None;
+    let mut quiet_since = started;
     let mut last_stop: Option<Instant> = None;
     loop {
         if Event::is_signalled(CANCEL_FOR_RESTORE) {
             return Err("turning off explorust while Explorer's exit is pending".into());
         }
-        match wait_any(&events, Some(200)) {
+        match wait_any(&events, Some(100)) {
             Some(0) => return Ok(()),
             Some(_) => return Err("the switch ended while Explorer's exit was pending".into()),
             None => {}
         }
         let file_operations = taskbar::explorer_file_operations();
-        // A copy restarts the grace: Explorer is only ended a full grace after the last one.
-        let missing = if file_operations || taskbar::owns_tray(original.pid) {
-            missing_since = None;
-            None
-        } else {
-            Some(missing_since.get_or_insert_with(Instant::now).elapsed())
-        };
-        match policy::retiring_exit(started.elapsed(), missing, file_operations) {
+        if file_operations {
+            quiet_since = Instant::now();
+        }
+        match policy::retiring_exit(started.elapsed(), quiet_since.elapsed(), file_operations) {
             RetiringExit::Wait => {}
             RetiringExit::GiveUp => return Err("Explorer did not exit within the handoff budget".into()),
-            // An Explorer that crashed on its way out keeps its process on the error box.
             RetiringExit::Stop if last_stop.is_none_or(|last| last.elapsed() >= Duration::from_secs(2)) => {
                 last_stop = Some(Instant::now());
                 if stop_retiring(original)? {
-                    log::line(&format!(
-                        "switch: Explorer pid {} lost its taskbar {} ms ago and did not exit; stopped it",
-                        original.pid,
-                        missing.unwrap_or_default().as_millis()
-                    ));
+                    log::line(&format!("switch: ended Explorer pid {} after {} ms", original.pid, started.elapsed().as_millis()));
                 }
             }
             RetiringExit::Stop => {}

@@ -4,7 +4,7 @@
 use crate::startup_retry::SessionStartup;
 use crate::app_host::{WINDOWS_HOST, WINDOWS_HOST_FLAG};
 use crate::app_runtime::Runtime;
-use crate::{actions, components, events, guardwatch, keyhost, launch_timing, log, minimized, problem, reopen, selftest};
+use crate::{actions, components, events, guardwatch, keyhost, launch_timing, log, minimized, problem, reopen, selftest, wallpaper};
 use std::sync::mpsc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -541,6 +541,7 @@ fn restart(code: i32, folders: &[String]) -> i32 {
 
 fn shutdown(code: i32) -> i32 {
     keyhost::stop();
+    wallpaper::release(std::process::id());
     components::shutdown_all();
     if code != RELOAD && code != launch_timing::GRAPHICS_LOST as i32 {
         minimized::restore();

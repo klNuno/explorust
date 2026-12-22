@@ -175,6 +175,7 @@ pub fn post_exit(
     }
     arm()?;
     quiet_crash_box(pid);
+    guard::wallpaper::release(pid);
     // SAFETY: this is the taskbar's Exit Explorer command, with no pointer arguments.
     unsafe { PostMessageW(Some(tray), EXIT_EXPLORER, WPARAM(0), LPARAM(0)) }
         .map_err(|e| format!("request Exit Explorer: {e}"))?;
@@ -206,15 +207,15 @@ fn quiet_crash_box(pid: u32) {
     }
 }
 
-pub fn wait_for_desktop_windows(preloaded: &Preloaded) -> Result<(), String> {
+/// `retired`: the Explorer that just ended, whose windows Windows can take a moment to destroy.
+pub fn wait_for_desktop_windows(retired: u32, preloaded: &Preloaded) -> Result<(), String> {
     let started = Instant::now();
     loop {
-        if let Some((_, owner)) = taskbar::explorer_window() {
+        if let Some((_, owner)) = taskbar::explorer_window_except(Some(retired)) {
             return Err(format!("Windows restarted Explorer as pid {owner}"));
         }
-        let desktop_window = windows(w!("Progman"))
-            .into_iter()
-            .any(|(_, owner, _)| taskbar::is_explorer(owner));
+        let desktop_window = taskbar::owns_tray(retired)
+            || windows(w!("Progman")).into_iter().any(|(_, owner, _)| owner == retired || taskbar::is_explorer(owner));
         // Wait until every original Explorer folder window is gone before handing over to Files.
         if !desktop_window && user_windows(preloaded).is_empty() {
             return Ok(());
@@ -222,6 +223,6 @@ pub fn wait_for_desktop_windows(preloaded: &Preloaded) -> Result<(), String> {
         if started.elapsed() >= CLOSE_BUDGET {
             return Err("Explorer windows stayed open after the original desktop process exited".into());
         }
-        std::thread::sleep(Duration::from_millis(200));
+        std::thread::sleep(Duration::from_millis(50));
     }
 }

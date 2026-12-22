@@ -13,7 +13,7 @@ use windows::Win32::Graphics::Gdi::{
     SelectObject,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, DI_NORMAL, DrawIconEx, GetWindowThreadProcessId, HICON, IsWindow, PostMessageW,
+    AllowSetForegroundWindow, DI_NORMAL, DrawIconEx, FindWindowW, GetWindowThreadProcessId, HICON, IsWindow, IsWindowVisible, PostMessageW,
     RegisterWindowMessageW, SendNotifyMessageW, HWND_BROADCAST,
 };
 use windows_core::w;
@@ -179,13 +179,27 @@ pub fn forward(icon: &Icon, ev: Event, x: i32, y: i32) {
     }
 }
 
-/// Tells running apps the tray exists, so they add their icons again.
+/// How long the desktop part gets to show its window before apps are told of the taskbar.
+const DESKTOP_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Tells running apps the tray exists, so they add their icons again. Wallpaper apps look for
+/// `Progman` on that same message, once: it goes out when the desktop part has made it.
 pub fn broadcast_created() {
-    // SAFETY: registers a message name and broadcasts it without waiting.
-    unsafe {
-        let m = RegisterWindowMessageW(w!("TaskbarCreated"));
-        let ok = SendNotifyMessageW(HWND_BROADCAST, m, WPARAM(0), LPARAM(0)).is_ok();
-        log::line(&format!("TaskbarCreated {m:#x} broadcast: {ok}"));
+    let send = || {
+        let start = std::time::Instant::now();
+        // SAFETY: window lookups, then a registered message broadcast without waiting.
+        unsafe {
+            let shown = || FindWindowW(w!("Progman"), None).is_ok_and(|desktop| IsWindowVisible(desktop).as_bool());
+            while !shown() && start.elapsed() < DESKTOP_WAIT {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            let m = RegisterWindowMessageW(w!("TaskbarCreated"));
+            let ok = SendNotifyMessageW(HWND_BROADCAST, m, WPARAM(0), LPARAM(0)).is_ok();
+            log::line(&format!("TaskbarCreated {m:#x} broadcast: {ok} ({} ms for the desktop)", start.elapsed().as_millis()));
+        }
+    };
+    if let Err(e) = std::thread::Builder::new().name("taskbar-created".into()).spawn(send) {
+        log::line(&format!("TaskbarCreated not broadcast: {e}"));
     }
 }
 

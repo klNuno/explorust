@@ -239,18 +239,23 @@ pub fn file_operation_blocks(owner_is_explorer: bool, visible: bool, hidden_for:
 #[derive(Debug, PartialEq, Eq)]
 pub enum RetiringExit {
     Wait,
-    /// Its taskbar is gone: end the process and carry on with the switch.
+    /// End the process and carry on with the switch.
     Stop,
     /// Hand the session back to recovery.
     GiveUp,
 }
 
-/// The live switch after Exit Explorer: `tray_missing_for` is how long the retiring Explorer has
-/// had no taskbar, `None` while it still owns one.
-pub fn retiring_exit(elapsed: Duration, tray_missing_for: Option<Duration>, file_operations: bool) -> RetiringExit {
+/// What Explorer gets after Exit Explorer before the live switch ends it: time to write its state,
+/// no more. Left alone it takes from 1.6 s to over a minute to leave, with nothing to wait for (a
+/// slow shell extension, its own start still running).
+pub const EXPLORER_EXIT_GRACE: Duration = Duration::from_secs(1);
+
+/// The live switch after Exit Explorer: `quiet_for` is the time since then, or since the last file
+/// operation Explorer was seen running.
+pub fn retiring_exit(elapsed: Duration, quiet_for: Duration, file_operations: bool) -> RetiringExit {
     if elapsed >= DESKTOP_RECOVERY_LIMIT {
         RetiringExit::GiveUp
-    } else if !file_operations && tray_missing_for.is_some_and(|missing| missing >= RETIRING_EXPLORER_GRACE) {
+    } else if !file_operations && quiet_for >= EXPLORER_EXIT_GRACE {
         RetiringExit::Stop
     } else {
         RetiringExit::Wait
@@ -397,19 +402,16 @@ mod tests {
     }
 
     #[test]
-    fn explorer_crashing_on_exit_is_stopped_not_rolled_back() {
-        let secs = Duration::from_secs;
-        // His PC: the taskbar went 5.4 s after Exit Explorer was posted and the process sat on an
-        // access violation box for 8.5 s more. The switch must keep waiting, then end it.
-        assert_eq!(retiring_exit(secs(6), Some(Duration::from_millis(5_400)), false), RetiringExit::Wait);
-        assert_eq!(retiring_exit(secs(9), Some(secs(9)), false), RetiringExit::Wait);
-        assert_eq!(retiring_exit(secs(11), Some(RETIRING_EXPLORER_GRACE), false), RetiringExit::Stop);
-        // A copy still running in it is never cut off; the budget bounds the wait.
-        assert_eq!(retiring_exit(secs(60), Some(secs(59)), true), RetiringExit::Wait);
-        assert_eq!(retiring_exit(DESKTOP_RECOVERY_LIMIT, Some(secs(150)), true), RetiringExit::GiveUp);
-        assert_eq!(retiring_exit(DESKTOP_RECOVERY_LIMIT, None, false), RetiringExit::GiveUp);
-        // A taskbar still owned is a slow exit, not a crash.
-        assert_eq!(retiring_exit(secs(40), None, false), RetiringExit::Wait);
+    fn the_switch_ends_explorer_a_second_after_asking_it_to_leave() {
+        let (secs, ms) = (Duration::from_secs, Duration::from_millis);
+        assert_eq!(retiring_exit(ms(300), ms(300), false), RetiringExit::Wait);
+        assert_eq!(retiring_exit(ms(1_000), ms(1_000), false), RetiringExit::Stop);
+        // A copy still running in it is never cut off, and what follows it gets the same second;
+        // the budget bounds the wait.
+        assert_eq!(retiring_exit(secs(60), Duration::ZERO, true), RetiringExit::Wait);
+        assert_eq!(retiring_exit(secs(61), ms(400), false), RetiringExit::Wait);
+        assert_eq!(retiring_exit(secs(62), ms(1_400), false), RetiringExit::Stop);
+        assert_eq!(retiring_exit(DESKTOP_RECOVERY_LIMIT, Duration::ZERO, true), RetiringExit::GiveUp);
     }
 
     #[test]
