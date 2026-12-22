@@ -126,6 +126,18 @@ pub fn activate(h: HWND) -> bool {
     }
 }
 
+/// `activate`, else through explorust-keys.exe: over an elevated window the medium explorust may
+/// be refused (a UWP frame above all), and that one has UI access. Tells what came of it.
+pub fn bring_forward(h: HWND) -> &'static str {
+    if activate(h) {
+        "foreground"
+    } else if bus::post(bus::Command::Activate, h.0 as isize) {
+        "not foreground, asked explorust-keys"
+    } else {
+        "not foreground"
+    }
+}
+
 /// Minimizes like the window's own button, so Windows asks the shell hook where to animate.
 pub fn minimize(h: HWND) {
     // SAFETY: posts a system command to the window.

@@ -111,7 +111,7 @@ impl Model {
     /// The foreground window changed; true when the buttons change.
     pub fn set_active(&mut self, hwnd: Option<Hwnd>) -> bool {
         if self.active == hwnd {
-            return false;
+            return hwnd.is_some_and(|h| self.set_flash(h, false));
         }
         self.active = hwnd;
         if let Some(h) = hwnd {
@@ -135,6 +135,11 @@ impl Model {
     }
 
     pub fn groups(&self) -> Vec<Group> {
+        self.groups_of(|_| true)
+    }
+
+    /// The buttons of a bar that shows only some windows, every pin among them.
+    pub fn groups_of(&self, shows: impl Fn(Hwnd) -> bool) -> Vec<Group> {
         let mut out: Vec<Group> = Vec::new();
         for (i, pin) in self.pins.iter().enumerate() {
             if out.iter().any(|g| g.key == pin.key) {
@@ -142,7 +147,7 @@ impl Model {
             }
             out.push(Group { key: pin.key.clone(), pin: Some(i), wins: Vec::new(), flashing: false });
         }
-        for w in &self.wins {
+        for w in self.wins.iter().filter(|w| shows(w.hwnd)) {
             // A window with no AppUserModelID is keyed by its exe path; Explorer gives it to the
             // pin whose shortcut starts that exe, whatever AppUserModelID the shortcut carries.
             let to_pin = |g: &Group| g.pin.is_some_and(|p| self.pins[p].target.as_deref() == Some(w.key.as_str()));
@@ -221,6 +226,16 @@ mod tests {
         m.upsert(12, "settings");
         m.upsert(13, "notepad");
         m
+    }
+
+    #[test]
+    fn a_bar_of_some_windows_keeps_every_pin_and_its_own_flashes() {
+        let mut m = model();
+        m.set_flash(13, true);
+        let g = m.groups_of(|h| h == 10 || h == 12);
+        let shown: Vec<_> = g.iter().map(|g| (g.key.as_str(), g.wins.as_slice(), g.flashing)).collect();
+        assert_eq!(shown, [("edge", &[][..], false), ("calc", &[], false), ("notepad", &[10], false), ("settings", &[12], false)]);
+        assert_eq!(m.click(&g[2], false), Action::Activate(10), "one window there: no chooser");
     }
 
     #[test]
@@ -334,5 +349,17 @@ mod tests {
         assert!(m.groups()[3].flashing);
         m.set_active(Some(12));
         assert!(!m.groups()[3].flashing);
+    }
+
+    #[test]
+    fn flash_clears_when_the_window_was_already_the_active_one() {
+        // A program can name its window active through ITaskbarList before Windows lets it in front:
+        // the button flashes, then the user clicks the window.
+        let mut m = model();
+        m.set_active(Some(12));
+        m.set_flash(12, true);
+        assert!(m.set_active(Some(12)));
+        assert!(!m.groups()[3].flashing);
+        assert!(!m.set_active(Some(12)));
     }
 }

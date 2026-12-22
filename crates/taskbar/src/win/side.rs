@@ -3,7 +3,7 @@
 //! settings glyphs with their live state, the clock and show desktop. The bar owns one `Side` and
 //! hands it its mouse events, WM_COPYDATA and status messages.
 
-use super::{context, fullscreen, log, menu, tips};
+use super::{context, log, menu, tips};
 use super::popup::{self, Flyout, Popup};
 use super::proto::{FlyoutCells, Proto};
 use super::status::Status;
@@ -281,6 +281,17 @@ impl Side {
         changed
     }
 
+    /// A click on `hit` hides its tip until the pointer moves on (`right::gate_tip`).
+    pub fn mute_tip(&mut self, hit: Option<Hit>) {
+        self.mute(crate::right::tip(hit, None, false));
+    }
+
+    /// The same for any item, such as Start, whose tip would come up over the menu it opened.
+    pub fn mute(&mut self, tip: Option<Tip>) {
+        self.leave_tip();
+        self.tip_muted = tip;
+    }
+
     pub fn leave_tip(&mut self) {
         self.tip_hover = None;
         self.tip = None;
@@ -298,6 +309,12 @@ impl Side {
         let _ = unsafe { KillTimer(Some(cx.hwnd), TIMER_TIP) };
         let Some(target) = self.tip_hover else { return };
         match target {
+            // A secondary bar gives its clock's tip and place the same way.
+            Tip::Clock if task_tip.is_some() => {
+                if let Some((label, anchor)) = task_tip {
+                    self.show_tip(&label, anchor, cx);
+                }
+            }
             Tip::Start | Tip::Pin(_) => {
                 if let Some((label, anchor)) = task_tip {
                     self.show_tip(&label, anchor, cx);
@@ -611,12 +628,11 @@ impl Side {
         None
     }
 
-    /// The foreground changed: tell the AppBars whether a window now covers the monitor.
-    pub fn on_foreground(&mut self, fg: HWND, cx: &Ctx) -> Asks {
+    /// The foreground changed: tell the AppBars whether a window now covers their monitor.
+    pub fn on_foreground(&mut self, fg: HWND, moved: bool, cx: &Ctx) -> Asks {
         let mut a = Asks::default();
-        let covered = fullscreen::covered_monitors(fg);
         let mut p = self.proto.get();
-        if p.appbars.set_fullscreen(&cx.monitor, covered) {
+        if p.appbars.front_changed(&cx.monitor, fg, moved) {
             a.topmost = Some(!p.appbars.fullscreen);
         }
         a
@@ -624,13 +640,13 @@ impl Side {
 }
 
 
-/// Opens Windows' quick settings like a click on Windows 11's network, volume or battery icons:
+/// Opens Windows' quick settings, or closes them, like a click on the network, volume or battery icons:
 /// the notify part when it replies that it handled the command, else Win+A, which Windows' own
 /// host answers without explorer (`.agents/research/twinui.md`). Win+A comes from
 /// explorust-keys.exe when it takes the request (its UI access reaches past an elevated
 /// foreground window, where this process's SendInput is dropped), else from here. On a thread of
 /// its own: the reply is a cross-thread send the bar must not wait on.
-fn quick_settings() {
+pub fn quick_settings() {
     let _ = std::thread::Builder::new().name("quick-settings".into()).spawn(|| {
         let sent = bus::send(bus::Command::QuickSettings, 0, 500);
         let answer = crate::quick::answer(sent);

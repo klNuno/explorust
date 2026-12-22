@@ -14,7 +14,10 @@ pub struct AppBarHost {
     pub bars: AppBars,
     /// Whether the taskbar's own monitor is fullscreen.
     pub fullscreen: bool,
-    fullscreen_monitors: Vec<HMONITOR>,
+    /// The covered monitors, each with the window that covers it.
+    covers: Vec<(HMONITOR, isize)>,
+    /// The window in front and its monitor when `covers` was last read.
+    front: (isize, Option<HMONITOR>),
     fullscreen_bars: HashSet<isize>,
     logged_raw: bool,
 }
@@ -33,7 +36,7 @@ pub fn to_rect(r: RECT) -> Rect {
 impl AppBarHost {
     pub fn new() -> AppBarHost {
         AppBarHost {
-            bars: AppBars::default(), fullscreen: false, fullscreen_monitors: Vec::new(),
+            bars: AppBars::default(), fullscreen: false, covers: Vec::new(), front: (0, None),
             fullscreen_bars: HashSet::new(), logged_raw: false,
         }
     }
@@ -113,11 +116,14 @@ impl AppBarHost {
         }
     }
 
-    /// Updates AppBars and returns whether the taskbar's own fullscreen state changed.
-    pub fn set_fullscreen(&mut self, taskbar_monitor: &RECT, monitors: Vec<HMONITOR>) -> bool {
-        let primary = fullscreen::monitor_at(taskbar_monitor);
-        let on = monitors.contains(&primary);
-        self.fullscreen_monitors = monitors;
+    /// `front` came to the front, or a covering window changed: tells the AppBars, and returns
+    /// whether the taskbar's own fullscreen state changed. `moved`: only the place of a window did,
+    /// so the others are looked at when `front` changed monitor, not at each step of a drag.
+    pub fn front_changed(&mut self, taskbar_monitor: &RECT, front: HWND, moved: bool) -> bool {
+        let on = fullscreen::monitor_of(front);
+        let last = std::mem::replace(&mut self.front, (front.0 as isize, on));
+        self.covers = fullscreen::covers(&self.covers, front, on, !moved || last != self.front);
+        let on = self.covers(taskbar_monitor);
         self.notify_fullscreen();
         if on == self.fullscreen {
             return false;
@@ -127,15 +133,29 @@ impl AppBarHost {
         true
     }
 
+    /// Whether an app covers the monitor at `bounds`.
+    pub fn covers(&self, bounds: &RECT) -> bool {
+        self.is_covered(fullscreen::monitor_at(bounds))
+    }
+
+    fn is_covered(&self, monitor: HMONITOR) -> bool {
+        self.covers.iter().any(|(m, _)| *m == monitor)
+    }
+
+    /// Whether `window` covers a monitor.
+    pub fn is_cover(&self, window: HWND) -> bool {
+        self.covers.iter().any(|(_, w)| *w == window.0 as isize)
+    }
+
     fn notify_fullscreen(&mut self) {
-        if self.fullscreen_monitors.is_empty() && self.fullscreen_bars.is_empty() {
+        if self.covers.is_empty() && self.fullscreen_bars.is_empty() {
             return;
         }
         for bar in self.bars.bars.iter().filter(|bar| bar.callback != 0) {
             let hwnd = HWND(bar.hwnd as _);
             // SAFETY: the monitor query and the callback message use the registered window handle.
             let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
-            let on = self.fullscreen_monitors.contains(&monitor);
+            let on = self.is_covered(monitor);
             let changed = if on { self.fullscreen_bars.insert(bar.hwnd) } else { self.fullscreen_bars.remove(&bar.hwnd) };
             if changed {
                 let _ = unsafe { PostMessageW(Some(hwnd), bar.callback, WPARAM(ab::ABN_FULLSCREENAPP as usize), LPARAM(on as isize)) };

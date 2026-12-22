@@ -114,7 +114,6 @@ fn show_at(owner: HWND, cm: &IContextMenu, at: POINT, items: bool, classic: bool
         key,
         items,
         more: more_label(),
-        owner,
         at,
         t0,
         fill: Some(&mut fill),
@@ -281,7 +280,7 @@ fn show_worker(defview: HWND, view: &IShellView, fv: &IFolderView2, at: POINT, t
     if classic {
         return more();
     }
-    let req = popup::Request { src: popup::Src::Worker(gn), key: ITEMS_KEY.to_owned(), items: true, more: more_label(), owner: defview, at, t0, fill: None };
+    let req = popup::Request { src: popup::Src::Worker(gn), key: ITEMS_KEY.to_owned(), items: true, more: more_label(), at, t0, fill: None };
     let pick = popup::run(req);
     let routed = match &pick {
         Some(popup::Pick::Command(_, verb)) => route_clipboard(route, verb),

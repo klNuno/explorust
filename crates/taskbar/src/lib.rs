@@ -1,4 +1,5 @@
-//! explorust's taskbar: `Shell_TrayWnd` on the primary monitor's bottom edge, with Start, task
+//! explorust's taskbar: `Shell_TrayWnd` on the primary monitor's bottom edge (and, with
+//! `MMTaskbarEnabled`, a `Shell_SecondaryTrayWnd` on each other one's), with Start, task
 //! buttons from live windows (grouped by AppUserModelID, pins first) and the clock. It reserves
 //! the work area, answers the shell hook (minimize animations land on the buttons) and the bus
 //! commands Win+1..9, Win+T and Shutdown.
@@ -11,6 +12,7 @@
 pub mod anchor;
 pub mod appbar;
 pub mod appcommand;
+pub mod displays;
 pub mod geom;
 pub mod icon_order;
 pub mod jump;

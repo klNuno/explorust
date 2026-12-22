@@ -99,6 +99,8 @@ enum Outcome {
 fn show(result: Result<Outcome, String>) -> u32 {
     let details = log::dir().join("guard.log").display().to_string();
     match result {
+        // Nothing to say: the taskbar on screen shows it, and a dialog would need a click each time.
+        Ok(Outcome::Running) => log::line("switch: explorust is running"),
         Ok(Outcome::CancelledForRestore | Outcome::ExplorerRestarted) => {}
         Ok(Outcome::AlreadyRunning) => ui::tell(
             Icon::Info,
@@ -118,15 +120,6 @@ fn show(result: Result<Outcome, String>) -> u32 {
             tr(
                 "explorust reste installé et démarrera à la prochaine ouverture de session.",
                 "explorust remains installed and will start at the next sign-in.",
-            ),
-            None,
-        ),
-        Ok(Outcome::Running) => ui::tell(
-            Icon::Info,
-            tr("explorust est lancé", "explorust is running"),
-            tr(
-                "Votre session utilise maintenant explorust.",
-                "This session is now using explorust.",
             ),
             None,
         ),

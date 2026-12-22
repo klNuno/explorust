@@ -124,14 +124,14 @@ pub const TASKBAR: &[Section] = &[
             toggle("Automatically hide the taskbar", "Masquer automatiquement la barre des tâches", Store::AutoHide, 0, Works),
             toggle("Show badges on taskbar apps", "Afficher les badges sur les applications de la barre des tâches", Store::Advanced("TaskbarBadges"), 1, Works),
             toggle("Show flashing on taskbar apps", "Afficher le clignotement sur les applications de la barre des tâches", Store::Advanced("TaskbarFlashing"), 1, Works),
-            toggle("Show my taskbar on all displays", "Afficher ma barre des tâches sur tous les écrans", Store::Advanced("MMTaskbarEnabled"), 0, Coming),
+            toggle("Show my taskbar on all displays", "Afficher ma barre des tâches sur tous les écrans", Store::Advanced("MMTaskbarEnabled"), 0, Works),
             choices(
                 "When using multiple displays, show my taskbar apps on",
                 "Lors de l’utilisation de plusieurs écrans, afficher mes applications de barre des tâches sur",
                 Store::Advanced("MMTaskbarMode"),
                 MULTI_MODE,
                 0,
-                Coming,
+                Works,
             ),
             toggle(
                 "Select the far corner of the taskbar to show the desktop",
@@ -364,6 +364,6 @@ mod tests {
                 assert!(list.iter().any(|c| c.0 == item.default), "{} default", item.en);
             }
         }
-        assert_eq!(counts(&[TASKBAR, START]), (7, 19));
+        assert_eq!(counts(&[TASKBAR, START]), (9, 19));
     }
 }

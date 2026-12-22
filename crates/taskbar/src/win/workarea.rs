@@ -61,3 +61,15 @@ impl Drop for WorkArea {
         set(self.old);
     }
 }
+
+/// Sets the work area of the monitor at `monitor` (any one) to `want` unless it already is.
+/// SPI_SETWORKAREA applies to the monitor that holds the rect.
+pub fn apply_on(monitor: RECT, want: RECT) {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFO};
+    let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    // SAFETY: reads a monitor's work area into a local.
+    let read = unsafe { GetMonitorInfoW(super::fullscreen::monitor_at(&monitor), &mut mi) }.as_bool();
+    if read && mi.rcWork != want {
+        set(want);
+    }
+}
