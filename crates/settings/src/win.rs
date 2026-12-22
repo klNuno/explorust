@@ -1,12 +1,17 @@
-use crate::view::{self, Action, Hit, Model, Page, Scene, tr};
-use render::style::{self, Document, Material, Part, Style};
+use crate::pictures;
+use crate::view::{self, Action, Ground, Hit, Model, Page, Scene, tr};
+use render::kit;
+use render::style::{self, Document, Part, Style};
+use settings::layout::{MIN_H, MIN_W, START_H, START_W};
+use settings::options::TASKBAR;
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::process::Command;
+use std::time::Instant;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::{DWMWA_COLOR_DEFAULT, DWMWCP_ROUND};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint, GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
+    BeginPaint, EndPaint, GetMonitorInfoW, InvalidateRect, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
     PAINTSTRUCT,
 };
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
@@ -24,8 +29,8 @@ use input::window_proc;
 const CLASS: PCWSTR = w!("explorust.Settings");
 const TIMER_SAVE: usize = 1;
 const WM_MOUSELEAVE: u32 = 0x02A3;
-const MIN_WIDTH: i32 = 800;
-const MIN_HEIGHT: i32 = 440;
+/// The thread of [`pictures`] read something.
+pub const WM_PICTURES: u32 = WM_APP + 1;
 
 thread_local! {
     static UI: RefCell<Option<Window>> = const { RefCell::new(None) };
@@ -38,11 +43,17 @@ struct Window {
     model: Model,
     scene: Scene,
     hits: Vec<Hit>,
+    /// The scroll `hits` were placed with.
+    drawn_scroll: f32,
     pressed: Option<Action>,
     dragging: Option<Hit>,
     pending_opacity: Option<(Part, u8)>,
     tracking: bool,
     exe: PathBuf,
+    /// The width the wallpaper was last read at.
+    picture_width: u32,
+    /// When the last frame was drawn, while something moves.
+    last: Option<Instant>,
     /// The opaque fill under the layers while no material is drawn ([`settings::backdrop::fill`]).
     base: Option<[f32; 4]>,
 }
@@ -145,8 +156,8 @@ pub fn run() -> Result<()> {
             WS_OVERLAPPEDWINDOW,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            928,
-            685,
+            START_W as i32,
+            START_H as i32,
             None,
             None,
             Some(instance.into()),
@@ -168,8 +179,8 @@ pub fn run() -> Result<()> {
         };
         if GetMonitorInfoW(monitor, &mut info).as_bool() {
             let area = info.rcWork;
-            let width = ((928.0 * scale) as i32).min(area.right - area.left);
-            let height = ((685.0 * scale) as i32).min(area.bottom - area.top);
+            let width = ((START_W * scale) as i32).min(area.right - area.left);
+            let height = ((START_H * scale) as i32).min(area.bottom - area.top);
             let x = area.left + (area.right - area.left - width) / 2;
             let y = area.top + (area.bottom - area.top - height) / 2;
             let _ = SetWindowPos(
@@ -190,11 +201,13 @@ pub fn run() -> Result<()> {
         let scene = Scene::new(surface, &exe.to_string_lossy())?;
         let doc = Document::load();
         let model = Model {
-            page: Page::Taskbar,
+            page: Page::ALL[0],
             hovered: None,
             focused: None,
-            dropdown: None,
-            menu: None,
+            keyboard: false,
+            accent: kit::accent(),
+            light: registry::light_theme(),
+            undo: None,
             values: read_values(),
             scroll: 0.0,
             fr,
@@ -209,15 +222,19 @@ pub fn run() -> Result<()> {
                 scale,
                 px,
                 hits: Vec::new(),
+                drawn_scroll: 0.0,
                 pressed: None,
                 dragging: None,
                 pending_opacity: None,
                 tracking: false,
                 exe,
+                picture_width: 0,
+                last: None,
                 base,
             })
         });
         with(Window::redraw);
+        with(|ui| ui.read_pictures(true));
         let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
         let mut message = MSG::default();
         loop {
@@ -235,7 +252,7 @@ pub fn run() -> Result<()> {
 }
 
 fn read_values() -> Vec<Option<u32>> {
-    view::shell::all().map(|item| registry::read(item.store)).collect()
+    TASKBAR.iter().map(|item| registry::read(item.store)).collect()
 }
 
 fn client_size(hwnd: HWND) -> SIZE {
@@ -257,19 +274,50 @@ impl Window {
     }
 
     fn redraw(&mut self) {
-        if self.px.cx > 0 && self.px.cy > 0 {
-            // A resize or a reload can shorten the page: clamp against the layout drawn now.
-            self.model.scroll = self.scene.clamp_scroll(&self.model, self.width(), self.height());
-            if let Ok(hits) = self.scene.draw(&self.model, self.width(), self.height(), self.base) {
-                self.hits = hits;
-            }
+        if self.px.cx <= 0 || self.px.cy <= 0 {
+            return;
         }
+        // A resize or a reload can shorten the page: clamp against the layout drawn now.
+        self.model.scroll = self.scene.clamp_scroll(&self.model, self.width(), self.height());
+        let now = Instant::now();
+        // The first frame of a movement counts as one of a 60 Hz screen.
+        let dt = self.last.map_or(1.0 / 60.0, |last| (now - last).as_secs_f32());
+        let ground = Ground { w: self.width(), h: self.height(), base: self.base, dt, animate: kit::animations() };
+        let Ok(frame) = self.scene.draw(&self.model, ground) else { return };
+        self.hits = frame.hits;
+        self.drawn_scroll = frame.scroll;
+        self.last = frame.moving.then_some(now);
+        if frame.moving {
+            // The next frame, once the messages in line are done; presenting waits for the screen.
+            // SAFETY: the window this thread owns.
+            let _ = unsafe { InvalidateRect(Some(self.hwnd), None, false) };
+        }
+    }
+
+    /// Reads the wallpaper as wide as the window, so that the miniature stays sharp.
+    fn read_pictures(&mut self, icons: bool) {
+        self.picture_width = (self.px.cx.max(1) as u32).clamp(1000, 3840);
+        pictures::spawn(self.hwnd, self.picture_width, icons);
+    }
+
+    /// The wallpaper or the icons were read.
+    fn pictures(&mut self) {
+        let ready = pictures::take();
+        if let Some(wallpaper) = &ready.wallpaper {
+            self.scene.set_wallpaper(wallpaper);
+        }
+        if let Some(icons) = &ready.icons {
+            self.scene.set_icons(icons);
+        }
+        self.redraw();
     }
 
     /// Transparency, energy saver, High Contrast, the theme or composition changed: the
     /// material is applied again and the window repainted with its new fill.
     fn restyle(&mut self) {
         self.base = apply_material(self.hwnd);
+        self.model.accent = kit::accent();
+        self.model.light = registry::light_theme();
         self.redraw();
     }
 
@@ -292,8 +340,10 @@ impl Window {
         }
         self.scale = scale;
         unsafe { self.scene.surface.ctx.SetDpi(96.0 * scale, 96.0 * scale) };
-        self.model.dropdown = None;
-        self.model.menu = None;
+        // Clearly wider than the picture, not at each step of a border being dragged.
+        if self.px.cx.min(3840) as u32 > self.picture_width / 4 * 5 {
+            self.read_pictures(false);
+        }
         self.redraw();
     }
 
@@ -306,8 +356,20 @@ impl Window {
         self.after_save(result);
     }
 
+    /// Runs `edit`, the change of the button `done`, which then offers to undo it.
+    fn replace(&mut self, done: Action, edit: impl FnOnce(&mut Self)) {
+        let before = self.model.doc.clone();
+        edit(self);
+        if !self.model.error {
+            self.model.undo = Some((done, before));
+            self.model.focused = Some(Action::Undo);
+            self.redraw();
+        }
+    }
+
     fn after_save(&mut self, result: std::io::Result<Document>) {
         self.model.error = result.is_err();
+        self.model.undo = None;
         if let Ok(doc) = result {
             self.model.doc = doc;
         } else if let Ok(doc) = Document::load() {
@@ -325,9 +387,9 @@ impl Window {
         }
     }
 
-    /// Stores one Taskbar or Start option like Windows' Settings, then tells the shell.
+    /// Stores one option of the taskbar like Windows' Settings, then tells the shell.
     fn set_option(&mut self, id: u8, value: u32) {
-        let Some(item) = view::shell::item(id) else { return };
+        let Some(item) = TASKBAR.get(id as usize) else { return };
         let result = registry::write(item.store, value);
         self.model.error = result.is_err();
         if result.is_ok() {
@@ -358,6 +420,7 @@ impl Window {
             return;
         }
         self.model.doc.set(part, Style { opacity, ..style });
+        self.model.undo = None;
         if self.pending_opacity.is_none()
             && unsafe { SetTimer(Some(self.hwnd), TIMER_SAVE, 60, None) } == 0
         {
