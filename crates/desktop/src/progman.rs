@@ -5,7 +5,7 @@
 use crate::layout::Rect;
 use crate::view::{self, Desk};
 use crate::wallpaper::{self, Frame, Surface, WM_WALLPAPER};
-use crate::{command, log, screen, workerw};
+use crate::{bottom, command, log, screen, workerw};
 use std::cell::RefCell;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_EXCLUDED_FROM_PEEK, DwmSetWindowAttribute};
@@ -73,6 +73,7 @@ pub fn run() {
         match create() {
             Ok(h) => {
                 log::line(&format!("Progman {:?}", h.0));
+                let _order = bottom::Watch::start();
                 pump();
             }
             Err(e) => log::line(&format!("Progman not created: {e}")),

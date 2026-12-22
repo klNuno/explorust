@@ -168,8 +168,7 @@ fn thumb(id: isize, r: &Rect, s: f32, client_only: bool, opacity: u8) {
 
 /// The window that draws the wallpaper: the desktop part's Progman (or Windows').
 fn wallpaper_window() -> Option<HWND> {
-    // SAFETY: plain lookup.
-    unsafe { FindWindowW(w!("Progman"), None).ok().filter(|h| !h.is_invalid()) }
+    Some(bus::desktop()).filter(|h| !h.is_invalid())
 }
 
 impl Tv {

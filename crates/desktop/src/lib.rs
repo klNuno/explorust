@@ -13,6 +13,8 @@ pub mod toggle;
 pub mod transcoded;
 
 #[cfg(any(target_os = "windows", test))]
+mod bottom;
+#[cfg(any(target_os = "windows", test))]
 mod click_activation;
 #[cfg(any(target_os = "windows", test))]
 mod view_layer;
