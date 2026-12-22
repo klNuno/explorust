@@ -5,7 +5,7 @@
 
 use std::path::Path;
 use crate::log;
-use windows::Win32::Foundation::{CloseHandle, ERROR_ELEVATION_REQUIRED, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, ERROR_ELEVATION_REQUIRED, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::System::Threading::{
     CREATE_UNICODE_ENVIRONMENT, CreateEventW, CreateProcessW, EVENT_MODIFY_STATE, GetExitCodeProcess, GetProcessId,
     INFINITE,
@@ -110,6 +110,18 @@ impl Child {
         // SAFETY: valid process handle owned by self.
         let _ = unsafe { GetExitCodeProcess(self.handle, &mut code) };
         code
+    }
+
+    /// Ends the process, without waiting for it. False when it was already on its way out: Windows
+    /// refuses a second end until the first is over, with the error of a missing right. [`Self::open`]
+    /// asked for that right, so here the error only means that.
+    pub fn end(&self, code: u32) -> Result<bool, String> {
+        // SAFETY: valid process handle owned by self.
+        match unsafe { TerminateProcess(self.handle, code) } {
+            Ok(()) => Ok(true),
+            Err(e) if e.code() == ERROR_ACCESS_DENIED.to_hresult() => Ok(false),
+            Err(e) => Err(format!("end pid {}: {e}", self.pid)),
+        }
     }
 
     /// Kills the process and waits until it is gone, so the shell window it owned is released.
@@ -247,4 +259,29 @@ pub fn run_bounded(cmd: &mut std::process::Command, limit: std::time::Duration) 
     let out = out.recv_timeout(rest).unwrap_or_default();
     let err = err.recv_timeout(rest).unwrap_or_default();
     Ok((status.success(), out.trim().to_string(), err.trim().to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::windows::process::CommandExt;
+
+    /// A live switch failed on this: Explorer was leaving on its own when its second was over, the
+    /// end was refused, and the switch went back to Explorer.
+    #[test]
+    fn a_process_already_leaving_is_not_an_error_to_end() {
+        // Under a debugger that never answers (this thread), a process that was ended stays there,
+        // half gone, until the thread ends.
+        const DEBUG_ONLY_THIS_PROCESS: u32 = 2;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let held = std::process::Command::new("ping.exe")
+            .args(["-n", "30", "127.0.0.1"])
+            .creation_flags(DEBUG_ONLY_THIS_PROCESS | CREATE_NO_WINDOW)
+            .spawn()
+            .unwrap();
+        let child = Child::open(held.id()).unwrap();
+        assert_eq!(child.end(0), Ok(true));
+        assert!(!child.ended());
+        assert_eq!(child.end(0), Ok(false));
+    }
 }

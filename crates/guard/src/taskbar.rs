@@ -10,9 +10,10 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WPARAM};
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, GetShellWindow, GetWindowThreadProcessId, IsWindowVisible, SMTO_ABORTIFHUNG, SMTO_BLOCK, SendMessageTimeoutW, WM_NULL,
+    EnumChildWindows, FindWindowExW, GWL_STYLE, GetClassNameW, GetShellWindow, GetWindowLongW, GetWindowThreadProcessId, IsWindowVisible,
+    SMTO_ABORTIFHUNG, SMTO_BLOCK, SendMessageTimeoutW, WM_NULL, WS_VISIBLE,
 };
-use windows::core::{PWSTR, w};
+use windows::core::{BOOL, PWSTR, w};
 
 /// Every `Shell_TrayWnd` with its process id.
 fn trays() -> Vec<(HWND, u32)> {
@@ -225,23 +226,51 @@ fn unix_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 
-/// Every `OperationStatusWindow` of this desktop: handle, owner pid, shown.
+/// Every window of this desktop that shows a file operation: handle, owner pid, shown. Copies and
+/// deletions have a class of their own; "Compress to" has a plain dialog with a progress bar.
 fn operation_windows() -> Vec<(usize, u32, bool)> {
     let mut out = Vec::new();
-    let mut after: Option<HWND> = None;
-    // SAFETY: window lookups; a stale handle only fails them.
-    unsafe {
-        while let Ok(h) = FindWindowExW(None, after, w!("OperationStatusWindow"), None) {
-            if h.is_invalid() {
-                break;
+    for (class, dialog) in [(w!("OperationStatusWindow"), false), (w!("#32770"), true)] {
+        let mut after: Option<HWND> = None;
+        // SAFETY: window lookups; a stale handle only fails them.
+        unsafe {
+            while let Ok(h) = FindWindowExW(None, after, class, None) {
+                if h.is_invalid() {
+                    break;
+                }
+                after = Some(h);
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(h, Some(&mut pid));
+                let visible = IsWindowVisible(h).as_bool();
+                if !dialog || (is_explorer(pid) && has_progress_bar(h)) {
+                    out.push((h.0 as usize, pid, visible));
+                }
             }
-            let mut pid = 0u32;
-            GetWindowThreadProcessId(h, Some(&mut pid));
-            out.push((h.0 as usize, pid, IsWindowVisible(h).as_bool()));
-            after = Some(h);
         }
     }
     out
+}
+
+fn has_progress_bar(dialog: HWND) -> bool {
+    unsafe extern "system" fn look(window: HWND, found: LPARAM) -> BOOL {
+        let mut class = [0u16; 32];
+        // SAFETY: writes at most the buffer's length; `found` is the bool below, alive for the
+        // whole enumeration.
+        unsafe {
+            let len = GetClassNameW(window, &mut class) as usize;
+            // Its own style: the dialog itself comes on screen a second after the zip is begun.
+            let shown = GetWindowLongW(window, GWL_STYLE) as u32 & WS_VISIBLE.0 != 0;
+            let bar = shown && String::from_utf16_lossy(&class[..len]) == "msctls_progress32";
+            *(found.0 as *mut bool) = bar;
+            (!bar).into()
+        }
+    }
+    let mut found = false;
+    // SAFETY: as above.
+    unsafe {
+        let _ = EnumChildWindows(Some(dialog), Some(look), LPARAM(&raw mut found as isize));
+    }
+    found
 }
 
 pub enum Start {

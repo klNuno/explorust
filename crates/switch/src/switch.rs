@@ -63,8 +63,8 @@ pub fn run_worker() -> u32 {
     let result = ui::working_cancellable(
         tr("Passage à explorust", "Switching to explorust"),
         tr(
-            "explorust attend que l’Explorateur Windows se ferme. Une copie en cours le retient jusqu’à la fin.",
-            "explorust waits for File Explorer to close. A copy in progress keeps it open until it ends.",
+            "L’Explorateur Windows se ferme. Une copie en cours le retient jusqu’à la fin.",
+            "File Explorer is closing. A copy in progress keeps it open until it ends.",
         ),
         |cancel| {
             // Windows can restart Explorer while the switch waits (seen twice on his PC right

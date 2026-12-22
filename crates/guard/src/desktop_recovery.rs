@@ -2,10 +2,9 @@
 
 use crate::policy::{self, DesktopAction, DesktopFacts, ExitState, ExplorerRecovery, OriginalTray, Recovery, RecoveryTray};
 use crate::proc::{Child, Event, wait_any};
-use crate::{install, log, supervise, taskbar};
+use crate::{install, log, supervise, taskbar, wallpaper};
 use std::path::Path;
 use std::time::{Duration, Instant};
-use windows::Win32::System::Threading::TerminateProcess;
 
 
 pub struct ExplorerExit<'a> {
@@ -195,6 +194,7 @@ fn recover(
                         Ok(child) if taskbar::desktop_owner() == Some(pid) && !taskbar::explorer_file_operations()
                             && Event::open_for_signal(supervise::FALLBACK_EVENT).is_err() => {
                             log::line(&format!("restore: stopping orphaned explorust desktop pid {pid}"));
+                            wallpaper::release(pid);
                             child.kill();
                         }
                         Err(e) => log::line(&format!("restore: could not open orphaned explorust: {e}")),
@@ -232,14 +232,12 @@ fn recover(
                 {
                     // This is the process we launched with no arguments on a vacant desktop.
                     // Never start again until its process handle signals that it has exited.
-                    match unsafe { TerminateProcess(child.handle, 1) } {
-                        Ok(()) => {
+                    match child.end(1) {
+                        Ok(_) => {
                             stopping_launcher = true;
                             log::line(&format!("restore: stopped Explorer launcher pid {} before it registered a desktop", child.pid));
                         }
-                        Err(e) => {
-                            last_error = Some(format!("could not stop Explorer launcher pid {}: {e}", child.pid));
-                        }
+                        Err(e) => last_error = Some(format!("could not stop the Explorer launcher: {e}")),
                     }
                 }
                 std::thread::sleep(Duration::from_millis(200));
@@ -280,15 +278,15 @@ fn recover(
 }
 
 fn stop_retiring_explorer(exit: &ExplorerExit<'_>) -> Result<(), String> {
-    if stop_retiring(exit.process)? {
+    if !taskbar::owns_tray(exit.process.pid) && stop_retiring(exit.process)? {
         log::line(&format!("restore: stopped retiring Explorer pid {} after its taskbar disappeared", exit.process.pid));
     }
     Ok(())
 }
 
-/// Ends an Explorer whose exit was posted and whose taskbar is gone, unless another process owns
-/// the desktop, a file operation runs, it shows a taskbar again or it already ended. True when it
-/// was ended here.
+/// Ends an Explorer whose exit was posted, unless another process owns the desktop, a file
+/// operation runs or it already ended. True when it was ended here. Its exit code is 0: Winlogon
+/// starts the shell again when the one it watched ends with an error code.
 pub fn stop_retiring(process: &Child) -> Result<bool, String> {
     let pid = process.pid;
     // It may finish on its own between any two of these steps: that is the exit we wanted.
@@ -299,18 +297,14 @@ pub fn stop_retiring(process: &Child) -> Result<bool, String> {
     };
     if taskbar::desktop_owner().is_some_and(|owner| owner != pid)
         || taskbar::explorer_file_operations()
-        || taskbar::owns_tray(pid)
         || process.ended()
     {
         return Ok(false);
     }
-    // SAFETY: the original handle still identifies the same live process as the terminate
-    // handle. Its exit was posted, its taskbar is gone, and no file operation is active.
-    if let Err(error) = unsafe { TerminateProcess(child.handle, 1) } {
-        return if process.ended() { Ok(false) } else { Err(format!("could not stop retiring Explorer pid {pid}: {error}")) };
-    }
+    // Its exit was posted and no file operation is active.
+    let ended = child.end(0)?;
     wait_any(&[process.handle], Some(1_000));
-    Ok(true)
+    Ok(ended)
 }
 
 fn stop_hung_replacement(process: &Child) -> Result<(), String> {
@@ -326,10 +320,9 @@ fn stop_hung_replacement(process: &Child) -> Result<(), String> {
     {
         return Ok(());
     }
-    // SAFETY: the saved process is still the verified desktop owner. Its tray is absent or
-    // unresponsive and no Explorer file operation is active.
-    unsafe { TerminateProcess(child.handle, 1) }
-        .map_err(|e| format!("could not stop unresponsive replacement Explorer pid {pid}: {e}"))?;
+    // The saved process is still the verified desktop owner. Its tray is absent or unresponsive
+    // and no Explorer file operation is active.
+    child.end(1)?;
     log::line(&format!("restore: stopped unresponsive replacement Explorer pid {pid}"));
     wait_any(&[process.handle], Some(1_000));
     Ok(())

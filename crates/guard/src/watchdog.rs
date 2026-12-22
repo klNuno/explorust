@@ -2,7 +2,7 @@
 
 use crate::proc::{Child, Event, wait_any};
 use crate::switch_events::{BOOTSTRAP_ACTIVE, switch_event};
-use crate::{desktop_recovery, folders, install, log, processes, taskbar};
+use crate::{desktop_recovery, folders, install, log, processes, taskbar, wallpaper};
 use std::path::Path;
 use windows::Win32::System::Threading::INFINITE;
 use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SHUTTINGDOWN};
@@ -82,6 +82,7 @@ fn recover(supervisor: u32) -> Result<String, String> {
         // End task may still be closing the other members. If the shell survives, stop its
         // verified process before Explorer can claim the desktop.
         if wait_any(&[child.handle], Some(1_000)).is_none() {
+            wallpaper::release(child.pid);
             child.kill();
         }
         if !child.ended() {

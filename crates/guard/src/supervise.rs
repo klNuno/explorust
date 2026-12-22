@@ -11,7 +11,7 @@ use crate::policy::{AtLogon, MAX_STREAK, PROBE, Watchdog, at_logon};
 use crate::proc::{Child, Event, wait_any};
 use crate::startup_retry::SessionStartup;
 use crate::taskbar::{self, Start};
-use crate::{folders, hotkey, log, reg};
+use crate::{folders, hotkey, log, reg, wallpaper};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -104,7 +104,7 @@ pub fn run(adopt: Option<(u32, Option<String>)>, mut rollback: Option<Event>, ex
             Some((child, Some(name))) => match PhaseEvents::open(&name) {
                 Ok(phases) => supervise(&child, &fallback, &phases, self_test, &build, &exe, &mut startup),
                 Err(e) => {
-                    child.kill();
+                    stop_shell(&child);
                     End::Problem(e)
                 }
             },
@@ -256,7 +256,7 @@ fn run_once(exe: &Path, attempt: u32, host: AppHost, self_test: bool, build: &st
     let legacy = launch_timing::legacy_budget(self_test);
     match wait_any(&[fallback.0, child.handle, phases.staged.0, phases.verified.0], Some(legacy.as_millis() as u32)) {
         Some(0) => {
-            child.kill();
+            stop_shell(&child);
             End::Fallback("hotkey or --fallback during readiness negotiation".into())
         }
         Some(1) => ended(&child, Stage::Native, Some("readiness negotiation")),
@@ -268,7 +268,7 @@ fn run_once(exe: &Path, attempt: u32, host: AppHost, self_test: bool, build: &st
         }
         None => {
             let _ = fallback.signal();
-            child.kill();
+            stop_shell(&child);
             End::Problem(format!("explorust did not negotiate or signal readiness after {} s", legacy.as_secs()))
         }
     }
@@ -296,7 +296,7 @@ fn supervise(child: &Child, fallback: &Event, phases: &PhaseEvents, self_test: b
     };
     match launch_timing::settle(outcome, self_test) {
         Settle::Problem => {
-            child.kill();
+            stop_shell(child);
             let why = format!("explorust {host} was not ready after {} s", budget.as_secs());
             End::Stopped { stage: Stage::OwnHost, code: None, why }
         }
@@ -348,7 +348,7 @@ fn wait_phase(child: &Child, fallback: &Event, phase: &Event, step: (Stage, &str
     match wait_first(child, fallback, &[phase], step, budget, taskbar)? {
         Some(_) => Ok(()),
         None => {
-            child.kill();
+            stop_shell(child);
             let (stage, label) = step;
             Err(End::Stopped { stage, code: None, why: format!("explorust {label} was not ready after {} s", budget.as_secs()) })
         }
@@ -366,7 +366,7 @@ fn wait_first(child: &Child, fallback: &Event, phases: &[&Event], (stage, label)
         let wait = if taskbar.is_some() { remaining.min(PROBE) } else { remaining };
         match wait_any(&handles, Some(wait.as_millis() as u32)) {
             Some(0) => {
-                child.kill();
+                stop_shell(child);
                 return Err(End::Fallback(format!("hotkey or --fallback during {label}")));
             }
             Some(1) => return Err(ended(child, stage, Some(label))),
@@ -396,7 +396,7 @@ impl TaskbarWatch {
         let at = self.started.elapsed();
         let why = self.dog.as_mut()?.probe(taskbar::probe(child.pid), at)?;
         let _ = fallback.signal();
-        child.kill();
+        stop_shell(child);
         Some(End::Problem(why))
     }
 }
@@ -423,7 +423,7 @@ fn watch(child: &Child, fallback: &Event, mut taskbar: TaskbarWatch) -> End {
     loop {
         match wait_any(&[fallback.0, child.handle], Some(PROBE.as_millis() as u32)) {
             Some(0) => {
-                child.kill();
+                stop_shell(child);
                 return End::Fallback("hotkey or --fallback".into());
             }
             Some(_) => return ended(child, Stage::Running, None),
@@ -434,6 +434,12 @@ fn watch(child: &Child, fallback: &Event, mut taskbar: TaskbarWatch) -> End {
             }
         }
     }
+}
+
+/// Ends explorust for another desktop to take over.
+fn stop_shell(child: &Child) {
+    wallpaper::release(child.pid);
+    child.kill();
 }
 
 /// Where explorust writes why it stopped with `PROBLEM` (same folder as the logs).
