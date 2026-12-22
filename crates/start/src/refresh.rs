@@ -23,16 +23,19 @@ impl Refresh {
     }
 }
 
-pub(crate) struct Snapshot<Apps, Recents> {
+/// What a load brought: the apps, None when Windows' list could not be read, and the user's
+/// picture, None without one.
+pub(crate) struct Snapshot<Apps, Picture> {
     pub(crate) apps: Option<Apps>,
-    pub(crate) recents: Recents,
+    pub(crate) picture: Option<Picture>,
 }
 
-impl<Apps, Recents> Snapshot<Apps, Recents> {
+impl<Apps, Picture> Snapshot<Apps, Picture> {
+    /// This load over an earlier one that was not applied yet.
     pub(crate) fn supersede(self, pending: Option<Self>) -> Self {
         Self {
             apps: self.apps.or_else(|| pending.and_then(|prior| prior.apps)),
-            recents: self.recents,
+            picture: self.picture,
         }
     }
 }
@@ -42,7 +45,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reopening_after_a_load_requests_new_apps_and_recents() {
+    fn reopening_after_a_load_requests_new_apps() {
         let mut refresh = Refresh::default();
         assert!(refresh.request());
         assert!(!refresh.complete());
@@ -60,11 +63,11 @@ mod tests {
     }
 
     #[test]
-    fn failed_catalog_load_keeps_pending_apps_and_uses_latest_recents() {
-        let valid = Snapshot { apps: Some(("new app", 40)), recents: ["old recent"] };
-        let failed = Snapshot { apps: None, recents: ["new recent"] };
+    fn failed_catalog_load_keeps_pending_apps_and_uses_the_latest_picture() {
+        let valid = Snapshot { apps: Some(("new app", 40)), picture: Some("old") };
+        let failed = Snapshot { apps: None, picture: Some("new") };
         let pending = failed.supersede(Some(valid));
         assert_eq!(pending.apps, Some(("new app", 40)));
-        assert_eq!(pending.recents, ["new recent"]);
+        assert_eq!(pending.picture, Some("new"));
     }
 }

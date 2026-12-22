@@ -7,18 +7,13 @@ pub(crate) fn completes<T: Eq>(pressed: Option<T>, released: Option<T>) -> bool 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::recommendations::RecentKey;
 
     #[test]
-    fn replacing_a_recent_under_the_pointer_cancels_the_click() {
-        let doc = |name: &str| RecentKey {
-            link: format!("{name}.lnk"),
-            modified: 12,
-        };
-        let pressed = (0, doc("first"));
-        assert!(!completes(Some(pressed.clone()), Some((0, doc("arrived")))));
-        assert!(completes(Some(pressed.clone()), Some(pressed.clone())));
-        assert!(!completes(None, Some(pressed)));
-        assert!(!completes::<RecentKey>(None, None));
+    fn replacing_a_result_under_the_pointer_cancels_the_click() {
+        let row = |name: &str| (0, name.to_owned());
+        assert!(!completes(Some(row("first")), Some(row("arrived"))));
+        assert!(completes(Some(row("first")), Some(row("first"))));
+        assert!(!completes(None, Some(row("first"))));
+        assert!(!completes::<(i32, String)>(None, None));
     }
 }

@@ -1,23 +1,25 @@
-//! The search view of Start, as Windows 11 lays it out: the results on the left (best match, then
-//! groups by kind) and the preview of the selected result on the right with its actions.
+//! The results of a query: the best match in large, then one group by kind. The selected one shows
+//! what else it can do as buttons at the end of its row.
 
-use super::{HOVER, SECONDARY, Start, TERTIARY, WHITE, r};
+use super::paint::white;
+use super::{GLYPH_FOLDER, GLYPH_PIN, GLYPH_SETTINGS, Start, TEXT, TEXT_FAINT, TEXT_SECOND, View};
+use crate::edit::Edit;
 use crate::layout::{self as L, Hit, Rect};
+use crate::model;
 use crate::search::{self, Kind, Row};
-use render::rgba;
-use windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_ALIASED;
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
 
-const GLYPH_SETTINGS: &str = "\u{E713}";
 const GLYPH_CALC: &str = "\u{E8EF}";
-const GLYPH_FOLDER: &str = "\u{E8B7}";
 const GLYPH_DOC: &str = "\u{E8A5}";
-const GLYPH_OPEN: &str = "\u{E8A7}";
 const GLYPH_ADMIN: &str = "\u{E7EF}";
 const GLYPH_LOCATION: &str = "\u{ED43}";
 const GLYPH_COPY: &str = "\u{E8C8}";
-const GLYPH_PIN: &str = "\u{E718}";
-const GLYPH_UNPIN: &str = "\u{E77A}";
+pub const GLYPH_UNPIN: &str = "\u{E77A}";
+const GLYPH_OPEN: &str = "\u{E8A7}";
+
+/// The best match's icon, and from its row's edge to it.
+const HERO_ICON: f32 = 48.0;
+const HERO_PAD: f32 = 20.0;
 
 pub struct FileEntry {
     pub name: String,
@@ -35,7 +37,7 @@ pub struct FileEntry {
 #[derive(Default)]
 pub struct Found {
     pub rows: Vec<Row>,
-    /// The selected row (an Item), shown in the preview.
+    /// The selected row (an Item): what Enter opens.
     pub sel: Option<usize>,
     pub apps: Vec<(usize, u32)>,
     pub settings: Vec<(usize, u32)>,
@@ -56,7 +58,7 @@ impl Found {
     }
 }
 
-/// What an action of the preview or the context menu does.
+/// What a button of the selected result or its context menu does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Act {
     Open,
@@ -66,6 +68,33 @@ pub enum Act {
     Pin,
     Unpin,
     Copy,
+    Calculator,
+}
+
+impl Act {
+    pub fn glyph(self) -> &'static str {
+        match self {
+            Act::Open => GLYPH_OPEN,
+            Act::RunAs => GLYPH_ADMIN,
+            Act::Location => GLYPH_LOCATION,
+            Act::CopyPath | Act::Copy => GLYPH_COPY,
+            Act::Pin => GLYPH_PIN,
+            Act::Unpin => GLYPH_UNPIN,
+            Act::Calculator => GLYPH_CALC,
+        }
+    }
+}
+
+/// How a result is shown.
+struct Shown<'a> {
+    title: String,
+    /// Under the best match's name.
+    about: &'a str,
+    /// The folder of a file, at the end of its row.
+    place: &'a str,
+    icon: Option<&'a ID2D1Bitmap1>,
+    /// Without an icon.
+    glyph: &'static str,
 }
 
 impl Start {
@@ -96,9 +125,22 @@ impl Start {
         self.usage.clone()
     }
 
+    /// Empties the field, and the results with it.
+    pub(super) fn clear_query(&mut self) {
+        self.query.clear();
+        self.edit = Edit::default();
+        self.search_offset = 0.0;
+        self.search_drag = false;
+        self.found.clear();
+        self.pending_search_keys = None;
+        self.focus_search();
+    }
+
     /// Ranks apps and settings and runs the calculator for `q`, all in memory; files come later.
-    /// Returns the new generation for the index query.
+    /// With nothing to look for, the page the query was typed on comes back. Returns the new
+    /// generation for the index query.
     pub fn set_query(&mut self, q: String) -> u64 {
+        let blank = q.trim().is_empty();
         let apps = self.rank_apps(&q);
         let settings = search::rank(&self.settings_index, |_| 0, &q, 12);
         let calc = search::calc(&q).map(|v| (q.trim().to_string(), search::format_number(v, self.s.french)));
@@ -116,14 +158,21 @@ impl Start {
             words.iter().all(|w| n.split(|c: char| !c.is_alphanumeric()).any(|p| p.starts_with(w.as_str())))
         });
         self.query = q;
-        self.focus = Hit::None;
-        self.scroll = 0.0;
-        self.view = if self.query.is_empty() { View::Main } else { View::Search };
-        if self.query.is_empty() {
+        self.focus_search();
+        if blank {
             self.found.clear();
+            if self.view == View::Search {
+                self.view = self.home;
+                self.scroll_at_once(if self.home == View::AllApps { self.list_scroll } else { 0.0 });
+            }
+            return self.found.generation;
         }
+        if self.view == View::AllApps {
+            self.list_scroll = self.scroll.target();
+        }
+        self.view = View::Search;
         self.rebuild_rows(None);
-        self.dirty = true;
+        self.scroll_at_once(0.0);
         self.found.generation
     }
 
@@ -134,7 +183,7 @@ impl Start {
     pub fn refresh_app_results(&mut self) {
         self.found.apps = self.rank_apps(&self.query);
         self.rebuild_rows(None);
-        self.scroll = 0.0;
+        self.scroll_at_once(0.0);
     }
 
     /// Adds a batch of files from the index; false when it belongs to an older query.
@@ -143,9 +192,10 @@ impl Start {
             return false;
         }
         let keep = self.selected();
-        // The first row is the best match and stays the first row; a row the arrows moved to stays
-        // selected by its path, since the merge reorders the files.
-        let moved = self.found.sel != search::next_item(&self.found.rows, None, 1);
+        // The first row is the best match and stays the first row; a row the arrows moved to, or
+        // one of whose buttons they are on, stays selected by its path, since the merge reorders the
+        // files.
+        let moved = matches!(self.focus, Hit::Action(_)) || self.found.sel != search::next_item(&self.found.rows, None, 1);
         let keep_path = keep
             .filter(|h| moved && matches!(h.kind, search::Kind::File | search::Kind::Folder))
             .and_then(|h| self.found.files.get(h.index))
@@ -175,6 +225,7 @@ impl Start {
         };
         self.found.files_done = done;
         self.rebuild_rows(keep);
+        self.keep_in_bounds();
         self.dirty = true;
         true
     }
@@ -224,75 +275,58 @@ impl Start {
         }
     }
 
+    /// Up and down through the results. The keyboard stays in the field.
     pub fn move_selection(&mut self, dir: isize) {
-        let next = search::next_item(&self.found.rows, self.found.sel, dir);
-        if dir < 0 && next == self.found.sel {
-            // Up from the first result goes back to the search box.
-            self.focus = Hit::Search;
-        }
-        self.found.sel = next;
-        if let Some(i) = next {
-            let boxes = self.result_boxes();
-            if let Some(&(top, h)) = boxes.get(i) {
-                let first = if i == 2 || i == 1 { 0.0 } else { top };
-                if first < self.scroll {
-                    self.scroll = first;
-                } else if top + h > self.scroll + self.geometry.results().h {
-                    self.scroll = top + h - self.geometry.results().h;
-                }
-            }
-        }
-        self.dirty = true;
+        self.focus_search();
+        self.found.sel = search::next_item(&self.found.rows, self.found.sel, dir);
+        let Some(i) = self.found.sel else { return };
+        let boxes = self.result_boxes();
+        // With the heading above it, when it is the first of its group.
+        let top = if matches!(self.found.rows[i - 1], Row::Item(_)) { boxes[i].y } else { boxes[i - 1].y };
+        self.reveal(top, boxes[i].bottom());
     }
 
-    /// (top, height) of every row before scrolling.
-    fn result_boxes(&self) -> Vec<(f32, f32)> {
+    /// The box of every row in the list's content. The best match needs no heading.
+    fn result_boxes(&self) -> Vec<Rect> {
         let mut y = 0.0;
-        let mut out = Vec::with_capacity(self.found.rows.len());
-        for (i, row) in self.found.rows.iter().enumerate() {
-            let h = match row {
-                Row::BestHeader | Row::Header(_) => L::RES_HEADER_H,
-                Row::Item(_) if i == 1 && self.found.rows[0] == Row::BestHeader => L::RES_BEST_H,
-                Row::Item(_) => L::RES_ROW_H,
-            };
-            out.push((y, h));
-            y += h;
-        }
-        out
+        let heights = self.found.rows.iter().enumerate().map(|(i, row)| match row {
+            Row::BestHeader => 0.0,
+            Row::Header(_) => L::HEADING_H,
+            Row::Item(_) if i == 1 => L::HERO_H,
+            Row::Item(_) => L::ROW_H,
+        });
+        heights
+            .map(|h| {
+                y += h;
+                Rect::new(0.0, y - h, L::CONTENT_W, h)
+            })
+            .collect()
     }
 
-    pub fn results_max_scroll(&self) -> f32 {
-        let total = self.result_boxes().last().map_or(0.0, |(y, h)| y + h);
-        (total - self.geometry.results().h).max(0.0)
+    pub(super) fn results_height(&self) -> f32 {
+        self.result_boxes().last().map_or(0.0, Rect::bottom)
     }
 
-    /// The on-screen box of result row `i`.
+    /// Result row `i` where it is drawn now.
     pub fn result_box(&self, i: usize) -> Option<Rect> {
-        let (top, h) = *self.result_boxes().get(i)?;
-        Some(Rect::new(self.geometry.results().x, self.geometry.results().y + top - self.scroll, self.geometry.results().w, h))
+        Some(self.on_screen(*self.result_boxes().get(i)?))
     }
 
-    pub fn hit_results(&self, x: f32, y: f32) -> Option<Hit> {
-        if self.geometry.results().contains(x, y) {
-            let ly = y - self.geometry.results().y + self.scroll;
-            for (i, (top, h)) in self.result_boxes().into_iter().enumerate() {
-                if ly >= top && ly < top + h && matches!(self.found.rows[i], Row::Item(_)) {
-                    return Some(Hit::Row(i));
-                }
-            }
-            return Some(Hit::None);
-        }
-        (0..self.actions().len()).map(Hit::Action).find(|h| matches!(h, Hit::Action(i) if L::action(*i).contains(x, y)))
+    pub(super) fn hit_results(&self, x: f32, y: f32) -> Hit {
+        let over = |hit| self.box_of(hit).is_some_and(|b| b.contains(x, y));
+        let buttons = (1..self.actions().len()).map(Hit::Action);
+        let rows = (0..self.found.rows.len()).filter(|&i| matches!(self.found.rows[i], Row::Item(_))).map(Hit::Row);
+        buttons.chain(rows).find(|&hit| over(hit)).unwrap_or(Hit::None)
     }
 
     pub fn is_pinned(&self, aumid: &str) -> bool {
         self.pins.iter().any(|p| p.eq_ignore_ascii_case(aumid))
     }
 
-    /// The actions of a result, in Windows' order.
+    /// What a result can do, in Windows' order. The first is what opening it does.
     pub fn actions_of(&self, h: search::Hit) -> Vec<Act> {
         match h.kind {
-            Kind::Calc => vec![Act::Copy, Act::Open],
+            Kind::Calc => vec![Act::Copy, Act::Calculator],
             Kind::App => {
                 let Some(a) = self.apps.get(h.index) else { return Vec::new() };
                 let mut v = vec![Act::Open];
@@ -304,8 +338,7 @@ impl Start {
                 v
             }
             Kind::Setting => vec![Act::Open],
-            Kind::File => vec![Act::Open, Act::Location, Act::CopyPath],
-            Kind::Folder => vec![Act::Open, Act::Location, Act::CopyPath],
+            Kind::File | Kind::Folder => vec![Act::Open, Act::Location, Act::CopyPath],
         }
     }
 
@@ -323,6 +356,7 @@ impl Start {
             Act::Pin => s.pin,
             Act::Unpin => s.unpin,
             Act::Copy => s.copy,
+            Act::Calculator => s.open_calc,
         }
     }
 
@@ -336,138 +370,85 @@ impl Start {
         }
     }
 
-    fn kind_label(&self, k: Kind) -> &'static str {
-        match k {
-            Kind::Calc => self.s.kind_calc,
-            Kind::App => self.s.kind_app,
-            Kind::Setting => self.s.kind_setting,
-            Kind::Folder => self.s.kind_folder,
-            Kind::File => self.s.kind_file,
-        }
-    }
-
-    /// Title, subtitle, icon bitmap or glyph of a result.
-    fn describe(&self, h: search::Hit) -> (String, String, Option<ID2D1Bitmap1>, &'static str) {
-        match h.kind {
+    fn show(&self, hit: search::Hit) -> Shown<'_> {
+        let (title, about, place, icon, glyph) = match hit.kind {
             Kind::Calc => {
-                let (e, v) = self.found.calc.clone().unwrap_or_default();
-                (format!("= {v}"), e, None, GLYPH_CALC)
+                let (sum, value) = self.found.calc.as_ref().map_or(("", ""), |(s, v)| (s, v));
+                (format!("= {value}"), sum, "", None, GLYPH_CALC)
             }
             Kind::App => {
-                let a = &self.apps[h.index];
-                (a.name.clone(), self.s.kind_app.into(), a.icon.clone(), "")
+                let app = &self.apps[hit.index];
+                (app.name.clone(), self.s.kind_app, "", app.icon.as_ref(), "")
             }
-            Kind::Setting => (self.settings[h.index].name.clone(), self.s.kind_setting.into(), None, GLYPH_SETTINGS),
+            Kind::Setting => (self.settings[hit.index].name.clone(), self.s.kind_setting, "", None, GLYPH_SETTINGS),
             Kind::File | Kind::Folder => {
-                let f = &self.found.files[h.index];
-                let glyph = if f.folder { GLYPH_FOLDER } else { GLYPH_DOC };
-                (f.name.clone(), f.path.clone(), f.icon.clone(), glyph)
+                let f = &self.found.files[hit.index];
+                let place = model::place(&f.path, &self.home_folder);
+                (f.name.clone(), place, place, f.icon.as_ref(), if f.folder { GLYPH_FOLDER } else { GLYPH_DOC })
             }
-        }
+        };
+        Shown { title, about, place, icon, glyph }
     }
 
-    pub fn draw_results(&self) {
-        let rows = &self.found.rows;
-        if rows.is_empty() {
-            let msg = if self.found.files_done { self.s.no_results } else { self.s.searching };
-            self.txt(&self.label_left, msg, self.geometry.results().x + 12.0, self.geometry.results().right(), self.geometry.results().y + 24.0, SECONDARY);
-            return;
+    pub(super) fn draw_results(&self) {
+        let list = self.geometry.list();
+        if self.found.rows.is_empty() && self.found.files_done {
+            let x = list.x + L::ROW_PAD;
+            self.paint.write(&self.paint.fonts.row, self.s.no_results, x, list.right(), list.y + 27.0, TEXT_SECOND);
         }
-        // SAFETY: a clip pushed and popped around the list, inside BeginDraw.
-        unsafe { self.surface.ctx.PushAxisAlignedClip(&r(&self.geometry.results()), D2D1_ANTIALIAS_MODE_ALIASED) };
-        for (i, (top, h)) in self.result_boxes().into_iter().enumerate() {
-            let y = self.geometry.results().y + top - self.scroll;
-            if y + h < self.geometry.results().y || y > self.geometry.results().bottom() {
+        let current = self.current();
+        for (i, (row, b)) in self.found.rows.iter().zip(self.result_boxes()).enumerate() {
+            let b = self.on_screen(b);
+            if b.bottom() < list.y || b.y > list.bottom() {
                 continue;
             }
-            let b = Rect::new(self.geometry.results().x, y, self.geometry.results().w, h);
-            match rows[i] {
-                Row::BestHeader => self.txt(&self.header, self.s.best_match, b.x + 12.0, b.right(), y + 24.0, WHITE),
-                Row::Header(k) => self.txt(&self.header, self.kind_header(k), b.x + 12.0, b.right(), y + 24.0, WHITE),
-                Row::Item(hit) => self.draw_result(i, hit, b, h == L::RES_BEST_H),
+            match *row {
+                Row::BestHeader => {}
+                Row::Header(kind) => {
+                    let x = b.x + L::ROW_PAD;
+                    self.paint.write(&self.paint.fonts.heading, self.kind_header(kind), x, b.right(), b.bottom() - 11.0, TEXT_FAINT);
+                }
+                Row::Item(hit) => self.paint.on_highlight(current == Hit::Row(i), || self.draw_result(i, hit, b)),
             }
-        }
-        // SAFETY: pairs the push above.
-        unsafe { self.surface.ctx.PopAxisAlignedClip() };
-        if let Some(h) = self.selected() {
-            self.draw_preview(h);
         }
     }
 
-    fn draw_result(&self, i: usize, hit: search::Hit, b: Rect, best: bool) {
-        let sel = self.found.sel == Some(i);
-        let inner = Rect::new(b.x, b.y + 2.0, b.w, b.h - 4.0);
-        if sel {
-            self.fill(&inner, 4.0, rgba(255, 255, 255, 0.083));
-            // Windows' selection pill on the left edge.
-            self.fill(&Rect::new(inner.x, inner.y + inner.h / 2.0 - 8.0, 3.0, 16.0), 1.5, rgba(0x99, 0xEB, 0xFF, 1.0));
-        } else if self.hover == Hit::Row(i) {
-            self.fill(&inner, 4.0, HOVER);
+    fn draw_result(&self, i: usize, hit: search::Hit, b: Rect) {
+        let shown = self.show(hit);
+        // The buttons come in as the highlight lands on their row.
+        let buttons = if self.found.sel == Some(i) { self.actions_of(hit) } else { Vec::new() };
+        let near = self.glide.over(b.frame());
+        let count = buttons.len().saturating_sub(1);
+        for (k, act) in buttons.into_iter().skip(1).enumerate() {
+            self.draw_action(act, Hit::Action(k + 1), L::action(b, k, count), near);
         }
-        let (title, sub, icon, glyph) = self.describe(hit);
-        let size = if best { 32.0 } else { L::LIST_ICON };
-        let ix = b.x + 12.0;
-        let iy = b.y + (b.h - size) / 2.0;
-        if icon.is_some() {
-            self.icon(&icon, ix, iy, size);
-        } else {
-            self.txt(&self.glyph, glyph, ix, ix + size, iy + size / 2.0 + 8.0, SECONDARY);
+        let right = if count > 0 { L::action(b, 0, count).x - 8.0 } else { b.right() - L::ROW_PAD };
+        let fonts = &self.paint.fonts;
+        if i == 1 {
+            let x = b.x + HERO_PAD + HERO_ICON / 2.0;
+            match shown.icon {
+                Some(icon) => self.paint.icon(icon, x, b.middle(), HERO_ICON),
+                None => self.paint.glyph(&fonts.glyph_big, shown.glyph, x, b.middle(), 32.0, TEXT),
+            }
+            let x = b.x + HERO_PAD + HERO_ICON + 16.0;
+            self.paint.write(&fonts.title, &shown.title, x, right, b.y + 42.0, TEXT);
+            self.paint.write(&fonts.small, shown.about, x, right, b.y + 62.0, TEXT_SECOND);
+            return;
         }
-        let tx = ix + size + 12.0;
-        if best {
-            let sub = if hit.kind == Kind::File || hit.kind == Kind::Folder { self.kind_label(hit.kind).to_string() } else { sub };
-            self.txt(&self.body, &title, tx, b.right() - 8.0, b.y + 28.0, WHITE);
-            self.txt(&self.label_left, &sub, tx, b.right() - 8.0, b.y + 46.0, SECONDARY);
-        } else {
-            self.txt(&self.label_left, &title, tx, b.right() - 8.0, b.y + 25.0, WHITE);
+        let x = b.x + L::ROW_PAD + L::LIST_ICON + L::ROW_TEXT;
+        let (mut title_end, room) = (right, right - x);
+        if !shown.place.is_empty() {
+            title_end = x + self.paint.width(&fonts.row, &shown.title).min(room * 0.7);
+            self.paint.write(&fonts.path, shown.place, title_end + 24.0, right, b.middle() + 4.5, TEXT_FAINT);
+            title_end += 1.0;
         }
+        self.draw_row(b, shown.icon, shown.glyph, &shown.title, title_end);
     }
 
-    fn draw_preview(&self, h: search::Hit) {
-        let p = self.geometry.preview();
-        self.fill(&p, 8.0, rgba(255, 255, 255, 0.04));
-        self.stroke(&p, 8.0, rgba(255, 255, 255, 0.06));
-        let (title, sub, icon, glyph) = self.describe(h);
-        let size = L::PREVIEW_ICON;
-        let ix = p.x + (p.w - size) / 2.0;
-        let iy = p.y + 28.0;
-        if icon.is_some() {
-            self.icon(&icon, ix, iy, size);
-        } else {
-            self.txt(&self.glyph_big, glyph, ix - 8.0, ix + size + 8.0, iy + size / 2.0 + 20.0, WHITE);
+    fn draw_action(&self, act: Act, hit: Hit, b: Rect, opacity: f32) {
+        if self.focus == hit {
+            self.paint.plate(&Rect::new(b.x + 2.0, b.y + 2.0, b.w - 4.0, b.h - 4.0), 6.0, white(0.14));
         }
-        self.txt(&self.title, &title, p.x + 12.0, p.right() - 12.0, iy + size + 36.0, WHITE);
-        let kind = match h.kind {
-            Kind::File | Kind::Folder => Some(&self.found.files[h.index].type_text).filter(|t| !t.is_empty()).cloned(),
-            _ => None,
-        }
-        .unwrap_or_else(|| self.kind_label(h.kind).to_string());
-        self.txt(&self.center, &kind, p.x + 12.0, p.right() - 12.0, iy + size + 58.0, SECONDARY);
-        if matches!(h.kind, Kind::File | Kind::Folder | Kind::Calc) {
-            self.txt(&self.center, &sub, p.x + 12.0, p.right() - 12.0, iy + size + 78.0, TERTIARY);
-        }
-        let sep = Rect::new(p.x + 12.0, L::ACTIONS_Y - 12.0, p.w - 24.0, 1.0);
-        self.fill(&sep, 0.0, rgba(255, 255, 255, 0.08));
-        for (i, a) in self.actions_of(h).into_iter().enumerate() {
-            let b = L::action(i);
-            if self.hot(Hit::Action(i)) {
-                self.fill(&b, 4.0, HOVER);
-            }
-            let g = match a {
-                Act::Open => GLYPH_OPEN,
-                Act::RunAs => GLYPH_ADMIN,
-                Act::Location => GLYPH_LOCATION,
-                Act::CopyPath | Act::Copy => GLYPH_COPY,
-                Act::Pin => GLYPH_PIN,
-                Act::Unpin => GLYPH_UNPIN,
-            };
-            self.txt(&self.glyph, g, b.x + 6.0, b.x + 34.0, b.y + b.h / 2.0 + 8.0, WHITE);
-            self.txt(&self.label_left, self.act_label(a), b.x + 44.0, b.right() - 8.0, b.y + b.h / 2.0 + 5.0, WHITE);
-        }
-        if !self.found.files_done {
-            self.txt(&self.label_left, self.s.searching, p.x + 16.0, p.right() - 12.0, p.bottom() - 14.0, TERTIARY);
-        }
+        self.paint.glyph(&self.paint.fonts.glyph_small, act.glyph(), b.x + b.w / 2.0, b.middle(), 16.0, white(opacity));
     }
 }
-
-use super::View;

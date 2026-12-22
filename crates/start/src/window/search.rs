@@ -2,10 +2,11 @@
 //! (timed from the key message to the frame DWM shows), files stream in from the index worker,
 //! and the actions of the results.
 
-use super::{Target, hide, launch, popup, with};
+use super::{Target, hide, launch, with};
 use crate::index::{Batch, Index};
 use crate::mft::Mft;
-use crate::scene::{Act, View};
+use crate::layout::flyout::At;
+use crate::scene::{Act, Choice, Start, View};
 use crate::search::{self, Kind};
 use crate::sources::{self, Setting};
 use crate::{apps, log, power};
@@ -95,9 +96,10 @@ pub fn ch(unit: u16) {
         char::from_u32(u32::from(unit))
     };
     if let Some(c) = c.filter(|c| !c.is_control()) {
+        super::flyout::close();
         let mut buffer = [0; 4];
         let text = c.encode_utf8(&mut buffer);
-        answer(text, |edit, query| edit.replace(query, text));
+        answer("character", |edit, query| edit.replace(query, text));
     } else {
         super::redraw();
     }
@@ -210,10 +212,11 @@ pub(super) fn answer(key: &str, edit: impl FnOnce(&mut crate::edit::Edit, &str) 
         }
     });
     KEY_AT.with(|k| *k.borrow_mut() = Some(t0));
+    // The log says how much was typed, never what.
+    let typed = q.chars().count();
     let Some(ranked) = with(|s| {
         let g = s.set_query(q.clone());
         debug_assert_eq!(g, generation);
-        s.focus = crate::layout::Hit::Search;
         t0.elapsed().as_secs_f32() * 1000.0
     }) else {
         return;
@@ -227,7 +230,7 @@ pub(super) fn answer(key: &str, edit: impl FnOnce(&mut crate::edit::Edit, &str) 
             e.0
         })
         .unwrap_or(0);
-        log::line(&format!("search key {key} \"{q}\": queue {} ms, ranked {ranked:.2} ms, frame left to the queued key ({n} so far)", queued.max(0)));
+        log::line(&format!("search key {key}, {typed} typed: queue {} ms, ranked {ranked:.2} ms, frame left to the queued key ({n} so far)", queued.max(0)));
         return;
     }
     let rows = !q.trim().is_empty() && wait_mft_rows(hwnd, generation, t0);
@@ -253,19 +256,19 @@ pub(super) fn answer(key: &str, edit: impl FnOnce(&mut crate::edit::Edit, &str) 
     let since_oldest = coalesced.map(|(_, t)| msg_time.wrapping_sub(t) as i32 as f32).unwrap_or(0.0).max(0.0);
     let total = queued + frame + since_oldest;
     log::line(&format!(
-        "search key {key} \"{q}\": queue {queued} ms, ranked {ranked:.2} ms, mft rows {}, presented {present:.1} ms, shown at the vblank {frame:.1} ms (refresh {refresh:.1} ms), key to frame {total:.1} ms{}{}; apps {apps}, settings {settings}, files {files_n}{}",
+        "search key {key}, {typed} typed: queue {queued} ms, ranked {ranked:.2} ms, mft rows {}, presented {present:.1} ms, shown at the vblank {frame:.1} ms (refresh {refresh:.1} ms), key to frame {total:.1} ms{}{}; apps {apps}, settings {settings}, files {files_n}{}",
         if rows { format!("in this frame at {waited:.1} ms") } else { format!("not in this frame (waited {waited:.1} ms)") },
         coalesced.map(|(n, _)| format!(" from the oldest of {} keys ({since_oldest:.0} ms before this one)", n + 1)).unwrap_or_default(),
         if total <= 16.0 { "" } else { " (over 16)" },
         if calc { ", calculator" } else { "" }
     ));
     if rows {
-        mft_timed(generation, &q, total, files_n, "in the key's frame");
+        mft_timed(generation, total, files_n, "in the key's frame");
     }
 }
 
 /// Records the key to MFT rows on screen time of `generation` once, with p50 and p95 every 30 keys.
-fn mft_timed(generation: u64, q: &str, on_screen: f32, n: usize, how: &str) {
+fn mft_timed(generation: u64, on_screen: f32, n: usize, how: &str) {
     MFT_TIMED.with(|m| {
         let mut m = m.borrow_mut();
         if m.0 == generation {
@@ -273,7 +276,7 @@ fn mft_timed(generation: u64, q: &str, on_screen: f32, n: usize, how: &str) {
         }
         m.0 = generation;
         m.1.push(on_screen);
-        log::line(&format!("search mft rows \"{q}\": {n} file rows on screen {on_screen:.1} ms after the key, {how}{}", if on_screen <= 16.0 { "" } else { " (over 16)" }));
+        log::line(&format!("search mft rows: {n} file rows on screen {on_screen:.1} ms after the key, {how}{}", if on_screen <= 16.0 { "" } else { " (over 16)" }));
         if m.1.len() % 30 == 0 {
             let v = &m.1[m.1.len() - 30..];
             log::line(&format!("search mft rows: last 30 keys, key to rows on screen p50 {:.1} ms, p95 {:.1} ms, max {:.1} ms", percentile(v, 0.5), percentile(v, 0.95), percentile(v, 1.0)));
@@ -301,10 +304,10 @@ fn apply_files(b: Batch, draw: bool) {
             log::line(&format!("search files: draw failed: {e}"));
             return None;
         }
-        ok.then(|| (s.query.clone(), s.found.generation))
+        ok.then_some(s.found.generation)
     })
     .flatten();
-    let Some((q, generation)) = shown else { return };
+    let Some(generation) = shown else { return };
     let drawn = t.elapsed().as_secs_f32() * 1000.0;
     if b.source == "mft" && n > 0 && draw {
         let mut freq = 0;
@@ -312,10 +315,10 @@ fn apply_files(b: Batch, draw: bool) {
         let _ = unsafe { QueryPerformanceFrequency(&mut freq) };
         let now = qpc();
         let wait = next_vblank(now).map_or(0.0, |(v, _)| (v - now) as f32 * 1000.0 / freq.max(1) as f32);
-        mft_timed(generation, &q, after + drawn + wait, n, &format!("a later frame (batch at {after:.1} ms, drawn {drawn:.1} ms)"));
+        mft_timed(generation, after + drawn + wait, n, &format!("a later frame (batch at {after:.1} ms, drawn {drawn:.1} ms)"));
     } else if n > 0 || b.done {
         log::line(&format!(
-            "search files \"{q}\": +{n} from {}{} at {after:.1} ms after the key (source {:.1} ms), {}",
+            "search files: +{n} from {}{} at {after:.1} ms after the key (source {:.1} ms), {}",
             b.source,
             if b.done { ", done" } else { "" },
             b.ms,
@@ -340,38 +343,37 @@ enum Do {
 
 /// Runs action `i` of the selected result.
 pub fn run_action(i: usize) {
-    let Some((d, name, hwnd)) = with(|s| {
-        let h = s.selected()?;
-        let act = *s.actions_of(h).get(i)?;
-        let d = match h.kind {
-            Kind::App => Do::App(s.apps[h.index].aumid.clone(), act),
-            Kind::Setting => Do::Setting(s.settings[h.index].link.clone()),
-            Kind::File | Kind::Folder => {
-                let f = &s.found.files[h.index];
-                Do::Path(f.path.clone(), f.folder, act)
-            }
-            Kind::Calc => Do::Calc(s.found.calc.clone()?.1, act),
-        };
-        let name = match h.kind {
-            Kind::App => s.apps[h.index].name.clone(),
-            Kind::Setting => s.settings[h.index].name.clone(),
-            Kind::File | Kind::Folder => s.found.files[h.index].name.clone(),
-            Kind::Calc => "calculator".into(),
-        };
-        Some((d, name, s.hwnd))
+    if let Some(what) = with(|s| target(s, i)).flatten() {
+        run(what);
+    }
+}
+
+/// Action `i` of the selected result.
+fn target(s: &Start, i: usize) -> Option<Do> {
+    let h = s.selected()?;
+    let act = *s.actions_of(h).get(i)?;
+    Some(match h.kind {
+        Kind::App => Do::App(s.apps[h.index].aumid.clone(), act),
+        Kind::Setting => Do::Setting(s.settings[h.index].link.clone()),
+        Kind::File | Kind::Folder => {
+            let f = &s.found.files[h.index];
+            Do::Path(f.path.clone(), f.folder, act)
+        }
+        Kind::Calc => Do::Calc(s.found.calc.clone()?.1, act),
     })
-    .flatten() else {
-        return;
-    };
-    match d {
+}
+
+fn run(what: Do) {
+    let hwnd = super::menu_hwnd();
+    match what {
         Do::App(aumid, Act::Open) => launch(Target::App(aumid), "search"),
         Do::App(aumid, Act::RunAs) => {
-            log::line(&format!("search action run as administrator: {name}"));
+            log::line(&format!("search action run as administrator: {aumid}"));
             background("run as admin", move || sources::shell_execute(&format!("shell:AppsFolder\\{aumid}"), Some("runas"), None));
             hide(false, "launched");
         }
         Do::App(aumid, Act::Location) => {
-            folder_action(&name, move || sources::shell_execute(&format!("shell:AppsFolder\\{aumid}"), Some("openfilelocation"), None));
+            folder_action(move || sources::shell_execute(&format!("shell:AppsFolder\\{aumid}"), Some("openfilelocation"), None));
         }
         Do::App(aumid, a @ (Act::Pin | Act::Unpin)) => {
             with(|s| {
@@ -382,12 +384,12 @@ pub fn run_action(i: usize) {
                 }
                 apps::save_pins(&s.pins);
                 s.dirty = true;
-                let _ = s.draw();
             });
+            super::redraw();
             log::line(&format!("search action {}: {aumid}", if a == Act::Pin { "pin" } else { "unpin" }));
         }
         Do::Setting(link) => {
-            log::line(&format!("search action open setting {name}: {link}"));
+            log::line(&format!("search action open setting {link}"));
             let l = link.clone();
             background("setting", move || sources::shell_execute(&l, None, None));
             hide(false, "launched");
@@ -395,17 +397,17 @@ pub fn run_action(i: usize) {
         Do::Path(path, false, Act::Open) => launch(Target::File(path), "search"),
         Do::Path(path, true, Act::Open) => {
             // A folder opens in File Explorer: never start explorer.exe from a test session.
-            folder_action(&name, move || sources::shell_execute(&path, None, None));
+            folder_action(move || sources::shell_execute(&path, None, None));
         }
-        Do::Path(path, _, Act::Location) => folder_action(&name, move || open_location(&path)),
+        Do::Path(path, _, Act::Location) => folder_action(move || open_location(&path)),
         Do::Path(path, _, _) => {
             let ok = sources::copy_text(hwnd, &path);
-            log::line(&format!("search action copy full path: {path}: {}", if ok { "copied" } else { "clipboard busy" }));
+            log::line(&format!("search action copy full path: {}", if ok { "copied" } else { "clipboard busy" }));
             hide(true, "copied");
         }
         Do::Calc(v, Act::Copy) => {
             let ok = sources::copy_text(hwnd, &v);
-            log::line(&format!("search action copy calculator result {v}: {}", if ok { "copied" } else { "clipboard busy" }));
+            log::line(&format!("search action copy calculator result: {}", if ok { "copied" } else { "clipboard busy" }));
             hide(true, "copied");
         }
         Do::Calc(_, _) => launch(Target::App(CALCULATOR.into()), "search calculator"),
@@ -414,7 +416,7 @@ pub fn run_action(i: usize) {
 }
 
 /// Runs a shell call on a worker thread (COM up), logging a failure.
-fn background(what: &'static str, f: impl FnOnce() -> Result<(), String> + Send + 'static) {
+pub(super) fn background(what: &'static str, f: impl FnOnce() -> Result<(), String> + Send + 'static) {
     let _ = std::thread::Builder::new().name("start-action".into()).spawn(move || {
         // SAFETY: COM for this worker thread, balanced below.
         let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
@@ -431,9 +433,9 @@ fn background(what: &'static str, f: impl FnOnce() -> Result<(), String> + Send 
 }
 
 /// Opens a folder window, which is File Explorer until explorust's own: logged only in the dev exe.
-fn folder_action(name: &str, f: impl FnOnce() -> Result<(), String> + Send + 'static) {
+fn folder_action(f: impl FnOnce() -> Result<(), String> + Send + 'static) {
     if power::is_dry() {
-        log::line(&format!("search action folder for {name}: dry run, a folder window would start explorer.exe"));
+        log::line("search action folder: dry run, a folder window would start explorer.exe");
         hide(true, "folder dry run");
         return;
     }
@@ -452,23 +454,26 @@ fn open_location(path: &str) -> Result<(), String> {
     }
 }
 
-/// The right-click menu of result row `i`: its actions.
-pub fn context(i: usize, x: f32, y: f32) {
-    let Some(items) = with(|s| {
+/// Everything result row `i` can do, at a point. What it runs is fixed now: files found meanwhile
+/// may move the rows.
+pub fn context(i: usize, x: f32, y: f32, keyboard: bool) {
+    let Some((choices, targets)) = with(|s| {
         if s.view != View::Search {
             return None;
         }
         s.found.sel = Some(i);
         s.dirty = true;
-        let _ = s.draw();
         let acts = s.actions();
-        Some(acts.into_iter().enumerate().map(|(k, a)| (100 + k as u32, s.act_label(a))).collect::<Vec<_>>())
+        let choices: Vec<_> = acts.iter().enumerate().map(|(k, &act)| Choice::new(k as u32, act.glyph(), s.act_label(act))).collect();
+        let targets: Vec<_> = (0..acts.len()).filter_map(|k| target(s, k)).collect();
+        (choices.len() == targets.len()).then_some((choices, targets))
     })
     .flatten() else {
         return;
     };
-    let id = popup(x, y, &items, false);
-    if id >= 100 {
-        run_action((id - 100) as usize);
-    }
+    super::flyout::open(At::Point(x, y), choices, keyboard, move |k| {
+        if let Some(what) = targets.into_iter().nth(k as usize) {
+            run(what);
+        }
+    });
 }

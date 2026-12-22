@@ -8,6 +8,13 @@ pub(crate) enum Action {
 }
 
 impl Action {
+    pub(crate) fn glyph(self) -> &'static str {
+        match self {
+            Self::PinTaskbar | Self::UnpinTaskbar => "\u{E90E}",
+            Self::Uninstall => "\u{E74D}",
+        }
+    }
+
     pub(crate) fn label(self, french: bool) -> &'static str {
         match (self, french) {
             (Self::PinTaskbar, false) => "Pin to taskbar",

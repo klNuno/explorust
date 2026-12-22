@@ -151,7 +151,7 @@ fn worker(rx: Receiver<(u64, String)>, hwnd: HWND, icon_px: i32, up: Arc<AtomicB
         let _ = icons_tx.send((generation, rows, t));
         trips.push(trip);
         log::line(&format!(
-            "mft \"{q}\": {n} hits, service {:.2} ms, pipe round trip {trip:.2} ms, rows posted at {ms:.2} ms ({} names)",
+            "mft: {n} hits, service {:.2} ms, pipe round trip {trip:.2} ms, rows posted at {ms:.2} ms ({} names)",
             reply.micros as f32 / 1000.0,
             reply.names
         ));

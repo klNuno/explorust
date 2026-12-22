@@ -1577,10 +1577,10 @@ impl Frame {
             Ok(false) => return,
             Ok(true) => {
                 t.show_results(true);
-                log::line(&format!("tab {}: search {:?} presented", t.id, t.query));
+                log::line(&format!("tab {}: search presented", t.id));
             }
             Err(e) => {
-                log::line(&format!("tab {}: search {:?} in {:?} failed: {e}", t.id, t.query, t.path));
+                log::line(&format!("tab {}: search in {:?} failed: {e}", t.id, t.path));
                 t.dismiss_results(true);
                 self.cancel_search_work();
             }

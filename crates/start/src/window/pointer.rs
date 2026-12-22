@@ -1,8 +1,8 @@
 //! Keeps the target pressed by the pointer across asynchronous list updates.
 
-use super::{activate, with};
+use super::{activate, redraw, with};
 use crate::layout::Hit;
-use crate::scene::{Act, RecKind, Start, View};
+use crate::scene::{Act, Start, View};
 use crate::search::{self, Kind, Row};
 use std::cell::RefCell;
 use windows::Win32::Foundation::HWND;
@@ -12,7 +12,6 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, Se
 enum Item {
     Control,
     App(String),
-    Recent(RecKind),
     Result(Kind, String, Act),
     Page(usize),
 }
@@ -48,7 +47,6 @@ fn target(s: &Start, x: f32, y: f32) -> Option<Target> {
             result(s, found, s.actions_of(found).first().copied()?)?
         }
         Hit::Row(i) => Item::App(s.apps.get(s.row_app(i)?)?.aumid.clone()),
-        Hit::Rec(i) => Item::Recent(s.recs.get(i)?.kind.clone()),
         Hit::Action(i) => result(s, s.selected()?, *s.actions().get(i)?)?,
         Hit::PageDot(_) => Item::Page(s.pages()),
         _ => Item::Control,
@@ -57,7 +55,12 @@ fn target(s: &Start, x: f32, y: f32) -> Option<Target> {
 }
 
 pub(super) fn press(hwnd: HWND, x: f32, y: f32) {
-    let pressed = with(|s| target(s, x, y)).flatten();
+    let pressed = with(|s| {
+        s.hide_tip();
+        target(s, x, y)
+    })
+    .flatten();
+    redraw();
     if PRESSED.with(|p| {
         let capture = pressed.is_some();
         p.replace(pressed);
