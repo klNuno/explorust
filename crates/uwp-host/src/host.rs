@@ -569,6 +569,17 @@ fn run_host_with_parent(
             None
         }
     };
+    // explorust: optional, SmartScreen's dialog needs it; the shell runs without it.
+    let frame_factory_redirect = match crate::frame_factory_host::FrameFactoryRedirect::install() {
+        Ok(redirect) => {
+            hlog!("phase=host-frame-factory-redirect result=installed");
+            Some(redirect)
+        }
+        Err(error) => {
+            hlog!("phase=host-frame-factory-redirect error={error}");
+            None
+        }
+    };
     // explorust: optional, the notification center stays open with it; the shell runs without it.
     let lightdismiss_redirect = match crate::lightdismiss_band::LightDismissBandRedirect::install() {
         Ok(redirect) => {
@@ -695,9 +706,9 @@ fn run_host_with_parent(
         }
     }
     #[cfg(feature = "diagnostics")]
-    let keep_alive = (broker, controller, redirect, appframe_redirect, lightdismiss_redirect);
+    let keep_alive = (broker, controller, redirect, appframe_redirect, frame_factory_redirect, lightdismiss_redirect);
     #[cfg(not(feature = "diagnostics"))]
-    let keep_alive = (broker, controller, redirect, appframe_redirect, lightdismiss_redirect);
+    let keep_alive = (broker, controller, redirect, appframe_redirect, frame_factory_redirect, lightdismiss_redirect);
     if pump_messages {
         // SAFETY: This thread owns the HWND and consumes its timer messages.
         if unsafe { SetTimer(Some(shell_window.window), 0x71, 250, None) } == 0 {

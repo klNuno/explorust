@@ -7,6 +7,9 @@
 //! Built only with the `diagnostics` feature. An RVA outside the module's executable sections
 //! (a `bp.txt` left from another Windows build) is refused before any read or write.
 //!
+//! `<module> <rva hex> wil`, the RVA of `wil::details::LogFailure`, logs each failure the module
+//! reports instead: source file, line, HRESULT and stack, at most `MAX_FAILURES` times.
+//!
 //! Used to find who hides the notification center (notify-13): hits land in uwp-host.log. A
 //! `winevents` line also logs foreground, focus, cloak and minimize events of every process.
 //! Symbolize the hits with the public PDBs (pdb crate, `rva name` per public symbol).
@@ -32,6 +35,7 @@ use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetForegroundWindow
 use windows_core::{HSTRING, PCWSTR};
 
 const MAX_HITS: u32 = 40;
+const MAX_FAILURES: u32 = 600;
 const INT3: u8 = 0xcc;
 const BREAKPOINT: u32 = 0x8000_0003;
 const SINGLE_STEP: u32 = 0x8000_0004;
@@ -152,7 +156,12 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     if code == BREAKPOINT {
         let addr = record.ExceptionAddress as usize;
         let Some(bp) = BREAKPOINTS.get().and_then(|m| m.get(&addr)) else { return CONTINUE_SEARCH };
-        if bp.hits.fetch_add(1, Ordering::Relaxed) < MAX_HITS {
+        let hits = bp.hits.fetch_add(1, Ordering::Relaxed);
+        if bp.label == "wil" {
+            if hits < MAX_FAILURES {
+                hlog!("phase=bp failure={} stack={}", failure(context), stack(context));
+            }
+        } else if hits < MAX_HITS {
             let peeked = bp.peek.map(|(offset, slot)| {
                 // SAFETY: dev probe on a known method: rcx is `this`, the field holds a COM pointer.
                 unsafe {
@@ -194,6 +203,21 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
         }
     }
     CONTINUE_SEARCH
+}
+
+/// The failure `wil::details::LogFailure` is about to report: `LogFailure(void*, unsigned line,
+/// PCSTR file, PCSTR function, PCSTR code, void*, FailureType, ResultStatus const&, ...)`.
+fn failure(context: &CONTEXT) -> String {
+    let file = if context.R8 == 0 {
+        "?".into()
+    } else {
+        // SAFETY: wil passes a static NUL-terminated string.
+        unsafe { std::ffi::CStr::from_ptr(context.R8 as *const _) }.to_string_lossy()
+    };
+    // SAFETY: at the function's entry the eighth argument sits at rsp + 0x40; its first field is
+    // the HRESULT.
+    let result = unsafe { std::ptr::read(std::ptr::read((context.Rsp + 0x40) as *const *const u32)) };
+    format!("{file}({}) hr={result:#010x}", context.Rdx as u32)
 }
 
 /// Up to 28 frames from `context`, unwound with the images' own unwind data.
