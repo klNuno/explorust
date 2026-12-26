@@ -25,8 +25,8 @@ pub enum Launch {
     Aumid { id: String, exe: Option<String> },
     /// An exe path.
     Path(String),
-    /// An exe path with a fixed command-line argument.
-    Command(String, &'static str),
+    /// An exe path with its command line.
+    Command(String, String),
 }
 
 pub struct LaunchClick {

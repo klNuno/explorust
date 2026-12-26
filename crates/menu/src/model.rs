@@ -45,6 +45,8 @@ pub enum Kind {
 /// A row in an explorust command menu.
 pub enum CommandItem {
     Item(u32, String, char),
+    /// A command with its own icon: width, height, premultiplied BGRA.
+    Icon(u32, String, (u32, u32, Vec<u8>)),
     /// A greyed command.
     Disabled(String, char),
     Header(String),
@@ -60,6 +62,9 @@ pub(crate) fn command_rows(items: &[CommandItem], submenus: &mut Vec<Vec<Entry>>
                 text,
                 Entry { id: *id, enabled: true, glyph: Some(*glyph), ..Default::default() },
             ),
+            CommandItem::Icon(id, text, bitmap) => {
+                (text, Entry { id: *id, enabled: true, bitmap: Some(bitmap.clone()), ..Default::default() })
+            }
             CommandItem::Disabled(text, glyph) => (text, Entry { glyph: Some(*glyph), ..Default::default() }),
             CommandItem::Header(text) => (text, Entry::default()),
             CommandItem::Separator => return Entry { kind: Kind::Separator, ..Default::default() },

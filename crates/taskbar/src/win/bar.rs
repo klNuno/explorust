@@ -61,7 +61,7 @@ struct JumpMenu {
     y: i32,
     key: String,
     nodes: Vec<menu::Node>,
-    recent: Vec<String>,
+    targets: Vec<jumplist::Target>,
     pin_request: PinRequest,
 }
 

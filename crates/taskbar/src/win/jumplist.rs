@@ -1,22 +1,82 @@
-//! A button's jump list data through Windows' APIs: the recent items of the app's automatic
-//! destinations (`IApplicationDocumentLists`, by AppUserModelID), the app's display name, and
-//! the app's Shell item. Opening a recent item goes through ShellExecute on a short-lived thread.
+//! A button's jump list data through Windows' own lists, by AppUserModelID: the pinned, recent and
+//! frequent items Windows keeps for the app, and the categories and tasks the app gave
+//! (`ICustomDestinationList`). The documented interfaces only write these lists, or give the
+//! recent items; the ones Explorer reads them with are declared here, their methods in the vtable
+//! order of Microsoft's public symbols. When Windows no longer has them, the recent items stay.
 
-use super::log;
-use shelldata::items;
+#![allow(non_snake_case)]
+
+use super::{log, trayhost};
+use crate::jump::{self, Section, Title};
+use shelldata::{Image, items};
+use std::ffi::c_void;
+use windows::Win32::Storage::EnhancedStorage::PKEY_Title;
+use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
 use windows::Win32::UI::Shell::Common::{IObjectArray, ITEMIDLIST};
+use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
 use windows::Win32::UI::Shell::{
-    ADLT_RECENT, ApplicationDocumentLists, IApplicationDocumentLists, IShellItem, IShellLinkW,
-    SHCreateItemFromIDList, SHCreateItemFromParsingName, SIGDN_DESKTOPABSOLUTEPARSING,
-    SIGDN_NORMALDISPLAY,
+    ADLT_RECENT, ApplicationDocumentLists, DestinationList, IApplicationDocumentLists, IShellItem, IShellLinkW,
+    SHCreateItemFromIDList, SHCreateItemFromParsingName, SHLoadIndirectString, SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_NORMALDISPLAY,
 };
-use windows_core::HSTRING;
+use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, HICON, PrivateExtractIconsW};
+use windows_core::{BOOL, GUID, HRESULT, HSTRING, IUnknown, IUnknown_Vtbl, Interface, PCWSTR, PWSTR, interface};
 
-/// A recent item: (display name, parsing path).
-pub type Recent = (String, String);
+const AUTOMATIC_LIST: GUID = GUID::from_u128(0xf0ae1542_f497_484b_a175_a20db09144ba);
+/// `DESTLISTTYPE`.
+const PINNED: i32 = 0;
+const RECENT: i32 = 1;
+const FREQUENT: i32 = 2;
+/// Pinned items come with the recent ones, so more are read than shown.
+const READ: u32 = 30;
 
-fn take(p: windows_core::Result<windows_core::PWSTR>) -> Option<String> {
+/// `CAutomaticDestinationList`.
+#[interface("e9c5ef8d-fd41-4f72-ba87-eb03bad5817c")]
+unsafe trait IAutomaticDestinationList: IUnknown {
+    fn Initialize(&self, app: PCWSTR, _path: PCWSTR, _name: PCWSTR) -> HRESULT;
+    fn HasList(&self, has: *mut BOOL) -> HRESULT;
+    fn GetList(&self, kind: i32, max: u32, flags: u32, iid: *const GUID, list: *mut *mut c_void) -> HRESULT;
+}
+
+/// `CDestinationList`'s `IInternalCustomDestinationList`.
+#[interface("507101cd-f6ad-46c8-8e20-eeb9e6bac47f")]
+unsafe trait ICustomLists: IUnknown {
+    fn SetMinItems(&self, count: u32) -> HRESULT;
+    fn SetApplicationID(&self, app: PCWSTR) -> HRESULT;
+    fn GetSlotCount(&self, count: *mut u32) -> HRESULT;
+    fn GetCategoryCount(&self, count: *mut u32) -> HRESULT;
+    fn GetCategory(&self, index: u32, flags: i32, category: *mut Category) -> HRESULT;
+    fn DeleteCategory(&self, index: u32, _all: BOOL) -> HRESULT;
+    fn EnumerateCategoryDestinations(&self, index: u32, iid: *const GUID, list: *mut *mut c_void) -> HRESULT;
+}
+
+/// `APPDESTCATEGORY`, with room after the fields of this build.
+#[repr(C)]
+#[derive(Default)]
+struct Category {
+    /// 0 named by the app, 1 known (recent or frequent), 2 tasks.
+    kind: i32,
+    /// The name (CoTaskMem) or `KNOWNDESTCATEGORY` (1 frequent, 2 recent).
+    name: usize,
+    items: u32,
+    separators: u32,
+    _room: [usize; 8],
+}
+
+/// What an item opens.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Target {
+    pub path: String,
+    pub args: String,
+}
+
+pub struct Item {
+    pub label: String,
+    pub icon: Option<Image>,
+    pub target: Target,
+}
+
+fn take(p: windows_core::Result<PWSTR>) -> Option<String> {
     let p = p.ok()?;
     // SAFETY: a CoTaskMem string from the shell, freed after the copy.
     unsafe {
@@ -26,48 +86,191 @@ fn take(p: windows_core::Result<windows_core::PWSTR>) -> Option<String> {
     }
 }
 
-fn item_names(item: &IShellItem) -> Option<Recent> {
+fn names(item: &IShellItem) -> Option<(String, String)> {
     // SAFETY: name reads on a live shell item.
     unsafe { Some((take(item.GetDisplayName(SIGDN_NORMALDISPLAY))?, take(item.GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING))?)) }
 }
 
-/// The app's recent items (at most `max`), newest first. Empty without an AppID or a list.
-pub fn recent(app_id: &str, max: u32) -> Vec<Recent> {
-    let mut out = Vec::new();
+fn from_item(item: &IShellItem, px: i32) -> Option<Item> {
+    let (label, path) = names(item)?;
+    Some(Item { label, icon: shelldata::icons::icon_for_item(item, px), target: Target { path, args: String::new() } })
+}
+
+/// Text that may name a resource (`@file,-id`).
+fn resolved(text: String) -> String {
+    if !text.starts_with('@') {
+        return text;
+    }
+    let mut buf = [0u16; 512];
+    // SAFETY: fills a local buffer.
+    match unsafe { SHLoadIndirectString(&HSTRING::from(&text), &mut buf, None) } {
+        Ok(()) => String::from_utf16_lossy(&buf[..buf.iter().position(|c| *c == 0).unwrap_or(0)]),
+        Err(_) => text,
+    }
+}
+
+fn wide_str(buf: &[u16]) -> String {
+    String::from_utf16_lossy(&buf[..buf.iter().position(|c| *c == 0).unwrap_or(buf.len())])
+}
+
+/// The place a link leads to, with the name and the icon the shell gives it.
+fn destination(link: &IShellLinkW, px: i32) -> Option<Item> {
+    // SAFETY: the ID list is freed after the item is made from it.
+    unsafe {
+        let pidl = link.GetIDList().ok().filter(|p| !p.is_null())?;
+        let item = SHCreateItemFromIDList::<IShellItem>(pidl as *const ITEMIDLIST);
+        CoTaskMemFree(Some(pidl as _));
+        from_item(&item.ok()?, px)
+    }
+}
+
+/// A shortcut an app put in its list. None for a separator, and for a link that leads nowhere (a
+/// packaged app's task).
+fn from_link(link: &IShellLinkW, px: i32) -> Option<Item> {
+    let mut buf = [0u16; 1024];
+    // SAFETY: reads of a live link into local buffers.
+    unsafe {
+        let text = |r: windows_core::Result<()>, buf: &[u16]| r.ok().map(|()| wide_str(buf)).filter(|s| !s.is_empty());
+        let args = text(link.GetArguments(&mut buf), &buf).unwrap_or_default();
+        let title = link.cast::<IPropertyStore>().and_then(|store| store.GetValue(&PKEY_Title));
+        let title = title.ok().and_then(|value| take(PropVariantToStringAlloc(&value))).filter(|t| !t.is_empty());
+        if args.is_empty() && title.is_none() && let Some(item) = destination(link, px) {
+            return Some(item);
+        }
+        let path = text(link.GetPath(&mut buf, std::ptr::null_mut(), 0), &buf)?;
+        let label = title.map(resolved).or_else(|| text(link.GetDescription(&mut buf), &buf)).unwrap_or_else(|| {
+            path.rsplit('\\').next().unwrap_or(&path).to_string()
+        });
+        let mut index = 0;
+        let source = text(link.GetIconLocation(&mut buf, &mut index), &buf).unwrap_or_else(|| path.clone());
+        let icon = extract(&source, index, px).or_else(|| shelldata::icons::icon_for_path(&path, px));
+        Some(Item { label, icon, target: Target { path, args } })
+    }
+}
+
+/// Icon `index` of a file at `px` pixels.
+fn extract(file: &str, index: i32, px: i32) -> Option<Image> {
+    let mut name = [0u16; 260];
+    let wide: Vec<u16> = file.encode_utf16().collect();
+    name.get_mut(..wide.len()).filter(|_| wide.len() < 260)?.copy_from_slice(&wide);
+    let mut icon = [HICON::default()];
+    // SAFETY: a local name and a local slot; the icon is destroyed after the copy.
+    unsafe {
+        if PrivateExtractIconsW(&name, index, px, px, Some(&mut icon), None, 0) != 1 || icon[0].is_invalid() {
+            return None;
+        }
+        let image = trayhost::icon_image(icon[0].0 as isize, px);
+        let _ = DestroyIcon(icon[0]);
+        image
+    }
+}
+
+fn read(list: &IObjectArray, px: i32) -> Vec<Item> {
     // SAFETY: COM calls on this STA thread; objects are released when dropped.
     unsafe {
-        let Ok(lists) = CoCreateInstance::<_, IApplicationDocumentLists>(&ApplicationDocumentLists, None, CLSCTX_INPROC_SERVER) else {
-            return out;
+        let count = list.GetCount().unwrap_or(0);
+        (0..count)
+            .filter_map(|i| match list.GetAt::<IShellItem>(i) {
+                Ok(item) => from_item(&item, px),
+                Err(_) => from_link(&list.GetAt::<IShellLinkW>(i).ok()?, px),
+            })
+            .collect()
+    }
+}
+
+/// An app's lists: pinned items, categories (None when the app gave none), recent items.
+fn lists(app_id: &str, px: i32, frequent: bool) -> windows_core::Result<(Vec<Item>, Option<Vec<Section<Item>>>, Section<Item>)> {
+    let id = HSTRING::from(app_id);
+    // SAFETY: the interfaces are asked by their IIDs, so another build answers E_NOINTERFACE; every
+    // buffer outlives its call.
+    unsafe {
+        let automatic: IAutomaticDestinationList = CoCreateInstance(&AUTOMATIC_LIST, None, CLSCTX_INPROC_SERVER)?;
+        automatic.Initialize(PCWSTR(id.as_ptr()), PCWSTR::null(), PCWSTR::null()).ok()?;
+        let list = |kind: i32| -> Vec<Item> {
+            let mut raw = std::ptr::null_mut();
+            if let Err(e) = automatic.GetList(kind, READ, 0, &IObjectArray::IID, &mut raw).ok() {
+                log::line(&format!("jump list {app_id}: list {kind}: {e}"));
+                return Vec::new();
+            }
+            if raw.is_null() { Vec::new() } else { read(&IObjectArray::from_raw(raw), px) }
         };
-        if lists.SetAppID(&HSTRING::from(app_id)).is_err() {
-            return out;
+        let known = |frequent: bool| Section {
+            title: if frequent { Title::Frequent } else { Title::Recent },
+            items: list(if frequent { FREQUENT } else { RECENT }),
+        };
+        let custom: ICustomLists = CoCreateInstance(&DestinationList, None, CLSCTX_INPROC_SERVER)?;
+        let mut count = 0;
+        if custom.SetApplicationID(PCWSTR(id.as_ptr())).is_err() || custom.GetCategoryCount(&mut count).is_err() {
+            count = 0;
         }
-        let arr: IObjectArray = match lists.GetList(ADLT_RECENT, max) {
-            Ok(a) => a,
-            Err(e) => {
-                log::line(&format!("jump list {app_id}: GetList failed: {e}"));
-                return out;
+        let mut categories = Vec::new();
+        for index in 0..count {
+            let mut category = Category::default();
+            if custom.GetCategory(index, 1, &mut category).is_err() {
+                continue;
             }
-        };
-        let n = arr.GetCount().unwrap_or(0);
-        for i in 0..n {
-            if let Ok(item) = arr.GetAt::<IShellItem>(i) {
-                if let Some(r) = item_names(&item) {
-                    out.push(r);
-                }
-            } else if let Ok(link) = arr.GetAt::<IShellLinkW>(i) {
-                if let Ok(pidl) = link.GetIDList() {
-                    if let Ok(item) = SHCreateItemFromIDList::<IShellItem>(pidl as *const ITEMIDLIST) {
-                        if let Some(r) = item_names(&item) {
-                            out.push(r);
-                        }
-                    }
-                    CoTaskMemFree(Some(pidl as _));
-                }
+            if category.kind == 1 {
+                categories.push(known(category.name as u32 as i32 == 1));
+                continue;
             }
+            let title = if category.kind == 2 {
+                Title::Tasks
+            } else {
+                Title::Named(resolved(take(Ok(PWSTR(category.name as *mut u16))).unwrap_or_default()))
+            };
+            let mut raw = std::ptr::null_mut();
+            if custom.EnumerateCategoryDestinations(index, &IObjectArray::IID, &mut raw).is_ok() && !raw.is_null() {
+                categories.push(Section { title, items: read(&IObjectArray::from_raw(raw), px) });
+            }
+        }
+        let recent = if count == 0 { known(frequent) } else { Section { title: Title::Recent, items: Vec::new() } };
+        Ok((list(PINNED), (count > 0).then_some(categories), recent))
+    }
+}
+
+/// The recent items alone, through the documented interface.
+fn recent(app_id: &str, px: i32) -> windows_core::Result<Vec<Item>> {
+    // SAFETY: COM calls on this STA thread; objects are released when dropped.
+    unsafe {
+        let lists: IApplicationDocumentLists = CoCreateInstance(&ApplicationDocumentLists, None, CLSCTX_INPROC_SERVER)?;
+        lists.SetAppID(&HSTRING::from(app_id))?;
+        Ok(read(&lists.GetList::<IObjectArray>(ADLT_RECENT, READ)?, px))
+    }
+}
+
+/// The sections of an app's jump list, icons at `px` pixels. `tracked`: Windows may show recent
+/// items (Settings > Personalization > Start). `frequent`: File Explorer's list.
+pub fn sections(app_id: &str, px: i32, tracked: bool, frequent: bool) -> Vec<Section<Item>> {
+    let (pinned, mut categories, mut shown) = lists(app_id, px, frequent).unwrap_or_else(|e| {
+        log::line(&format!("jump list {app_id}: {e}, recent items only"));
+        let items = recent(app_id, px).unwrap_or_else(|e| {
+            log::line(&format!("jump list {app_id}: no recent items: {e}"));
+            Vec::new()
+        });
+        (Vec::new(), None, Section { title: Title::Recent, items })
+    });
+    if !tracked {
+        shown.items.clear();
+        if let Some(categories) = &mut categories {
+            categories.retain(|c| c.title == Title::Tasks);
         }
     }
-    out
+    jump::sections(pinned, categories, shown, |a, b| {
+        a.target.path.eq_ignore_ascii_case(&b.target.path) && a.target.args == b.target.args
+    })
+}
+
+/// The id of a program that gives none, from where it is installed.
+pub fn implicit_id(exe: &str) -> String {
+    let folder = |name: &str, below: &str| std::env::var(name).map(|p| format!("{p}{below}")).unwrap_or_default();
+    let folders = [
+        (folder("ProgramFiles(x86)", ""), jump::PROGRAM_FILES_X86),
+        (folder("ProgramFiles", ""), jump::PROGRAM_FILES),
+        (folder("windir", r"\System32"), jump::SYSTEM),
+        (folder("windir", ""), jump::WINDOWS),
+    ];
+    let folders: Vec<(&str, &str)> = folders.iter().filter(|f| !f.0.is_empty()).map(|(p, g)| (p.as_str(), *g)).collect();
+    jump::implicit_id(exe, &folders)
 }
 
 /// The shell item of an app: its AppsFolder entry by AUMID, else its exe.
@@ -83,7 +286,12 @@ fn app_item(id: &str, exe: &str) -> Option<IShellItem> {
 
 /// The app's display name, the jump list's launch entry.
 pub fn app_name(id: &str, exe: &str) -> String {
-    let name = app_item(id, exe).and_then(|i| item_names(&i)).map(|(n, _)| n);
+    let name = app_item(id, exe).and_then(|i| names(&i)).map(|(n, _)| n);
     let name = name.unwrap_or_else(|| exe.rsplit('\\').next().unwrap_or(exe).to_string());
     name.strip_suffix(".exe").map(str::to_string).unwrap_or(name)
+}
+
+/// The app's own icon, beside its name.
+pub fn app_icon(id: &str, exe: &str, px: i32) -> Option<Image> {
+    shelldata::icons::icon_for_item(&app_item(id, exe)?, px)
 }

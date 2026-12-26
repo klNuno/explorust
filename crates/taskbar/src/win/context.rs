@@ -93,7 +93,7 @@ pub fn show(owner: HWND, x: i32, y: i32, kind: Kind) {
         Open(uri) => actions::launch(Launch::Path(uri.into())),
         Guard(arg) => {
             if let Some(path) = installed("explorust-guard.exe") {
-                actions::launch(Launch::Command(path, arg));
+                actions::launch(Launch::Command(path, arg.to_string()));
             }
         }
         Settings => {
