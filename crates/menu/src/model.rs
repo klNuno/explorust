@@ -30,7 +30,14 @@ pub struct Entry {
     pub bitmap: Option<(u32, u32, Vec<u8>)>,
     /// The item is drawn by its handler (`MFT_OWNERDRAW`): no text came with it.
     pub owner_draw: bool,
+    /// A jump list destination: pinned to its list or not. It has a pin button and a menu.
+    pub pin: Option<bool>,
 }
+
+/// Added to the id of a destination: its pin button was picked.
+pub const PIN_BUTTON: u32 = 0x1000_0000;
+/// Added to the id of a destination: its own menu was asked (right click, the menu key).
+pub const ROW_MENU: u32 = 0x2000_0000;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Kind {
@@ -52,12 +59,19 @@ pub enum CommandItem {
     Header(String),
     Separator,
     Sub(String, Vec<CommandItem>, char),
+    /// A command that is a jump list destination, pinned to its list or not: it also answers with
+    /// its id and [`PIN_BUTTON`] or [`ROW_MENU`].
+    Destination(Box<CommandItem>, bool),
 }
 
 #[cfg(target_os = "windows")]
 pub(crate) fn command_rows(items: &[CommandItem], submenus: &mut Vec<Vec<Entry>>) -> Vec<Entry> {
     items.iter().map(|item| {
         let (raw, mut entry) = match item {
+            CommandItem::Destination(item, pinned) => {
+                let mut rows = command_rows(std::slice::from_ref(item), submenus);
+                return Entry { pin: Some(*pinned), ..rows.pop().unwrap_or_default() };
+            }
             CommandItem::Item(id, text, glyph) => (
                 text,
                 Entry { id: *id, enabled: true, glyph: Some(*glyph), ..Default::default() },
@@ -410,6 +424,16 @@ pub fn with_new_tab(mut entries: Vec<Entry>, langid: u16) -> Vec<Entry> {
     entries
 }
 
+/// The tooltip of a destination's pin button.
+pub fn pin_tip(pinned: bool, langid: u16) -> &'static str {
+    match (pinned, langid & 0x3FF == 0x0C) {
+        (false, false) => "Pin to this list",
+        (false, true) => "\u{C9}pingler \u{E0} cette liste",
+        (true, false) => "Unpin from this list",
+        (true, true) => "D\u{E9}tacher de cette liste",
+    }
+}
+
 /// `Show more options` in the UI language (a LANGID's primary language, 0x0C French).
 pub fn more_label(langid: u16) -> &'static str {
     if langid & 0x3FF == 0x0C { "Afficher d\u{2019}autres options" } else { "Show more options" }
@@ -435,6 +459,8 @@ pub mod metrics {
     pub const MAX_W: f32 = 560.0;
     pub const RADIUS: f32 = 4.0;
     pub const CORNER_RADIUS: f32 = 8.0;
+    /// The pin button at the right of a destination, inside the row's highlight.
+    pub const PIN_W: f32 = 32.0;
 }
 
 /// Where each row sits, in DIPs from the menu's top left.
@@ -460,6 +486,9 @@ pub fn layout(n_top: usize, entries: &[Entry], widths: &[(f32, f32)]) -> Layout 
         }
         if e.kind == Kind::Submenu {
             w += CHEVRON_W;
+        }
+        if e.pin.is_some() {
+            w += PIN_W - (RIGHT - INSET);
         }
         width = width.max(w);
     }
@@ -491,6 +520,8 @@ pub fn layout(n_top: usize, entries: &[Entry], widths: &[(f32, f32)]) -> Layout 
 pub enum Hit {
     Top(usize),
     Row(usize),
+    /// The pin button of a destination's row.
+    Pin(usize),
 }
 
 pub fn hit(l: &Layout, entries: &[Entry], x: f32, y: f32) -> Option<Hit> {
@@ -504,6 +535,9 @@ pub fn hit(l: &Layout, entries: &[Entry], x: f32, y: f32) -> Option<Hit> {
     }
     for (i, &(ry, rh)) in l.rows.iter().enumerate() {
         if y >= ry && y < ry + rh {
+            if entries[i].pin.is_some() && x >= l.width - metrics::INSET - metrics::PIN_W {
+                return Some(Hit::Pin(i));
+            }
             return (entries[i].kind != Kind::Separator).then_some(Hit::Row(i));
         }
     }
@@ -568,6 +602,19 @@ pub fn place_sub(row: (i32, i32, i32, i32), w: i32, h: i32, area: (i32, i32, i32
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_destination_has_a_pin_button_at_its_right() {
+        let entries = [
+            Entry { id: 7, label: "Desktop".into(), enabled: true, pin: Some(true), ..Default::default() },
+            Entry { id: 8, label: "Task".into(), enabled: true, ..Default::default() },
+        ];
+        let l = layout(0, &entries, &[(60.0, 0.0), (30.0, 0.0)]);
+        let y = |i: usize| l.rows[i].0 + l.rows[i].1 / 2.0;
+        assert_eq!(hit(&l, &entries, l.width - 20.0, y(0)), Some(Hit::Pin(0)));
+        assert_eq!(hit(&l, &entries, l.width - 60.0, y(0)), Some(Hit::Row(0)));
+        assert_eq!(hit(&l, &entries, l.width - 20.0, y(1)), Some(Hit::Row(1)));
+    }
 
     #[test]
     fn the_access_key_position_is_the_letter_after_the_ampersand() {

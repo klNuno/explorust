@@ -61,7 +61,11 @@ struct JumpMenu {
     y: i32,
     key: String,
     nodes: Vec<menu::Node>,
-    targets: Vec<jumplist::Target>,
+    /// The id Windows files the app's lists under.
+    list_id: String,
+    items: Vec<jumplist::Item>,
+    /// The first ones are pinned.
+    pinned: usize,
     pin_request: PinRequest,
 }
 
@@ -770,14 +774,24 @@ fn run_effect(hwnd: HWND, e: Effect) {
         }
         Effect::SystemMenu(window, at) => actions::system_menu(window, at),
         Effect::JumpList { slot: i, keyboard } => {
-            let Some(jump) = with_view(hwnd, |b| b.jump_list(i)).flatten() else { return };
-            let _ = with_view(hwnd, |b| b.set_menu_up(true));
-            let show = if keyboard { menu::track_from_keyboard } else { menu::track };
-            let id = show(jump.owner, jump.x, jump.y, &jump.nodes, true);
-            let _ = with_view(hwnd, |b| b.set_menu_up(false));
-            log::line(&format!("jump list {i}: picked {id}"));
-            if let Some(p) = jump::pick(id) {
-                let _ = with_view(hwnd, |b| b.jump_pick(jump, p));
+            // A pinned, unpinned or removed item shows the list again, as it is now.
+            loop {
+                let Some(jump) = with_view(hwnd, |b| b.jump_list(i)).flatten() else { return };
+                let _ = with_view(hwnd, |b| b.set_menu_up(true));
+                let show = if keyboard { menu::track_from_keyboard } else { menu::track };
+                let id = show(jump.owner, jump.x, jump.y, &jump.nodes, true);
+                let picked = jump::pick(id);
+                let step = picked.map_or(jumps::Step::Done, |p| jumps::item_step(&jump, p, keyboard));
+                let _ = with_view(hwnd, |b| b.set_menu_up(false));
+                log::line(&format!("jump list {i}: picked {id}"));
+                match step {
+                    jumps::Step::Again => continue,
+                    jumps::Step::Done => {}
+                    jumps::Step::Pick(p) => {
+                        let _ = with_view(hwnd, |b| b.jump_pick(jump, p));
+                    }
+                }
+                break;
             }
         }
         Effect::Context(kind, x, y) => {

@@ -159,7 +159,8 @@ pub fn draw(s: &Surface, f: &Fonts, v: &View, scale: f32) -> Result<()> {
                 ctx.DrawLine(Vector2 { X: 0.0, Y: ly }, Vector2 { X: l.width, Y: ly }, &line, 1.0, None);
                 continue;
             }
-            let hot = e.enabled && (v.hover == Some(Hit::Row(i)) || v.open == Some(i));
+            let on_pin = v.hover == Some(Hit::Pin(i));
+            let hot = e.enabled && (v.hover == Some(Hit::Row(i)) || on_pin || v.open == Some(i));
             if hot {
                 let r = rect(INSET, y + 2.0, l.width - 2.0 * INSET, h - 4.0);
                 ctx.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: RADIUS, radiusY: RADIUS }, &hover);
@@ -176,7 +177,19 @@ pub fn draw(s: &Surface, f: &Fonts, v: &View, scale: f32) -> Result<()> {
             } else if let Some(g) = icon_glyph(e) {
                 text(ctx, &g.to_string(), &f.glyph, icon, brush);
             }
-            let right = l.width - RIGHT - if e.kind == Kind::Submenu { CHEVRON_W } else { 0.0 };
+            let right = l.width
+                - match (e.kind, e.pin) {
+                    (Kind::Submenu, _) => RIGHT + CHEVRON_W,
+                    (_, Some(_)) => INSET + PIN_W,
+                    _ => RIGHT,
+                };
+            if let Some(pinned) = e.pin.filter(|_| hot) {
+                let button = rect(l.width - INSET - PIN_W, y + 2.0, PIN_W, h - 4.0);
+                if on_pin {
+                    ctx.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: button, radiusX: RADIUS, radiusY: RADIUS }, &hover);
+                }
+                text(ctx, if pinned { "\u{E77A}" } else { "\u{E718}" }, &f.chevron, button, brush);
+            }
             let label = rect(TEXT_X, y, (right - TEXT_X).max(0.0), h - 1.0);
             match e.mnemonic_at.filter(|_| v.cues) {
                 Some(at) => underlined(ctx, f, &e.label, at, label, brush),

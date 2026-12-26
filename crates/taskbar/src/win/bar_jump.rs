@@ -2,6 +2,66 @@
 
 use super::*;
 
+const _: () = assert!(jump::PIN_BUTTON == ::menu::model::PIN_BUTTON && jump::ROW_MENU == ::menu::model::ROW_MENU);
+
+/// What follows a pick: the bar acts on it, the list shows again, or nothing.
+pub(super) enum Step {
+    Pick(jump::Pick),
+    Again,
+    Done,
+}
+
+/// The pin button and the menu of an item, answered here, with the bar free: they wait on the
+/// shell or on another menu. Everything else is the bar's.
+pub(super) fn item_step(menu: &JumpMenu, p: jump::Pick, keyboard: bool) -> Step {
+    let change = |n: usize, change: jumplist::Change| match menu.items.get(n) {
+        Some(item) if jumplist::change(&menu.list_id, item, change) => Step::Again,
+        _ => Step::Done,
+    };
+    match p {
+        jump::Pick::PinItem(n) if n < menu.pinned => change(n, jumplist::Change::Unpin),
+        jump::Pick::PinItem(n) => change(n, jumplist::Change::Pin),
+        jump::Pick::ItemMenu(n) => {
+            let verbs = jump::item_menu(n < menu.pinned, menu::french());
+            let nodes: Vec<menu::Node> = verbs
+                .iter()
+                .enumerate()
+                .map(|(i, (verb, label))| {
+                    let glyph = match verb {
+                        jump::ItemVerb::Open => '\u{E8E5}',
+                        jump::ItemVerb::Pin => '\u{E718}',
+                        jump::ItemVerb::Unpin => '\u{E77A}',
+                        jump::ItemVerb::Remove => '\u{E711}',
+                        jump::ItemVerb::Properties => '\u{E90F}',
+                    };
+                    menu::Node::Item(i as u32 + 1, label.to_string(), glyph)
+                })
+                .collect();
+            let mut at = POINT { x: menu.x, y: menu.y };
+            // SAFETY: reads the pointer into a local.
+            if !keyboard && unsafe { GetCursorPos(&mut at) }.is_err() {
+                return Step::Done;
+            }
+            let show = if keyboard { menu::track_from_keyboard } else { menu::track };
+            let picked = show(menu.owner, at.x, at.y, &nodes, keyboard) as usize;
+            match picked.checked_sub(1).and_then(|i| verbs.get(i)).map(|(verb, _)| *verb) {
+                Some(jump::ItemVerb::Open) => Step::Pick(jump::Pick::Item(n)),
+                Some(jump::ItemVerb::Pin) => change(n, jumplist::Change::Pin),
+                Some(jump::ItemVerb::Unpin) => change(n, jumplist::Change::Unpin),
+                Some(jump::ItemVerb::Remove) => change(n, jumplist::Change::Remove),
+                Some(jump::ItemVerb::Properties) => {
+                    if let Some(item) = menu.items.get(n) {
+                        actions::launch(Launch::Properties(item.target.path.clone()));
+                    }
+                    Step::Done
+                }
+                None => Step::Done,
+            }
+        }
+        p => Step::Pick(p),
+    }
+}
+
 impl Bar {
     pub(super) fn jump_list(&mut self, i: usize) -> Option<JumpMenu> {
         self.close_thumbs();
@@ -35,19 +95,20 @@ impl Bar {
             windows: g.wins.len(),
             end_task: reg_dword(w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced\TaskbarDeveloperSettings"), w!("TaskbarEndTask")).unwrap_or(0) != 0,
         };
+        let pinned_items = sections.iter().filter(|s| s.title == jump::Title::Pinned).map(|s| s.items.len()).sum();
         let mut items: Vec<_> = sections.into_iter().flat_map(|s| s.items).collect();
         let bitmap = |image: shelldata::Image| (image.width, image.height, image.to_premultiplied_bgra());
         let fr = menu::french();
+        let mut row = |id: u32, l: String| match items.get_mut((id - jump::ID_ITEM) as usize).and_then(|item| item.icon.take()) {
+            Some(image) => menu::Node::Icon(id, l, bitmap(image)),
+            None => menu::Node::Item(id, l, '\u{E8A5}'),
+        };
         let nodes = jump::build(&input, fr)
             .into_iter()
             .map(|e| match e {
                 jump::Entry::Header(h) => menu::Node::Header(h),
-                jump::Entry::Item(id, l) if id >= jump::ID_ITEM => {
-                    match items.get_mut((id - jump::ID_ITEM) as usize).and_then(|item| item.icon.take()) {
-                        Some(image) => menu::Node::Icon(id, l, bitmap(image)),
-                        None => menu::Node::Item(id, l, '\u{E8A5}'),
-                    }
-                }
+                jump::Entry::Destination(id, l, pinned) => menu::Node::Destination(Box::new(row(id, l)), pinned),
+                jump::Entry::Item(id, l) if id >= jump::ID_ITEM => row(id, l),
                 jump::Entry::Item(id, l) if id == jump::ID_LAUNCH && icon.is_some() => {
                     menu::Node::Icon(id, l, bitmap(icon.clone().expect("the app's icon")))
                 }
@@ -80,13 +141,15 @@ impl Bar {
             y: wr.top,
             key: g.key,
             nodes,
-            targets: items.into_iter().map(|item| item.target).collect(),
+            list_id,
+            items,
+            pinned: pinned_items,
             pin_request,
         })
     }
 
     pub(super) fn jump_pick(&mut self, menu: JumpMenu, p: jump::Pick) {
-        let JumpMenu { key, targets, pin_request, .. } = menu;
+        let JumpMenu { key, items, pin_request, .. } = menu;
         if matches!(p, jump::Pick::Pin | jump::Pick::Unpin) {
             log::line(&jump::pin_action_log(&key, p));
             if self.pin_changes.send(pin_request).is_err() {
@@ -113,11 +176,12 @@ impl Bar {
                 actions::end_task(&g.wins, &others);
             }
             jump::Pick::Item(n) => {
-                if let Some(jumplist::Target { path, args }) = targets.get(n).cloned() {
+                if let Some(jumplist::Target { path, args }) = items.get(n).map(|item| item.target.clone()) {
                     self.push(Effect::Launch(if args.is_empty() { Launch::Path(path) } else { Launch::Command(path, args) }, None));
                 }
             }
-            jump::Pick::Pin | jump::Pick::Unpin => {}
+            // Answered by `item_step` and above.
+            jump::Pick::PinItem(_) | jump::Pick::ItemMenu(_) | jump::Pick::Pin | jump::Pick::Unpin => {}
         }
     }
 }

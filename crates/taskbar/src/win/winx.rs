@@ -17,7 +17,7 @@ use windows::Win32::System::Shutdown::{
     SHTDN_REASON_MAJOR_OTHER, SHUTDOWN_REASON,
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-use windows::Win32::UI::Shell::{SEE_MASK_FLAG_NO_UI, SHELLEXECUTEINFOW, ShellExecuteExW};
+use windows::Win32::UI::Shell::{SEE_MASK_FLAG_NO_UI, SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW, ShellExecuteExW};
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows_core::{HSTRING, PCWSTR, w};
 
@@ -108,6 +108,11 @@ fn run(act: Act) {
 /// why it cannot.
 pub(super) fn open_asking(file: &str, args: Option<&str>, admin: bool) -> bool {
     execute(file, admin.then_some("runas"), args, 0)
+}
+
+/// Shows the property sheet of a file or folder.
+pub(super) fn properties(file: &str) -> bool {
+    execute(file, Some("properties"), None, SEE_MASK_INVOKEIDLIST)
 }
 
 /// Opens without a word when it fails, for a target that has a second choice.

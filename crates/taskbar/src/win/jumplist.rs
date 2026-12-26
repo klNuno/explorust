@@ -36,7 +36,15 @@ unsafe trait IAutomaticDestinationList: IUnknown {
     fn Initialize(&self, app: PCWSTR, _path: PCWSTR, _name: PCWSTR) -> HRESULT;
     fn HasList(&self, has: *mut BOOL) -> HRESULT;
     fn GetList(&self, kind: i32, max: u32, flags: u32, iid: *const GUID, list: *mut *mut c_void) -> HRESULT;
+    fn AddUsagePoint(&self, item: *mut c_void) -> HRESULT;
+    /// `index`: the place among the pinned items, or [`PIN_LAST`], or [`UNPIN`].
+    fn PinItem(&self, item: *mut c_void, index: i32) -> HRESULT;
+    fn IsPinned(&self, item: *mut c_void, pinned: *mut BOOL) -> HRESULT;
+    fn RemoveDestination(&self, item: *mut c_void) -> HRESULT;
 }
+
+const PIN_LAST: i32 = -1;
+const UNPIN: i32 = -2;
 
 /// `CDestinationList`'s `IInternalCustomDestinationList`.
 #[interface("507101cd-f6ad-46c8-8e20-eeb9e6bac47f")]
@@ -48,6 +56,7 @@ unsafe trait ICustomLists: IUnknown {
     fn GetCategory(&self, index: u32, flags: i32, category: *mut Category) -> HRESULT;
     fn DeleteCategory(&self, index: u32, _all: BOOL) -> HRESULT;
     fn EnumerateCategoryDestinations(&self, index: u32, iid: *const GUID, list: *mut *mut c_void) -> HRESULT;
+    fn RemoveDestination(&self, item: *mut c_void) -> HRESULT;
 }
 
 /// `APPDESTCATEGORY`, with room after the fields of this build.
@@ -74,6 +83,44 @@ pub struct Item {
     pub label: String,
     pub icon: Option<Image>,
     pub target: Target,
+    /// The shell's own object, what its lists are changed with.
+    object: Option<IUnknown>,
+}
+
+/// A change to one item of an app's list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Change {
+    Pin,
+    Unpin,
+    Remove,
+}
+
+/// Pins, unpins or removes an item, as the list's own buttons do in Explorer. Windows writes the
+/// list and tells who shows it.
+pub fn change(app_id: &str, item: &Item, change: Change) -> bool {
+    let Some(object) = &item.object else { return false };
+    let id = HSTRING::from(app_id);
+    let raw = object.as_raw();
+    // SAFETY: the interfaces are asked by their IIDs; the item outlives the calls.
+    let done = unsafe {
+        let automatic = || -> windows_core::Result<IAutomaticDestinationList> {
+            let list: IAutomaticDestinationList = CoCreateInstance(&AUTOMATIC_LIST, None, CLSCTX_INPROC_SERVER)?;
+            list.Initialize(PCWSTR(id.as_ptr()), PCWSTR::null(), PCWSTR::null()).ok()?;
+            Ok(list)
+        };
+        match change {
+            Change::Pin => automatic().and_then(|list| list.PinItem(raw, PIN_LAST).ok()),
+            Change::Unpin => automatic().and_then(|list| list.PinItem(raw, UNPIN).ok()),
+            Change::Remove => {
+                // In the recent items, in a category the app gave, or in both.
+                let own = CoCreateInstance::<_, ICustomLists>(&DestinationList, None, CLSCTX_INPROC_SERVER)
+                    .and_then(|list| list.SetApplicationID(PCWSTR(id.as_ptr())).ok().and_then(|()| list.RemoveDestination(raw).ok()));
+                automatic().and_then(|list| list.RemoveDestination(raw).ok()).or(own)
+            }
+        }
+    };
+    log::line(&format!("jump list {app_id}: {change:?}: {}", done.as_ref().map_or_else(|e| e.to_string(), |()| "done".into())));
+    done.is_ok()
 }
 
 fn take(p: windows_core::Result<PWSTR>) -> Option<String> {
@@ -93,7 +140,7 @@ fn names(item: &IShellItem) -> Option<(String, String)> {
 
 fn from_item(item: &IShellItem, px: i32) -> Option<Item> {
     let (label, path) = names(item)?;
-    Some(Item { label, icon: shelldata::icons::icon_for_item(item, px), target: Target { path, args: String::new() } })
+    Some(Item { label, icon: shelldata::icons::icon_for_item(item, px), target: Target { path, args: String::new() }, object: item.cast().ok() })
 }
 
 /// Text that may name a resource (`@file,-id`).
@@ -135,7 +182,7 @@ fn from_link(link: &IShellLinkW, px: i32) -> Option<Item> {
         let title = link.cast::<IPropertyStore>().and_then(|store| store.GetValue(&PKEY_Title));
         let title = title.ok().and_then(|value| take(PropVariantToStringAlloc(&value))).filter(|t| !t.is_empty());
         if args.is_empty() && title.is_none() && let Some(item) = destination(link, px) {
-            return Some(item);
+            return Some(Item { object: link.cast().ok(), ..item });
         }
         let path = text(link.GetPath(&mut buf, std::ptr::null_mut(), 0), &buf)?;
         let label = title.map(resolved).or_else(|| text(link.GetDescription(&mut buf), &buf)).unwrap_or_else(|| {
@@ -144,7 +191,7 @@ fn from_link(link: &IShellLinkW, px: i32) -> Option<Item> {
         let mut index = 0;
         let source = text(link.GetIconLocation(&mut buf, &mut index), &buf).unwrap_or_else(|| path.clone());
         let icon = extract(&source, index, px).or_else(|| shelldata::icons::icon_for_path(&path, px));
-        Some(Item { label, icon, target: Target { path, args } })
+        Some(Item { label, icon, target: Target { path, args }, object: link.cast().ok() })
     }
 }
 

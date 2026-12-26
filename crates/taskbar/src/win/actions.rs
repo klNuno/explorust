@@ -29,6 +29,8 @@ pub enum Launch {
     Command(String, String),
     /// Any of the others, as administrator (Ctrl+Shift+click, Win+Ctrl+Shift+number).
     Elevated(Box<Launch>),
+    /// The property sheet of a file or folder.
+    Properties(String),
 }
 
 pub struct LaunchClick {
@@ -77,6 +79,7 @@ unsafe fn run_launch(what: &Launch, admin: bool) -> bool {
             Launch::Path(path) => winx::open_asking(path, None, admin),
             Launch::Command(path, arg) => winx::open_asking(path, Some(arg), admin),
             Launch::Elevated(what) => run_launch(what, true),
+            Launch::Properties(path) => winx::properties(path),
         }
     }
 }

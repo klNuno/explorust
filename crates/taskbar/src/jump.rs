@@ -93,6 +93,8 @@ pub struct Input {
 pub enum Entry {
     Header(String),
     Item(u32, String),
+    /// A document or folder of a list, pinned to it or not.
+    Destination(u32, String, bool),
     Separator,
 }
 
@@ -106,9 +108,23 @@ pub enum Pick {
     EndTask,
     /// The nth item of all the sections.
     Item(usize),
+    /// Its pin button, and its own menu.
+    PinItem(usize),
+    ItemMenu(usize),
 }
 
+/// Added to an item's id by the menu (`menu::model`): its pin button, its own menu.
+pub const PIN_BUTTON: u32 = 0x1000_0000;
+pub const ROW_MENU: u32 = 0x2000_0000;
+
 pub fn pick(id: u32) -> Option<Pick> {
+    if id & (PIN_BUTTON | ROW_MENU) != 0 {
+        return match pick(id & !(PIN_BUTTON | ROW_MENU))? {
+            Pick::Item(n) if id & PIN_BUTTON != 0 => Some(Pick::PinItem(n)),
+            Pick::Item(n) => Some(Pick::ItemMenu(n)),
+            _ => None,
+        };
+    }
     Some(match id {
         ID_LAUNCH => Pick::Launch,
         ID_PIN => Pick::Pin,
@@ -130,6 +146,30 @@ fn plain(s: &str) -> String {
     s.replace('&', "&&")
 }
 
+/// What the menu of a destination offers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ItemVerb {
+    Open,
+    Pin,
+    Unpin,
+    Remove,
+    Properties,
+}
+
+/// The menu of a destination, in Windows' order: a pinned one is unpinned, not removed.
+pub fn item_menu(pinned: bool, french: bool) -> Vec<(ItemVerb, &'static str)> {
+    let t = |en: &'static str, fr: &'static str| if french { fr } else { en };
+    let mut out = vec![(ItemVerb::Open, t("Open", "Ouvrir"))];
+    if pinned {
+        out.push((ItemVerb::Unpin, t("Unpin from this list", "Détacher de cette liste")));
+    } else {
+        out.push((ItemVerb::Pin, t("Pin to this list", "Épingler à cette liste")));
+        out.push((ItemVerb::Remove, t("Remove from this list", "Supprimer de cette liste")));
+    }
+    out.push((ItemVerb::Properties, t("Properties", "Propriétés")));
+    out
+}
+
 pub fn build(i: &Input, french: bool) -> Vec<Entry> {
     let t = |en: &'static str, fr: &'static str| if french { fr } else { en };
     let mut out = Vec::new();
@@ -137,7 +177,10 @@ pub fn build(i: &Input, french: bool) -> Vec<Entry> {
     for section in &i.sections {
         out.push(Entry::Header(section.title.text(french)));
         for label in &section.items {
-            out.push(Entry::Item(id, plain(label)));
+            out.push(match section.title {
+                Title::Tasks => Entry::Item(id, plain(label)),
+                _ => Entry::Destination(id, plain(label), section.title == Title::Pinned),
+            });
             id += 1;
         }
     }
@@ -224,7 +267,7 @@ mod tests {
             build(&i, true),
             [
                 Entry::Header("Épinglé".into()),
-                Entry::Item(ID_ITEM, "p && q".into()),
+                Entry::Destination(ID_ITEM, "p && q".into(), true),
                 Entry::Header("Tâches".into()),
                 Entry::Item(ID_ITEM + 1, "New window".into()),
                 Entry::Item(ID_ITEM + 2, "New tab".into()),
@@ -287,6 +330,9 @@ mod tests {
         assert_eq!(pick(ID_ITEM), Some(Pick::Item(0)));
         assert_eq!(pick(ID_CLOSE), Some(Pick::Close));
         assert_eq!(pick(0), None);
+        assert_eq!(pick((ID_ITEM + 3) | PIN_BUTTON), Some(Pick::PinItem(3)));
+        assert_eq!(pick((ID_ITEM + 3) | ROW_MENU), Some(Pick::ItemMenu(3)));
+        assert_eq!(pick(ID_CLOSE | PIN_BUTTON), None);
     }
 
     #[test]

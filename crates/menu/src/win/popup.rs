@@ -432,6 +432,10 @@ impl Ui {
                     self.finish(Some(Pick::Command(id, verb)));
                 }
             }
+            Hit::Pin(i) => {
+                let id = self.levels[depth].entries[i].id;
+                self.finish(Some(Pick::Command(id | model::PIN_BUTTON, String::new())));
+            }
             Hit::Row(i) => {
                 let e = &self.levels[depth].entries[i];
                 if !e.enabled {
@@ -451,6 +455,15 @@ impl Ui {
                 }
             }
         }
+    }
+
+    /// The menu of a destination's own row. False when the row has none.
+    fn row_menu(&mut self, depth: usize, hit: Option<Hit>) -> bool {
+        let Some(Hit::Row(i) | Hit::Pin(i)) = hit else { return false };
+        let Some(e) = self.levels.get(depth).and_then(|l| l.entries.get(i)).filter(|e| e.pin.is_some()) else { return false };
+        let id = e.id;
+        self.finish(Some(Pick::Command(id | model::ROW_MENU, String::new())));
+        true
     }
 
     /// The handlers' rows arrived: the root level shows them in place of the static part, the
@@ -586,7 +599,13 @@ impl Ui {
             VK_F10 if !matches!(self.src, Some(Src::Commands(_))) && unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0 => {
                 return self.finish(Some(Pick::More));
             }
-            VK_APPS => return self.finish(None),
+            VK_APPS => {
+                let depth = self.levels.len().saturating_sub(1);
+                if !self.row_menu(depth, self.levels.get(depth).and_then(|l| l.hover)) {
+                    self.finish(None);
+                }
+                return;
+            }
             _ => return,
         };
         self.apply(key);
@@ -644,7 +663,7 @@ impl Ui {
             if let Some(t) = self.tip.as_mut() {
                 t.hide();
             }
-            if matches!(h, Some(Hit::Top(_))) {
+            if matches!(h, Some(Hit::Top(_) | Hit::Pin(_))) {
                 let root = self.pool[0].hwnd;
                 // SAFETY: a one-shot timer on our root window.
                 unsafe {
@@ -664,13 +683,22 @@ impl Ui {
     /// The tooltip timer: name the hovered top-row button under it.
     fn tip_timer(&mut self) {
         let Some(l) = self.levels.first() else { return };
-        let Some(Hit::Top(i)) = l.hover else { return };
-        let Some((verb, _)) = l.top.get(i) else { return };
-        let text = model::top_tip(verb, render::lang::ui_language());
+        let lang = render::lang::ui_language();
+        let (text, (bx, by, bw, bh)) = match l.hover {
+            Some(Hit::Top(i)) => match l.top.get(i) {
+                Some((verb, _)) => (model::top_tip(verb, lang), l.layout.top[i]),
+                None => return,
+            },
+            Some(Hit::Pin(i)) => {
+                let (y, h) = l.layout.rows[i];
+                let w = model::metrics::PIN_W;
+                (model::pin_tip(l.entries[i].pin == Some(true), lang), (l.layout.width - model::metrics::INSET - w, y, w, h))
+            }
+            _ => return,
+        };
         if text.is_empty() {
             return;
         }
-        let (bx, by, bw, bh) = l.layout.top[i];
         let (x, y) = (l.origin.0 + self.px(bx + bw / 2.0), l.origin.1 + self.px(by + bh) + self.px(6.0));
         if let Some(t) = self.tip.as_mut() {
             t.show(text, x, y);
@@ -746,6 +774,7 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 let (x, y) = dips(lp, ui.scale);
                 let l = &ui.levels[d];
                 match model::hit(&l.layout, &l.entries, x, y) {
+                    hit if msg == WM_RBUTTONUP && ui.row_menu(d, hit) => {}
                     Some(hit) => ui.activate(d, hit, false),
                     None => ui.draw(d),
                 }

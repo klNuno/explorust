@@ -96,6 +96,7 @@ pub fn entries(cm: &IContextMenu, menu: HMENU, first: u32) -> Vec<Entry> {
                 submenu: mii.hSubMenu.0 as isize,
                 bitmap,
                 owner_draw,
+                pin: None,
             });
         }
         out
