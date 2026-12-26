@@ -242,13 +242,15 @@ fn key(vk: u32, down: bool, alt: bool) -> Option<LRESULT> {
         return Some(swallow(vk));
     }
     let (ctrl, shift, alt_down) = (CTRL.load(Relaxed), SHIFT.load(Relaxed), alt || ALT.load(Relaxed));
-    if !WIN.load(Relaxed) && opens_start(vk, ctrl, shift, alt_down) && post(Command::StartToggle, 0) {
+    // A key held down repeats: these two would open and close, or ask again.
+    let held = SWALLOWED.load(Relaxed) == vk;
+    if !WIN.load(Relaxed) && opens_start(vk, ctrl, shift, alt_down) && (held || post(Command::StartToggle, 0)) {
         return Some(swallow(vk));
     }
     if WIN.load(Relaxed) {
         WIN_USED.store(true, Relaxed);
         let (cmd, arg) = win_chord(vk, ctrl, shift, alt_down)?;
-        let handled = post(cmd, arg);
+        let handled = held && cmd == Command::TaskbarNthAdmin || post(cmd, arg);
         if handled {
             WIN_ANSWERED.store(true, Relaxed);
             if cmd == Command::DesktopPeek {

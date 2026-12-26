@@ -2,17 +2,20 @@
 
 use super::{log, winx};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WPARAM};
-use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize};
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IPersistStream,
+};
 use windows::Win32::System::Threading::{
     AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId, OpenProcess, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess,
 };
-use windows::core::{PCWSTR, PWSTR, w};
+use windows::core::{Interface, PCSTR, PCWSTR, PWSTR, w};
 use windows::Win32::UI::Shell::{
-    SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW, SHGetIDListFromObject, ShellExecuteExW,
+    CMF_DEFAULTONLY, CMINVOKECOMMANDINFO, IContextMenu, SEE_MASK_INVOKEIDLIST, SHCreateMemStream, SHELLEXECUTEINFOW, SHGetIDListFromObject,
+    ShellExecuteExW, ShellLink,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, FindWindowExW, GetClassNameW, GetForegroundWindow, GetWindowThreadProcessId, IsIconic, PostMessageW, SC_CLOSE, SC_MINIMIZE, SC_RESTORE,
+    BringWindowToTop, CreatePopupMenu, DestroyMenu, FindWindowExW, GMDI_USEDISABLED, GetMenuDefaultItem, GetClassNameW, GetForegroundWindow, GetWindowThreadProcessId, IsIconic, PostMessageW, SC_CLOSE, SC_MINIMIZE, SC_RESTORE,
     SW_SHOWNORMAL, SetForegroundWindow, SwitchToThisWindow, WM_SYSCOMMAND,
 };
 
@@ -27,6 +30,8 @@ pub enum Launch {
     Path(String),
     /// An exe path with its command line.
     Command(String, String),
+    /// A shortcut, as the bytes of its file.
+    Link(Vec<u8>),
     /// Any of the others, as administrator (Ctrl+Shift+click, Win+Ctrl+Shift+number).
     Elevated(Box<Launch>),
     /// The property sheet of a file or folder.
@@ -78,9 +83,39 @@ unsafe fn run_launch(what: &Launch, admin: bool) -> bool {
             },
             Launch::Path(path) => winx::open_asking(path, None, admin),
             Launch::Command(path, arg) => winx::open_asking(path, Some(arg), admin),
+            Launch::Link(bytes) => match run_link(bytes) {
+                Ok(()) => true,
+                Err(e) => {
+                    log::line(&format!("shortcut of a jump list: {e}"));
+                    false
+                }
+            },
             Launch::Elevated(what) => run_launch(what, true),
             Launch::Properties(path) => winx::properties(path),
         }
+    }
+}
+
+/// Runs a shortcut by the default command of its own menu.
+unsafe fn run_link(bytes: &[u8]) -> windows::core::Result<()> {
+    // SAFETY: the objects live on this thread, the menu is destroyed after the command.
+    unsafe {
+        let link: IContextMenu = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+        let stream = SHCreateMemStream(Some(bytes)).ok_or_else(windows::core::Error::from_thread)?;
+        link.cast::<IPersistStream>()?.Load(&stream)?;
+        let menu = CreatePopupMenu()?;
+        let ran = link.QueryContextMenu(menu, 0, 1, 0x7fff, CMF_DEFAULTONLY).ok().and_then(|()| {
+            let id = GetMenuDefaultItem(menu, 0, GMDI_USEDISABLED);
+            let info = CMINVOKECOMMANDINFO {
+                cbSize: size_of::<CMINVOKECOMMANDINFO>() as u32,
+                lpVerb: PCSTR(id.saturating_sub(1) as usize as *const u8),
+                nShow: SW_SHOWNORMAL.0,
+                ..Default::default()
+            };
+            if id == 0 || id == u32::MAX { Err(windows::core::Error::from_thread()) } else { link.InvokeCommand(&info) }
+        });
+        let _ = DestroyMenu(menu);
+        ran
     }
 }
 

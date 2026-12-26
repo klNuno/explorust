@@ -132,7 +132,8 @@ fn context_menu(control: HWND, at: Option<POINT>) -> bool {
         match picked {
             Some(menu::OwnerVerb::Rename) => {
                 // The control has no call for it: its tree view edits the row, as F2 does there.
-                if let Some(view) = view_of(control) {
+                // The row is looked for again: the tree may have moved while the menu was open.
+                if let (Some(view), Ok(at)) = (view_of(control), tree.GetItemRect(&item).map(in_row)) {
                     let _ = SetFocus(Some(view));
                     SendMessageW(view, TVM_EDITLABELW, None, Some(row_at(view, at)));
                 }
@@ -169,9 +170,14 @@ fn selected(control: HWND) -> Option<(INameSpaceTreeControl, IShellItem, POINT)>
     // SAFETY: COM calls on the control's thread.
     unsafe {
         let item = tree.GetSelectedItems().ok()?.GetItemAt(0).ok()?;
-        let r: RECT = tree.GetItemRect(&item).ok()?;
-        Some((tree, item, POINT { x: r.left + (r.right - r.left) / 4, y: (r.top + r.bottom) / 2 }))
+        let at = in_row(tree.GetItemRect(&item).ok()?);
+        Some((tree, item, at))
     }
+}
+
+/// A screen point on the name of a row.
+fn in_row(r: RECT) -> POINT {
+    POINT { x: r.left + (r.right - r.left) / 4, y: (r.top + r.bottom) / 2 }
 }
 
 /// Marks the row at a screen point while its menu is open, as the tree does for its own.

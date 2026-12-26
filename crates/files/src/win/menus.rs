@@ -2,6 +2,7 @@
 //! the dark theme the process asked for, and the clipboard text the edit boxes paste.
 
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND, POINT};
+use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData};
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::UI::Shell::*;
@@ -65,13 +66,18 @@ pub fn set_view(v: &IFolderView2, index: usize) -> windows_core::Result<()> {
 
 /// Selects the items `wanted` keeps, told whether each was selected.
 pub fn select(v: &IFolderView2, wanted: impl Fn(bool) -> bool) -> windows_core::Result<()> {
+    // All and none do not depend on what each item was.
+    let same = wanted(true) == wanted(false);
+    // SAFETY: calls on a live view; the ID list it hands out is freed after its use.
     unsafe {
         for i in 0..v.ItemCount(SVGIO_ALLVIEW)? {
-            let was = v.GetSelectionState(v.Item(i)?).is_ok_and(|state| state & SVSI_SELECT.0 as u32 != 0);
-            if wanted(was) != was {
-                let flag = if was { SVSI_DESELECT } else { SVSI_SELECT };
-                v.SelectItem(i, flag.0 as u32)?;
-            }
+            let on = same && wanted(false) || !same && {
+                let item = v.Item(i)?;
+                let state = v.GetSelectionState(item);
+                CoTaskMemFree(Some(item as _));
+                wanted(state.is_ok_and(|state| state & SVSI_SELECT.0 as u32 != 0))
+            };
+            v.SelectItem(i, if on { SVSI_SELECT } else { SVSI_DESELECT }.0 as u32)?;
         }
     }
     Ok(())

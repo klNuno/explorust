@@ -402,7 +402,7 @@ pub fn expand_variables(text: &str) -> String {
 /// Runs a command typed in the address box, in the folder on screen. Windows says itself what it
 /// cannot find.
 pub fn run_command(owner: HWND, text: &str, folder: Option<&str>) -> Result<()> {
-    let (program, arguments) = crate::command_line::split(text);
+    let (program, arguments) = crate::command_line::split(text, |path| std::path::Path::new(path).is_file());
     let (program, arguments, folder) = (HSTRING::from(program), HSTRING::from(arguments), folder.map(HSTRING::from));
     let mut info = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,

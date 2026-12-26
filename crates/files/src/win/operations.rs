@@ -267,12 +267,11 @@ fn with_dialog_owner<T>(owner: HWND, operation: impl FnOnce() -> T) -> T {
     result
 }
 
-/// What the address box names: an absolute place, or one inside the folder on screen.
+/// What the address box names: a place inside the folder on screen, else an absolute one. A bare
+/// name read alone would be the desktop's.
 fn address_item(text: &str, folder: Option<&str>) -> Result<Pidl> {
-    Pidl::parse_result(text).or_else(|error| {
-        let inside = folder.map(|folder| std::path::Path::new(folder).join(text)).filter(|path| !text.is_empty() && path.exists());
-        inside.map_or(Err(error), |path| Pidl::parse_result(&path.to_string_lossy()))
-    })
+    let inside = folder.map(|folder| std::path::Path::new(folder).join(text)).filter(|path| !text.is_empty() && path.exists());
+    inside.map_or_else(|| Pidl::parse_result(text), |path| Pidl::parse_result(&path.to_string_lossy()))
 }
 
 fn perform(owner: HWND, job: Job) -> Option<Response> {

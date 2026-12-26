@@ -297,6 +297,7 @@ fn teardown() {
             let _ = DeregisterShellHookWindow(bar.hwnd);
             let _ = WTSUnRegisterSessionNotification(bar.hwnd);
             bar.views.drain(1..).for_each(second::close);
+            super::drops::revoke(bar.hwnd);
             let _ = DestroyWindow(bar.hwnd);
             let _ = DestroyWindow(bar.cmd);
         }
@@ -1973,6 +1974,10 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         }
         WM_WTSSESSION_CHANGE => with_view(hwnd, |b| {
             b.notification_session.changed(wp.0 as u32);
+            if wp.0 as u32 == WTS_SESSION_LOCK {
+                // The lock screen takes the release of the Windows key, which ends Win+comma.
+                super::peek::desktop(b.hwnd, false);
+            }
             LRESULT(0)
         }),
         WM_MOUSEACTIVATE => Some(LRESULT(MA_NOACTIVATE as isize)),
@@ -2143,7 +2148,12 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             let (slot, _) = b.slot_at(lp);
             let task_slot = if rh.is_some() { None } else { slot };
             b.set_hover(task_slot);
-            b.thumb_hover(task_slot);
+            // Windows repeats the last position when a window opens or closes: nobody pointed at the button.
+            // SAFETY: reads the position of the message being handled.
+            let at = unsafe { GetMessagePos() };
+            if std::mem::replace(&mut b.pointer, at) != at || b.thumbs.is_some() {
+                b.thumb_hover(task_slot);
+            }
             let closed = task_slot.and_then(|i| b.closed_pin_name(i)).is_some();
             let tip = if b.menu_up || b.pressed.is_some() || b.side().pressed.is_some() {
                 None

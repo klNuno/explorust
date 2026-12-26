@@ -176,8 +176,8 @@ impl Bar {
                 actions::end_task(&g.wins, &others);
             }
             jump::Pick::Item(n) => {
-                if let Some(jumplist::Target { path, args }) = items.get(n).map(|item| item.target.clone()) {
-                    self.push(Effect::Launch(if args.is_empty() { Launch::Path(path) } else { Launch::Command(path, args) }, None));
+                if let Some(item) = items.get(n) {
+                    self.push(Effect::Launch(item.launch(), None));
                 }
             }
             // Answered by `item_step` and above.

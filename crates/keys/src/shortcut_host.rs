@@ -14,7 +14,8 @@ use windows::Win32::Storage::FileSystem::{
     FindNextChangeNotification,
 };
 use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, IPersistFile, STGM_READ,
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IPersistFile,
+    STGM_READ,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{HOT_KEY_MODIFIERS, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey};
 use windows::Win32::UI::Shell::{
@@ -108,7 +109,23 @@ fn pump(keys: &Ids, log: fn(&str)) {
 /// before a rescan may name a retired one.
 fn hotkey_message(keys: &Ids, msg: &MSG, log: fn(&str)) {
     match keys.dispatch(msg.wParam.0, msg.lParam.0) {
-        Some(lnk) => launch(Path::new(lnk), log),
+        Some(lnk) => {
+            // On its own thread: Windows may ask first, and the other keys go on meanwhile.
+            let lnk = PathBuf::from(lnk);
+            let started = std::thread::Builder::new().name("shortcut-launch".into()).spawn(move || {
+                // SAFETY: COM for ShellExecuteEx on this thread alone.
+                unsafe {
+                    let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+                    launch(&lnk, log);
+                    if com.is_ok() {
+                        CoUninitialize();
+                    }
+                }
+            });
+            if let Err(e) = started {
+                log(&format!("shortcut keys: launch thread: {e}"));
+            }
+        }
         None => log(&format!("shortcut keys: hotkey {:#x} ({:#x}) matches no binding, ignored", msg.wParam.0, msg.lParam.0)),
     }
 }

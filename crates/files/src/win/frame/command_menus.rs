@@ -8,7 +8,8 @@ use crate::win::columns::{self, Column};
 use crate::win::folder_options::Choice;
 use crate::win::verbs::Verbs;
 use menu::CommandItem;
-use windows::Win32::UI::Shell::{IFolderView2, IShellItemArray, SORT_ASCENDING, SORT_DESCENDING, SORTCOLUMN, SVGIO_ALLVIEW, SVGIO_BACKGROUND};
+use windows::Win32::UI::Shell::{IFolderView2, IShellItemArray, SORT_ASCENDING, SORT_DESCENDING, SORTCOLUMN, SVGIO_ALLVIEW, SVGIO_BACKGROUND, SIATTRIBFLAGS_AND};
+use windows::Win32::System::SystemServices::SFGAO_FOLDER;
 use windows::Win32::Foundation::PROPERTYKEY;
 
 const NO_GLYPH: char = ' ';
@@ -187,6 +188,7 @@ fn more(hwnd: HWND, bar: &Bar) -> windows_core::Result<()> {
     /// The buttons a narrow window has no room for.
     const EXTRAS: u32 = 100;
     let s = bar.s;
+    let asked = std::time::Instant::now();
     let background = Verbs::of(&bar.view, SVGIO_BACKGROUND);
     let has = |verb: &str| background.as_ref().is_some_and(|verbs| verbs.has(verb));
     let selected = shell::has_selection(&bar.items);
@@ -210,7 +212,14 @@ fn more(hwnd: HWND, bar: &Bar) -> windows_core::Result<()> {
     if compress.is_some() {
         items.push(row(COMPRESS, s.compress, '\u{F012}', true));
     }
-    let home = if selected { Verbs::of(&bar.view, SVGIO_SELECTION) } else { with(hwnd, |f| f.folder_verbs()).flatten() };
+    // Folders alone are pinned: the menu of files, which every program adds to, is not asked for.
+    // SAFETY: reads attributes the items already carry.
+    let folders = picked.as_ref().is_some_and(|items| unsafe { items.GetAttributes(SIATTRIBFLAGS_AND, SFGAO_FOLDER) } == Ok(SFGAO_FOLDER));
+    let home = match selected {
+        true if folders => Verbs::of(&bar.view, SVGIO_SELECTION),
+        true => None,
+        false => with(hwnd, |f| f.folder_verbs()).flatten(),
+    };
     let pin = home.as_ref().and_then(|verbs| PINS.into_iter().find(|(verb, _)| verbs.has(verb)));
     if let Some((verb, glyph)) = pin {
         items.push(row(PIN, if verb == PINS[0].0 { s.pin_home } else { s.unpin_home }, glyph, true));
@@ -234,6 +243,7 @@ fn more(hwnd: HWND, bar: &Bar) -> windows_core::Result<()> {
         row(PROPERTIES, s.properties, '\u{E90F}', true),
         row(OPTIONS, s.options, '\u{E713}', true),
     ]);
+    log::line(&format!("see more: {} rows in {} ms", items.len(), asked.elapsed().as_millis()));
     let Some(id) = menu::track_command_bar(bar.at, &items, false) else { return Ok(()) };
     let undo = |verb| {
         if let Some(verbs) = &background {
@@ -285,7 +295,10 @@ fn run(hwnd: HWND, bar: &Bar, extra: Extra) -> windows_core::Result<()> {
         return unsafe { windows::Win32::UI::Shell::SHEmptyRecycleBinW(Some(hwnd), PCWSTR::null(), 0) };
     }
     let what = if extra == Extra::RestoreAll { SVGIO_ALLVIEW } else { SVGIO_SELECTION };
-    if let Some(verbs) = Verbs::of(&bar.view, what) {
+    // In an open archive nothing is selected: the command is the folder's own.
+    let folder = extra == Extra::ExtractAll && !shell::has_selection(&bar.items);
+    let verbs = if folder { with(hwnd, |f| f.folder_verbs()).flatten() } else { Verbs::of(&bar.view, what) };
+    if let Some(verbs) = verbs {
         let ran = verbs.run(hwnd, extra.verb(), bar.at);
         log::line(&format!("{extra:?}: {ran}"));
     }
