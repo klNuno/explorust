@@ -3,6 +3,8 @@
 //! `layout` and `taskband` are plain logic and build everywhere.
 
 #[cfg(target_os = "windows")]
+pub mod app_views;
+#[cfg(target_os = "windows")]
 pub mod apps;
 #[cfg(target_os = "windows")]
 pub mod bench;

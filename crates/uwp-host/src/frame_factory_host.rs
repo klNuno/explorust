@@ -13,10 +13,10 @@
 //! object that passes each call to ApplicationFrameHost's manager. It connects on first use, and
 //! again when that process died.
 //!
-//! One answer differs between the two. ApplicationFrameHost builds its frames without a splash
-//! screen, so `SetSystemVisual(none)`, the removal of the splash, always fails there with
-//! ERROR_INVALID_STATE. The modal manager takes it as fatal and closes the dialog as it opens, so
-//! that single answer becomes a success (`no_splash_to_remove`).
+//! twinui's `WindowSizeConverter` creates the in-process manager too, only to measure frames that
+//! host nothing, and says so with `EnableLayoutFrames`. That manager stays in this process: the
+//! hosted one is shared, and the call would strip every app's frame of its composition (no splash
+//! screen, no app identity, and a modal dialog that closes as it opens).
 
 #![allow(non_snake_case)] // The interface keeps Windows' method names.
 
@@ -31,14 +31,10 @@ use std::{
 };
 
 use libloading::Library;
-use windows::Win32::{
-    Foundation::HMODULE,
-    System::{
-        Com::{CLSCTX_LOCAL_SERVER, CLSCTX_NO_CODE_DOWNLOAD, CoCreateInstance},
-        LibraryLoader::{GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_PIN, GetModuleHandleExW},
-    },
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, CLSCTX_NO_CODE_DOWNLOAD, CoCreateInstance,
 };
-use windows_core::{AgileReference, GUID, HRESULT, IUnknown, IUnknown_Vtbl, Interface, PCWSTR, implement, interface};
+use windows_core::{AgileReference, GUID, HRESULT, IUnknown, IUnknown_Vtbl, Interface, implement, interface};
 
 const MODULE: &str = "twinui.pcshell.dll";
 const IAT: &str = "__imp_CoCreateInstance";
@@ -48,14 +44,8 @@ const IN_PROCESS_MANAGER: GUID = GUID::from_u128(0xddc05a5a_351a_4e06_8eaf_54ec1
 const HOSTED_MANAGER: GUID = GUID::from_u128(0xb9b05098_3e30_483f_87f7_027ca78da287);
 
 const E_POINTER: HRESULT = HRESULT(0x8000_4003_u32 as i32);
+const E_UNEXPECTED: HRESULT = HRESULT(0x8000_ffff_u32 as i32);
 const S_OK: HRESULT = HRESULT(0);
-/// HRESULT_FROM_WIN32(ERROR_INVALID_STATE)
-const INVALID_STATE: HRESULT = HRESULT(0x8007_139f_u32 as i32);
-
-/// `IApplicationFrame::SetSystemVisual`'s place in its vtable.
-const SET_SYSTEM_VISUAL: usize = 7;
-/// FRAME_SYSTEM_VISUAL: no splash screen.
-const VISUAL_NONE: i32 = 0;
 
 /// ApplicationFrame.dll's `CApplicationFrameManager` methods, in vtable order.
 #[interface("a914f499-4633-4b26-a93e-707eb5bdc0b6")]
@@ -95,27 +85,33 @@ struct State {
     manager: Option<AgileReference<IApplicationFrameManager>>,
     listeners: Vec<Listener>,
     last_cookie: u32,
-    layout_frames: bool,
 }
 
 type Connect = fn() -> windows_core::Result<IApplicationFrameManager>;
 
-fn connect_to_frame_host() -> windows_core::Result<IApplicationFrameManager> {
+fn hosted_manager() -> windows_core::Result<IApplicationFrameManager> {
     // SAFETY: the class and interface are the pair CApplicationFrameService asks for.
     unsafe { CoCreateInstance(&HOSTED_MANAGER, None, CLSCTX_LOCAL_SERVER | CLSCTX_NO_CODE_DOWNLOAD) }
 }
 
-/// Stands for the in-process manager in twinui's FrameFactory.
+fn in_process_manager() -> windows_core::Result<IApplicationFrameManager> {
+    // SAFETY: the pair twinui asks for. This module's import is not the redirected one.
+    unsafe { CoCreateInstance(&IN_PROCESS_MANAGER, None, CLSCTX_INPROC_SERVER) }
+}
+
+/// Stands for the in-process manager in twinui's FrameFactory and WindowSizeConverter.
 #[implement(IApplicationFrameManager)]
 struct HostedFrames {
     connect: Connect,
+    /// The manager that only measures.
+    measuring: Connect,
     // Never held across a COM call: a call to another process can bring one back on this thread.
     state: Mutex<State>,
 }
 
 impl HostedFrames {
-    fn new(connect: Connect) -> Self {
-        Self { connect, state: Mutex::default() }
+    fn new(connect: Connect, measuring: Connect) -> Self {
+        Self { connect, measuring, state: Mutex::default() }
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
@@ -128,11 +124,10 @@ impl HostedFrames {
             return known.resolve();
         }
         let manager = (self.connect)().inspect_err(|error| hlog!("phase=frame-factory-host connect error={error}"))?;
-        let (listeners, layout_frames) = {
+        let listeners: Vec<_> = {
             let mut state = self.state();
             state.manager = Some(AgileReference::new(&manager)?);
-            let listeners: Vec<_> = state.listeners.iter().map(|l| (l.cookie, l.handler.clone())).collect();
-            (listeners, state.layout_frames)
+            state.listeners.iter().map(|l| (l.cookie, l.handler.clone())).collect()
         };
         hlog!("phase=frame-factory-host result=connected listeners={}", listeners.len());
         for (cookie, handler) in listeners {
@@ -147,10 +142,6 @@ impl HostedFrames {
             if let Some(listener) = self.state().listeners.iter_mut().find(|l| l.cookie == cookie) {
                 listener.hosted = hosted;
             }
-        }
-        if layout_frames {
-            // SAFETY: a call without arguments on a live interface.
-            let _ = unsafe { manager.EnableLayoutFrames() };
         }
         Ok(manager)
     }
@@ -172,18 +163,12 @@ impl HostedFrames {
 impl IApplicationFrameManager_Impl for HostedFrames_Impl {
     unsafe fn CreateFrame(&self, frame: *mut *mut c_void) -> HRESULT {
         // SAFETY: the caller's output pointer goes through unchanged.
-        let result = self.call("CreateFrame", |manager| unsafe { manager.CreateFrame(frame) });
-        frame_created(result, frame);
-        result
+        self.call("CreateFrame", |manager| unsafe { manager.CreateFrame(frame) })
     }
 
     unsafe fn CreateFrameWithOptions(&self, options: i32, frame: *mut *mut c_void) -> HRESULT {
         // SAFETY: as above.
-        let result = self.call("CreateFrameWithOptions", |manager| unsafe {
-            manager.CreateFrameWithOptions(options, frame)
-        });
-        frame_created(result, frame);
-        result
+        self.call("CreateFrameWithOptions", |manager| unsafe { manager.CreateFrameWithOptions(options, frame) })
     }
 
     unsafe fn DestroyFrame(&self, frame: *mut c_void) -> HRESULT {
@@ -236,70 +221,28 @@ impl IApplicationFrameManager_Impl for HostedFrames_Impl {
     }
 
     unsafe fn EnableLayoutFrames(&self) -> HRESULT {
-        self.state().layout_frames = true;
-        // SAFETY: a call without arguments.
-        self.call("EnableLayoutFrames", |manager| unsafe { manager.EnableLayoutFrames() })
+        if self.state().manager.is_some() {
+            // It serves frames already: the hosted manager must not change for every app.
+            hlog!("phase=frame-factory-host layout-frames refused");
+            return E_UNEXPECTED;
+        }
+        let measuring = (self.measuring)().and_then(|manager| {
+            // SAFETY: a call without arguments on a live interface.
+            unsafe { manager.EnableLayoutFrames() }.ok()?;
+            AgileReference::new(&manager)
+        });
+        match measuring {
+            Ok(manager) => {
+                hlog!("phase=frame-factory-host layout-frames=in-process");
+                self.state().manager = Some(manager);
+                S_OK
+            }
+            Err(error) => {
+                hlog!("phase=frame-factory-host layout-frames error={error}");
+                error.code()
+            }
+        }
     }
-}
-
-type SetSystemVisualFn = unsafe extern "system" fn(*mut c_void, i32) -> HRESULT;
-
-/// The patched entry of the frame proxy's vtable, and what it held. 0 before the first frame.
-static VISUAL_SLOT: AtomicUsize = AtomicUsize::new(0);
-static VISUAL_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
-
-/// The splash screen's removal on a frame that never had one is done, not failed.
-fn no_splash_to_remove(visual: i32, result: HRESULT) -> bool {
-    visual == VISUAL_NONE && result == INVALID_STATE
-}
-
-unsafe extern "system" fn set_system_visual(frame: *mut c_void, visual: i32) -> HRESULT {
-    // SAFETY: the original is stored before the slot leads here; arguments go through.
-    let result = unsafe {
-        let original: SetSystemVisualFn = std::mem::transmute(VISUAL_ORIGINAL.load(Ordering::Acquire));
-        original(frame, visual)
-    };
-    if no_splash_to_remove(visual, result) { S_OK } else { result }
-}
-
-/// Redirects `SetSystemVisual` for ApplicationFrameHost's frames. Their proxies share one vtable,
-/// so the first frame settles it.
-fn frame_created(result: HRESULT, frame: *mut *mut c_void) {
-    if result.is_err() || VISUAL_SLOT.load(Ordering::Acquire) != 0 {
-        return;
-    }
-    // SAFETY: a successful call wrote a live frame, whose first field is its vtable.
-    match unsafe { redirect_visual(*frame) } {
-        Ok(()) => hlog!("phase=frame-factory-host splash=redirected"),
-        Err(error) => hlog!("phase=frame-factory-host splash-error={error}"),
-    }
-}
-
-/// # Safety
-/// `frame` is null or a live `IApplicationFrame`.
-unsafe fn redirect_visual(frame: *mut c_void) -> Result<(), String> {
-    if frame.is_null() {
-        return Err("no frame".into());
-    }
-    // SAFETY: an IApplicationFrame has more entries than SET_SYSTEM_VISUAL.
-    let slot = unsafe { (*frame.cast::<*mut usize>()).add(SET_SYSTEM_VISUAL) };
-    let mut module = HMODULE::default();
-    // The proxy's DLL stays loaded, so that the entry can always be put back.
-    // SAFETY: an address and a writable handle.
-    unsafe {
-        GetModuleHandleExW(
-            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
-            PCWSTR(slot.cast()),
-            &mut module,
-        )
-    }
-    .map_err(|error| format!("the proxy is outside any module: {error}"))?;
-    // SAFETY: the slot is a method of a live vtable.
-    VISUAL_ORIGINAL.store(unsafe { slot.read_volatile() }, Ordering::Release);
-    // SAFETY: as above, in a module that stays loaded.
-    unsafe { crate::appframe_band::write_slot(slot, set_system_visual as *const () as usize) }?;
-    VISUAL_SLOT.store(slot as usize, Ordering::Release);
-    Ok(())
 }
 
 type CoCreateInstanceFn =
@@ -320,7 +263,7 @@ unsafe extern "system" fn co_create_instance(
         && unsafe { class.as_ref() } == Some(&IN_PROCESS_MANAGER)
         && unsafe { iid.as_ref() } == Some(&IApplicationFrameManager::IID)
     {
-        let frames: IApplicationFrameManager = HostedFrames::new(connect_to_frame_host).into();
+        let frames: IApplicationFrameManager = HostedFrames::new(hosted_manager, in_process_manager).into();
         hlog!("phase=frame-factory-host result=redirected");
         // SAFETY: the caller takes the reference.
         unsafe { object.write(frames.into_raw()) };
@@ -373,13 +316,169 @@ impl Drop for FrameFactoryRedirect {
         if let Err(error) = unsafe { crate::appframe_band::write_slot(self.slot, self.original) } {
             hlog!("phase=restore-frame-factory-import error={error}");
         }
-        let visual = VISUAL_SLOT.swap(0, Ordering::AcqRel) as *mut usize;
-        if !visual.is_null() {
-            // SAFETY: redirect_visual pinned the module that holds the entry.
-            let restored = unsafe { crate::appframe_band::write_slot(visual, VISUAL_ORIGINAL.load(Ordering::Acquire)) };
-            if let Err(error) = restored {
-                hlog!("phase=restore-frame-visual error={error}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicU32;
+
+    const SERVER_DIED: HRESULT = HRESULT(0x8001_0007_u32 as i32);
+
+    /// What one fake manager was asked. One set of counters per test, since `Connect` holds none.
+    struct Calls {
+        connections: AtomicU32,
+        frames: AtomicU32,
+        listeners: AtomicU32,
+        removed: AtomicU32,
+        layout: AtomicU32,
+        /// How many `CreateFrame` calls still answer that the process died.
+        deaths: AtomicU32,
+    }
+
+    impl Calls {
+        const fn new(deaths: u32) -> Self {
+            Self {
+                connections: AtomicU32::new(0),
+                frames: AtomicU32::new(0),
+                listeners: AtomicU32::new(0),
+                removed: AtomicU32::new(0),
+                layout: AtomicU32::new(0),
+                deaths: AtomicU32::new(deaths),
             }
         }
+
+        fn connect(&'static self) -> windows_core::Result<IApplicationFrameManager> {
+            self.connections.fetch_add(1, Ordering::Relaxed);
+            Ok(Fake(self).into())
+        }
+
+        fn seen(&self) -> [u32; 4] {
+            [&self.connections, &self.frames, &self.listeners, &self.layout].map(|n| n.load(Ordering::Relaxed))
+        }
+    }
+
+    #[implement(IApplicationFrameManager)]
+    struct Fake(&'static Calls);
+
+    impl IApplicationFrameManager_Impl for Fake_Impl {
+        unsafe fn CreateFrame(&self, _frame: *mut *mut c_void) -> HRESULT {
+            if self.0.deaths.load(Ordering::Relaxed) > 0 {
+                self.0.deaths.fetch_sub(1, Ordering::Relaxed);
+                return SERVER_DIED;
+            }
+            self.0.frames.fetch_add(1, Ordering::Relaxed);
+            S_OK
+        }
+        unsafe fn CreateFrameWithOptions(&self, _options: i32, _frame: *mut *mut c_void) -> HRESULT {
+            S_OK
+        }
+        unsafe fn DestroyFrame(&self, _frame: *mut c_void) -> HRESULT {
+            S_OK
+        }
+        unsafe fn GetFrameArray(&self, _frames: *mut *mut c_void) -> HRESULT {
+            S_OK
+        }
+        unsafe fn RegisterForFrameEvents(&self, _handler: *mut c_void, cookie: *mut u32) -> HRESULT {
+            // Other cookies than the ones HostedFrames gives.
+            let cookie_value = 100 + self.0.listeners.fetch_add(1, Ordering::Relaxed);
+            // SAFETY: HostedFrames passes a writable cookie.
+            unsafe { cookie.write(cookie_value) };
+            S_OK
+        }
+        unsafe fn UnregisterForFrameEvents(&self, cookie: u32) -> HRESULT {
+            self.0.removed.store(cookie, Ordering::Relaxed);
+            S_OK
+        }
+        unsafe fn EnableLayoutFrames(&self) -> HRESULT {
+            self.0.layout.fetch_add(1, Ordering::Relaxed);
+            S_OK
+        }
+    }
+
+    fn com() {
+        // SAFETY: initializes COM for the test's thread; agile references need it.
+        let _ = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED) };
+    }
+
+    #[test]
+    fn frames_come_from_the_hosted_manager_connected_once() {
+        static HOSTED: Calls = Calls::new(0);
+        static MEASURING: Calls = Calls::new(0);
+        com();
+        let frames: IApplicationFrameManager = HostedFrames::new(|| HOSTED.connect(), || MEASURING.connect()).into();
+        assert_eq!(HOSTED.seen(), [0, 0, 0, 0], "connects on first use");
+        let mut frame = std::ptr::null_mut();
+        // SAFETY: a writable output.
+        unsafe {
+            assert_eq!(frames.CreateFrame(&mut frame), S_OK);
+            assert_eq!(frames.CreateFrame(&mut frame), S_OK);
+        }
+        assert_eq!(HOSTED.seen(), [1, 2, 0, 0]);
+        assert_eq!(MEASURING.seen(), [0, 0, 0, 0]);
+    }
+
+    /// The hosted manager is shared by every app: this call there strips all their frames.
+    #[test]
+    fn a_measuring_manager_never_touches_the_hosted_one() {
+        static HOSTED: Calls = Calls::new(0);
+        static MEASURING: Calls = Calls::new(0);
+        com();
+        let frames: IApplicationFrameManager = HostedFrames::new(|| HOSTED.connect(), || MEASURING.connect()).into();
+        let mut frame = std::ptr::null_mut();
+        // SAFETY: a writable output.
+        unsafe {
+            assert_eq!(frames.EnableLayoutFrames(), S_OK);
+            assert_eq!(frames.CreateFrame(&mut frame), S_OK);
+        }
+        assert_eq!(HOSTED.seen(), [0, 0, 0, 0]);
+        assert_eq!(MEASURING.seen(), [1, 1, 0, 1]);
+    }
+
+    #[test]
+    fn a_manager_that_hosts_refuses_to_measure() {
+        static HOSTED: Calls = Calls::new(0);
+        static MEASURING: Calls = Calls::new(0);
+        com();
+        let frames: IApplicationFrameManager = HostedFrames::new(|| HOSTED.connect(), || MEASURING.connect()).into();
+        let mut frame = std::ptr::null_mut();
+        // SAFETY: a writable output.
+        unsafe {
+            assert_eq!(frames.CreateFrame(&mut frame), S_OK);
+            assert_eq!(frames.EnableLayoutFrames(), E_UNEXPECTED);
+        }
+        assert_eq!(HOSTED.seen(), [1, 1, 0, 0]);
+    }
+
+    #[test]
+    fn a_dead_host_is_replaced_and_hears_the_same_listeners() {
+        static HOSTED: Calls = Calls::new(0);
+        com();
+        let frames: IApplicationFrameManager = HostedFrames::new(|| HOSTED.connect(), || HOSTED.connect()).into();
+        let handler: IUnknown = frames.cast().unwrap();
+        let mut cookie = 0;
+        let mut frame = std::ptr::null_mut();
+        // SAFETY: live handler, writable outputs.
+        unsafe {
+            assert_eq!(frames.RegisterForFrameEvents(handler.as_raw(), &mut cookie), S_OK);
+            HOSTED.deaths.store(1, Ordering::Relaxed);
+            assert_eq!(frames.CreateFrame(&mut frame), S_OK);
+            assert_eq!(HOSTED.seen(), [2, 1, 2, 0], "connected again, listener registered again");
+            // The caller's cookie still works, translated to the new manager's.
+            assert_eq!(frames.UnregisterForFrameEvents(cookie), S_OK);
+        }
+        assert_eq!(HOSTED.removed.load(Ordering::Relaxed), 101);
+    }
+
+    #[test]
+    fn a_host_that_keeps_dying_fails_once_retried() {
+        static HOSTED: Calls = Calls::new(9);
+        com();
+        let frames: IApplicationFrameManager = HostedFrames::new(|| HOSTED.connect(), || HOSTED.connect()).into();
+        let mut frame = std::ptr::null_mut();
+        // SAFETY: a writable output.
+        assert_eq!(unsafe { frames.CreateFrame(&mut frame) }, SERVER_DIED);
+        assert_eq!(HOSTED.seen(), [2, 0, 0, 0]);
     }
 }

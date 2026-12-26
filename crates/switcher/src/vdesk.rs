@@ -10,6 +10,7 @@
 //! lists IsViewVisible (3), GetID (4), GetName (5); `IApplicationViewCollection` GetViewForHwnd (6).
 //! The same layout as Windows 11 24H2 in open-source trackers (MScholtes/VirtualDesktop).
 
+use shelldata::app_views::{CLSID_IMMERSIVE_SHELL, GET_VIEW_FOR_HWND, IID_VIEWS};
 use std::ffi::c_void;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{CLSCTX_ALL, CLSCTX_LOCAL_SERVER, CoCreateInstance, IServiceProvider};
@@ -17,15 +18,12 @@ use windows::Win32::UI::Shell::Common::IObjectArray;
 use windows::Win32::UI::Shell::{IVirtualDesktopManager, VirtualDesktopManager};
 use windows_core::{GUID, HRESULT, HSTRING, IUnknown, Interface, Result};
 
-const CLSID_IMMERSIVE_SHELL: GUID = GUID::from_u128(0xc2f03a33_21f5_47fa_b4bb_156362a2f239);
 /// `SID_VirtualDesktopManager` in the PDB.
 const SID_VDM: GUID = GUID::from_u128(0xc5e0cdca_7b6e_41b2_9fc4_d93975cc467b);
 /// IVirtualDesktopManagerInternal.
 const IID_VDMI: GUID = GUID::from_u128(0x53f5ca0b_158f_4124_900c_057158060b27);
 /// IVirtualDesktop.
 const IID_VD: GUID = GUID::from_u128(0x3f07f4be_b107_441a_af0f_39d82529072c);
-/// IApplicationViewCollection (service and interface).
-const IID_VIEWS: GUID = GUID::from_u128(0x1841c6d7_4f9d_42c0_af41_8747538f10e5);
 
 /// One desktop: its COM object, id and name ("Desktop n" when the user gave none).
 pub struct Desk {
@@ -183,9 +181,9 @@ impl Vd {
     }
 
     fn view(&self, hwnd: HWND) -> Result<IUnknown> {
-        // SAFETY: IApplicationViewCollection slot 6, GetViewForHwnd(HWND, IApplicationView**).
+        // SAFETY: IApplicationViewCollection, GetViewForHwnd(HWND, IApplicationView**).
         unsafe {
-            let f: unsafe extern "system" fn(*mut c_void, HWND, *mut *mut c_void) -> HRESULT = slot(&self.views, 6);
+            let f: unsafe extern "system" fn(*mut c_void, HWND, *mut *mut c_void) -> HRESULT = slot(&self.views, GET_VIEW_FOR_HWND);
             let mut raw = std::ptr::null_mut();
             check(f(self.views.as_raw(), hwnd, &mut raw), raw)
         }

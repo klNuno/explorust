@@ -145,6 +145,9 @@ impl Window {
             return None;
         }
         let app_frame = self.kind == Kind::AppFrame;
+        if app_frame && shelldata::app_views::is_dialog_frame(hwnd) {
+            return None;
+        }
         let app_pid = if app_frame { self.core_pid } else { Some(self.pid) };
         let id = items::window_app_id(hwnd).or_else(|| {
             let pid = app_pid?;

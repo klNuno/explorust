@@ -70,6 +70,9 @@ pub fn entry(hwnd: HWND, own: HWND) -> Option<Entry> {
     let pid = pid_of(hwnd);
     let exe = items::process_path(pid).unwrap_or_default();
     let aumid = if class == "ApplicationFrameWindow" {
+        if shelldata::app_views::is_dialog_frame(hwnd) {
+            return None;
+        }
         // A frame shows its app's CoreWindow; with none it is an empty or suspended frame.
         // SAFETY: a child lookup by class.
         let core = unsafe { FindWindowExW(Some(hwnd), None, w!("Windows.UI.Core.CoreWindow"), None) }.ok();
