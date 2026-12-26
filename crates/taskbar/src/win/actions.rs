@@ -19,6 +19,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SW_SHOWNORMAL, SetForegroundWindow, SwitchToThisWindow, WM_SYSCOMMAND,
 };
 
+/// A shortcut, as the bytes of its file. The log gives its size alone.
+#[derive(Clone)]
+pub struct Shortcut(pub Vec<u8>);
+
+impl std::fmt::Debug for Shortcut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} bytes", self.0.len())
+    }
+}
+
 /// How to start an app.
 #[derive(Clone, Debug)]
 pub enum Launch {
@@ -30,8 +40,7 @@ pub enum Launch {
     Path(String),
     /// An exe path with its command line.
     Command(String, String),
-    /// A shortcut, as the bytes of its file.
-    Link(Vec<u8>),
+    Link(Shortcut),
     /// Any of the others, as administrator (Ctrl+Shift+click, Win+Ctrl+Shift+number).
     Elevated(Box<Launch>),
     /// The property sheet of a file or folder.
@@ -83,7 +92,7 @@ unsafe fn run_launch(what: &Launch, admin: bool) -> bool {
             },
             Launch::Path(path) => winx::open_asking(path, None, admin),
             Launch::Command(path, arg) => winx::open_asking(path, Some(arg), admin),
-            Launch::Link(bytes) => match run_link(bytes) {
+            Launch::Link(shortcut) => match run_link(&shortcut.0) {
                 Ok(()) => true,
                 Err(e) => {
                     log::line(&format!("shortcut of a jump list: {e}"));

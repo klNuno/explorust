@@ -6,7 +6,7 @@
 
 #![allow(non_snake_case)]
 
-use super::actions::Launch;
+use super::actions::{Launch, Shortcut};
 use super::{log, trayhost};
 use crate::jump::{self, Section, Title};
 use shelldata::{Image, items};
@@ -109,7 +109,7 @@ impl Item {
             Picture::Item(_) => None,
         };
         match link.map(|link| saved(&link)) {
-            Some(Ok(bytes)) => return Launch::Link(bytes),
+            Some(Ok(bytes)) => return Launch::Link(Shortcut(bytes)),
             Some(Err(e)) => log::line(&format!("jump list: {:?} cannot be copied: {e}", self.target)),
             None => {}
         }
