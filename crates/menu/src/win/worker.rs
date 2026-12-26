@@ -5,7 +5,8 @@
 //!
 //! Each fill has a generation; the worker keeps the menu of the latest one until the next fill.
 
-use super::{OwnerRoute, classic, compress, log, read};
+use super::compress::Compress;
+use super::{OwnerRoute, classic, log, read};
 use crate::model::{self, Entry};
 use crate::OwnerVerb;
 use std::cell::RefCell;
@@ -19,7 +20,7 @@ use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1D
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Ole::IObjectWithSite;
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
-use windows::Win32::UI::Shell::{IContextMenu, IShellFolder, IShellItemArray, IShellView, SHCreateShellItemArray, SHGetDesktopFolder};
+use windows::Win32::UI::Shell::{IContextMenu, IShellFolder, IShellView, SHCreateShellItemArray, SHGetDesktopFolder};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_core::{IUnknown, Interface, w};
 
@@ -72,15 +73,15 @@ struct Current {
     clipboard: Vec<(u32, OwnerVerb)>,
     site: Option<IObjectWithSite>,
     /// The selection, when it can be compressed.
-    compress: Option<IShellItemArray>,
+    compress: Option<Compress>,
 }
 
 impl Current {
     fn compress(&self, at: usize) {
         // SAFETY: the site is the view this thread set.
         let view: Option<IUnknown> = self.site.as_ref().and_then(|site| unsafe { site.GetSite() }.ok());
-        if let Some(items) = &self.compress {
-            compress::run(at, items, view.as_ref());
+        if let Some(compress) = &self.compress {
+            compress.run(at, view.as_ref());
         }
     }
 }
@@ -226,7 +227,7 @@ fn handle(job: Job) {
                 let c = c.borrow();
                 let cur = c.as_ref().filter(|c| c.gn == gn)?;
                 if menu == model::COMPRESS_MENU {
-                    return Some(compress::rows());
+                    return cur.compress.as_ref().map(Compress::rows);
                 }
                 let sub = HMENU(menu as _);
                 read::init_popup(&cur.cm, sub, index);
@@ -293,9 +294,9 @@ fn fill(gn: u64, folder: &[u8], children: &[Pidl], flags: u32, owner: HWND, site
         let parent = (folder.len() > 2).then_some(folder.as_ptr() as *const ITEMIDLIST);
         let compress = Some(&apidl).filter(|apidl| !apidl.is_empty())
             .and_then(|apidl| SHCreateShellItemArray(parent, &sf, Some(apidl)).ok())
-            .filter(compress::takes);
-        if let Some(row) = compress.as_ref().and_then(|_| compress::row()) {
-            entries = model::with_compress(entries, row);
+            .and_then(|items| Compress::of(&items));
+        if let Some(compress) = &compress {
+            entries = model::with_compress(entries, compress.row());
         }
         log::line(&format!("worker: compress to: {} in {:.1} ms", compress.is_some(), t.elapsed().as_secs_f64() * 1000.0));
         CURRENT.with(|c| *c.borrow_mut() = Some(Rc::new(Current { gn, cm, menu, site, clipboard, compress })));

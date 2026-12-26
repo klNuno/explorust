@@ -9,10 +9,13 @@ use std::sync::{Arc, Mutex};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::Ole::{IObjectWithSite, IOleWindow};
-use windows::Win32::UI::Controls::{NM_RCLICK, NMHDR, TVGN_DROPHILITE, TVHITTESTINFO, TVM_EDITLABELW, TVM_HITTEST, TVM_SELECTITEM};
+use windows::Win32::UI::Controls::{
+    HTREEITEM, NM_RCLICK, NMHDR, TVGN_DROPHILITE, TVHITTESTINFO, TVIF_CHILDREN, TVIF_STATE, TVIS_EXPANDED, TVITEMW, TVM_EDITLABELW, TVM_GETITEMW, TVM_HITTEST,
+    TVM_SELECTITEM,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{SetFocus, VK_SHIFT};
 use windows::Win32::UI::Shell::{
-    BHID_SFUIObject, DefSubclassProc, IContextMenu, INameSpaceTreeControl, IShellItem, RemoveWindowSubclass, SIGDN_NORMALDISPLAY, SetWindowSubclass,
+    BHID_SFUIObject, DefSubclassProc, IContextMenu, INameSpaceTreeControl, IShellItem, NSTCIS_EXPANDED, RemoveWindowSubclass, SIGDN_NORMALDISPLAY, SetWindowSubclass,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowExW, GA_ROOT, GetAncestor, GetMessagePos, SendMessageW, WM_CONTEXTMENU, WM_NCDESTROY, WM_NOTIFY,
@@ -65,7 +68,15 @@ unsafe extern "system" fn subclass(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, id
             }
             _ => false,
         };
-        if shown { LRESULT(1) } else { DefSubclassProc(h, msg, wp, lp) }
+        if shown {
+            return LRESULT(1);
+        }
+        if msg == WM_CONTEXTMENU || msg == WM_NOTIFY && (*(lp.0 as *const NMHDR)).code == NM_RCLICK {
+            // The pane's own menu follows this, which the control resets with the apps' theme.
+            shell::allow_dark(control);
+            shell::allow_dark(h);
+        }
+        DefSubclassProc(h, msg, wp, lp)
     }
 }
 
@@ -104,14 +115,15 @@ fn context_menu(control: HWND, at: Option<POINT>) -> bool {
         let picked = Arc::new(Mutex::new(None));
         let pick = Arc::clone(&picked);
         let route: menu::OwnerRoute = Arc::new(move |verb| {
-            let ours = matches!(verb, menu::OwnerVerb::Open | menu::OwnerVerb::NewTab | menu::OwnerVerb::Rename);
+            let ours = matches!(verb, menu::OwnerVerb::Open | menu::OwnerVerb::NewTab | menu::OwnerVerb::Branch | menu::OwnerVerb::Rename);
             if ours {
                 *pick.lock().unwrap() = Some(verb);
             }
             ours
         });
         highlight(control, Some(at));
-        menu::show_for_owner(control, &cm, at.x, at.y, frame::key_down(VK_SHIFT), &route);
+        let branch = view_of(control).and_then(|view| branch(view, at));
+        menu::show_for_branch(control, &cm, at, frame::key_down(VK_SHIFT), &route, branch);
         highlight(control, None);
         if let Some(site) = &site {
             let _ = site.SetSite(None);
@@ -123,6 +135,12 @@ fn context_menu(control: HWND, at: Option<POINT>) -> bool {
                 if let Some(view) = view_of(control) {
                     let _ = SetFocus(Some(view));
                     SendMessageW(view, TVM_EDITLABELW, None, Some(row_at(view, at)));
+                }
+            }
+            Some(menu::OwnerVerb::Branch) => {
+                let state = if branch == Some(true) { 0 } else { NSTCIS_EXPANDED.0 as u32 };
+                if let Err(error) = tree.SetItemState(&item, NSTCIS_EXPANDED.0 as u32, state) {
+                    log::line(&format!("navigation tree: cannot open or close a branch: {error}"));
                 }
             }
             Some(verb) => {
@@ -179,6 +197,15 @@ fn row_at(view: HWND, mut at: POINT) -> LPARAM {
         SendMessageW(view, TVM_HITTEST, None, Some(LPARAM(&raw mut test as isize)));
         LPARAM(test.hItem.0)
     }
+}
+
+/// Whether the branch of the row at a screen point is open; none for a row without one.
+fn branch(view: HWND, at: POINT) -> Option<bool> {
+    let row = row_at(view, at);
+    let mut item = TVITEMW { mask: TVIF_CHILDREN | TVIF_STATE, hItem: HTREEITEM(row.0), stateMask: TVIS_EXPANDED, ..Default::default() };
+    // SAFETY: reads a row of a tree view of this thread into a structure that outlives the call.
+    let read = row.0 != 0 && unsafe { SendMessageW(view, TVM_GETITEMW, None, Some(LPARAM(&raw mut item as isize))) }.0 != 0;
+    (read && item.cChildren.0 != 0).then(|| item.state.0 & TVIS_EXPANDED.0 != 0)
 }
 
 /// Whether a tree view is the navigation pane's of one of our tabs.

@@ -45,7 +45,7 @@ fn tab(hwnd: HWND, index: usize, at: POINT) {
             }
         })
         .collect();
-    let Some(&command) = menu::track_commands(at, &items, false).and_then(|id| COMMANDS.get(id as usize - 1)) else { return };
+    let Some(&command) = menu::track_at(at, &items).and_then(|id| COMMANDS.get(id as usize - 1)) else { return };
     with(hwnd, |f| {
         // The menu let the window go on: the tab may have moved or gone.
         let Some(index) = f.tabs.iter().position(|t| t.id == id) else { return };
@@ -73,7 +73,7 @@ fn address(hwnd: HWND, at: POINT) {
         CommandItem::Item(3, s.edit_address.to_owned(), NO_GLYPH),
         CommandItem::Item(4, s.delete_history.to_owned(), NO_GLYPH),
     ];
-    match menu::track_commands(at, &items, false) {
+    match menu::track_at(at, &items) {
         Some(1 | 2) => {
             if let Some(text) = with(hwnd, |f| f.address_text()) {
                 menus::copy_text(hwnd, &text);
@@ -108,7 +108,7 @@ fn text_box(hwnd: HWND, search: bool, at: POINT) {
             if enabled { CommandItem::Item(id, label, glyph) } else { CommandItem::Disabled(label, glyph) }
         })
         .collect();
-    let key = menu::track_commands(at, &items, false).and_then(|id| KEYS.get(id as usize - 1));
+    let key = menu::track_at(at, &items).and_then(|id| KEYS.get(id as usize - 1));
     with(hwnd, |f| {
         f.text_menu = false;
         // SAFETY: reads the foreground window and gives the focus back to our own.
@@ -133,7 +133,7 @@ fn history(hwnd: HWND, direction: Move, at: POINT) {
     let items: Vec<_> = places.iter().zip(1..)
         .map(|(place, id)| CommandItem::Item(id, place.title().replace('&', "&&"), NO_GLYPH))
         .collect();
-    let Some(index) = menu::track_commands(at, &items, false).map(|id| id as usize - 1) else { return };
+    let Some(index) = menu::track_at(at, &items).map(|id| id as usize - 1) else { return };
     with(hwnd, |f| {
         if f.tab().is_some_and(|t| t.id == id && t.history.places(direction).nth(index) == places.get(index)) {
             f.clear_search();

@@ -436,6 +436,27 @@ pub fn with_new_tab(mut entries: Vec<Entry>, langid: u16) -> Vec<Entry> {
     entries
 }
 
+/// The verb of the row that opens or closes a folder's branch in a navigation pane, and its id.
+pub const BRANCH: &str = "togglebranch";
+pub const BRANCH_ID: u32 = 0x8001;
+
+/// `entries` as Explorer's navigation pane shows them: no `Open`, which a click does there, and
+/// first the row that opens or closes the branch, for a folder that has one.
+pub fn for_branch(mut entries: Vec<Entry>, expanded: Option<bool>, langid: u16) -> Vec<Entry> {
+    entries.retain(|e| !e.verb.eq_ignore_ascii_case("open"));
+    if let Some(expanded) = expanded {
+        let (label, glyph) = match (expanded, langid & 0x3FF == 0x0C) {
+            (false, false) => ("Expand", '\u{F164}'),
+            (false, true) => ("D\u{E9}velopper", '\u{F164}'),
+            (true, false) => ("Collapse", '\u{F166}'),
+            (true, true) => ("R\u{E9}duire", '\u{F166}'),
+        };
+        let row = Entry { id: BRANCH_ID, label: label.into(), verb: BRANCH.into(), glyph: Some(glyph), enabled: true, ..Default::default() };
+        entries.splice(0..0, [row, Entry { kind: Kind::Separator, ..Default::default() }]);
+    }
+    entries
+}
+
 /// What `Entry::submenu` holds for `Compress to`, which no handler's menu backs, and the id of its
 /// first command.
 pub const COMPRESS_MENU: isize = -1;
@@ -507,11 +528,12 @@ pub struct Columns {
     pub icon: f32,
     pub text: f32,
     pub min: f32,
+    pub separator: f32,
 }
 
 impl Columns {
     /// A context menu's.
-    pub const CONTEXT: Columns = Columns { mark: metrics::ICON_X, icon: metrics::ICON_X, text: metrics::TEXT_X, min: metrics::MIN_W };
+    pub const CONTEXT: Columns = Columns { mark: metrics::ICON_X, icon: metrics::ICON_X, text: metrics::TEXT_X, min: metrics::MIN_W, separator: metrics::SEP_H };
 
     /// A command bar's menu, as wide as its rows: a column for marks when a row can carry one, a
     /// column for icons when a row has one. Measured on Explorer's.
@@ -521,9 +543,12 @@ impl Columns {
         let (icon, text) = match (marks, icons) {
             (true, true) => (43.0, 70.0),
             (true, false) => (13.0, 43.0),
-            (false, _) => (13.0, 38.0),
+            (false, true) => (13.0, 38.0),
+            (false, false) => (13.0, 17.0),
         };
-        Columns { mark: 13.0, icon, text, min: 96.0 }
+        // Explorer's menus of choices are of another kind than the ones of commands.
+        let separator = if marks { 3.0 } else { metrics::SEP_H };
+        Columns { mark: 13.0, icon, text, min: 96.0, separator }
     }
 }
 
@@ -561,7 +586,7 @@ pub fn layout(n_top: usize, entries: &[Entry], widths: &[(f32, f32)], columns: C
     }
     let mut rows = Vec::with_capacity(entries.len());
     for e in entries {
-        let h = if e.kind == Kind::Separator { SEP_H } else { ITEM_H };
+        let h = if e.kind == Kind::Separator { columns.separator } else { ITEM_H };
         rows.push((y, h));
         y += h;
     }
@@ -730,6 +755,18 @@ mod tests {
         assert_eq!(list[0].shortcut, "Enter");
         assert_eq!(list[2].shortcut, "Alt+Enter");
         assert_eq!(list[4].kind, Kind::More);
+    }
+
+    #[test]
+    fn a_navigation_pane_folder_has_its_branch_first_and_no_open() {
+        let folder = vec![
+            Entry { id: 5, label: "Open".into(), verb: "open".into(), enabled: true, ..Default::default() },
+            Entry { id: 6, label: "Open in new window".into(), verb: "opennewwindow".into(), enabled: true, ..Default::default() },
+        ];
+        let labels = |expanded, langid| for_branch(folder.clone(), expanded, langid).into_iter().map(|e| e.label).collect::<Vec<_>>();
+        assert_eq!(labels(None, 0x409), ["Open in new window"]);
+        assert_eq!(labels(Some(true), 0x409), ["Collapse", "", "Open in new window"]);
+        assert_eq!(labels(Some(false), 0x40C)[0], "D\u{E9}velopper");
     }
 
     #[test]

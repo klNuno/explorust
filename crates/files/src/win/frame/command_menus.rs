@@ -29,13 +29,13 @@ struct Bar {
 
 fn bar(hwnd: HWND, cmd: Cmd) -> Option<Bar> {
     with(hwnd, |f| {
-        let tab = f.tab()?;
+        let tab = if cmd == Cmd::New { f.tab_to_fill()? } else { f.tab()? };
         let (items, view) = (tab.folder_view()?, tab.shell_view()?);
         let k = f.scale();
         // Explorer centers a menu on its button, and ends the one of See more at it.
         let (left, width) = f.command_span(cmd);
         let from = if cmd == Cmd::More { left + width } else { left + width / 2.0 };
-        let mut at = POINT { x: (from * k) as i32, y: ((L::CMD_CY + 18.0) * k) as i32 };
+        let mut at = POINT { x: (from * k) as i32, y: ((L::CMD_CY + 26.0) * k) as i32 };
         // SAFETY: converts a point of our own window.
         let _ = unsafe { ClientToScreen(hwnd, &mut at) };
         Some(Bar { s: f.s, at, items, view, panes: f.panes, right: f.right_pane() })
@@ -45,6 +45,10 @@ fn bar(hwnd: HWND, cmd: Cmd) -> Option<Bar> {
 pub(super) fn show(hwnd: HWND, cmd: Cmd) {
     let Some(bar) = bar(hwnd, cmd) else { return };
     let done = match cmd {
+        Cmd::New => {
+            menu::new_menu(&bar.view, bar.at, bar.s.new);
+            Ok(())
+        }
         Cmd::Sort => sort(&bar),
         Cmd::View => view(hwnd, &bar),
         Cmd::More => more(hwnd, &bar),
@@ -202,8 +206,9 @@ fn more(hwnd: HWND, bar: &Bar) -> windows_core::Result<()> {
     let hidden = with(hwnd, |f| f.extras_without_room()).unwrap_or_default();
     items.extend(hidden.iter().zip(EXTRAS..).map(|(extra, id)| row(id, s.extras[*extra as usize], extra.glyph(), true)));
     let picked: Option<IShellItemArray> = unsafe { bar.view.GetItemObject(SVGIO_SELECTION) }.ok().filter(|_| selected);
-    if let Some(title) = picked.as_ref().and_then(menu::zip_title) {
-        items.push(row(COMPRESS, &title, '\u{F012}', true));
+    let compress = picked.as_ref().and_then(menu::Compress::of);
+    if compress.is_some() {
+        items.push(row(COMPRESS, s.compress, '\u{F012}', true));
     }
     let home = if selected { Verbs::of(&bar.view, SVGIO_SELECTION) } else { with(hwnd, |f| f.folder_verbs()).flatten() };
     let pin = home.as_ref().and_then(|verbs| PINS.into_iter().find(|(verb, _)| verbs.has(verb)));
@@ -240,8 +245,8 @@ fn more(hwnd: HWND, bar: &Bar) -> windows_core::Result<()> {
         UNDO => undo("undo"),
         REDO => undo("redo"),
         COMPRESS => {
-            if let Some(items) = &picked {
-                menu::compress(0, items, bar.view.cast().ok().as_ref());
+            if let Some(compress) = &compress {
+                compress.run(0, bar.view.cast().ok().as_ref());
             }
             Ok(())
         }

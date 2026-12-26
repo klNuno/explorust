@@ -101,6 +101,7 @@ const TIMER_SEARCH: usize = 2;
 const TIMER_CLIPBOARD_NOTICE: usize = 3;
 const TIMER_ADDRESS_SCROLL: usize = 4;
 const TIMER_TIP: usize = 5;
+const TIMER_REVEAL: usize = 6;
 const SEARCH_DELAY_MS: u32 = 125;
 const ADDRESS_SCROLL_INTERVAL_MS: u32 = 30;
 
@@ -141,6 +142,8 @@ pub struct Frame {
     search_worker: Option<search::Worker>,
     operations: Option<operations::Worker>,
     clipboard_notice: Option<menu::TrackingTip>,
+    /// How often the tree was asked for the current folder, whose branches it fills on its own time.
+    reveal_tries: usize,
     /// The tooltip of the hovered control.
     tip: Option<menu::TrackingTip>,
     sharing: Option<share::Registration>,
@@ -401,6 +404,7 @@ pub fn create(place: &Pidl, x: i32, y: i32, reload_folder: Arc<Mutex<Option<Stri
             search_focus: false,
             text_menu: false,
             asked: None,
+            reveal_tries: 0,
             extras: Vec::new(),
             extras_for: None,
             extra_spans: Vec::new(),
@@ -1037,6 +1041,13 @@ impl Frame {
             let _ = SetFocus(Some(self.hwnd));
         }
         self.draw();
+        self.toggle_history();
+    }
+
+    /// Opens the list of the addresses typed before, or closes it.
+    fn toggle_history(&mut self) {
+        let k = self.scale();
+        self.addresses.history(self.hwnd, k, client(self.hwnd).right as f32 / k);
     }
 
     fn address_pointer(&mut self, x: i32, extend: bool, drag: bool) -> bool {
@@ -1145,7 +1156,7 @@ impl Frame {
             Hit::NewTab => self.new_tab(),
             Hit::TabsBack => self.switch(L::tab_strip(client(self.hwnd).right as f32 / k, self.tabs.len(), self.active).visible.start.saturating_sub(1)),
             Hit::TabsForward => self.switch(L::tab_strip(client(self.hwnd).right as f32 / k, self.tabs.len(), self.active).visible.end),
-            Hit::Cmd(c) => self.command(c, k),
+            Hit::Cmd(c) => self.command(c),
             Hit::Min => unsafe {
                 let _ = ShowWindow(self.hwnd, SW_MINIMIZE);
             },
@@ -1247,18 +1258,10 @@ impl Frame {
         self.sync_edit();
     }
 
-    fn command(&mut self, c: Cmd, k: f32) {
+    fn command(&mut self, c: Cmd) {
         let Some(t) = self.tab() else { return };
         let fv = t.folder_view();
         let sv = t.shell_view();
-        let w = client(self.hwnd).right as f32 / k;
-        let below = |x: f32| {
-            let mut p = POINT { x: (x * k) as i32, y: ((L::CMD_CY + 18.0) * k) as i32 };
-            unsafe {
-                let _ = windows::Win32::Graphics::Gdi::ClientToScreen(self.hwnd, &mut p);
-            }
-            p
-        };
         let r = match c {
             Cmd::Cut | Cmd::Copy | Cmd::Delete => {
                 let Some(view) = &sv else { return };
@@ -1294,13 +1297,8 @@ impl Frame {
                 }
                 return;
             }
-            Cmd::New => {
-                let (cmd, _, x, _, _, l, r) = L::CMD_LABELLED[0];
-                self.new_item(below(L::label_bounds(w, cmd, x, l, r).1), false);
-                return;
-            }
             // Their menus open once the frame is free.
-            Cmd::Sort | Cmd::View | Cmd::More | Cmd::Extra(_) => {
+            Cmd::New | Cmd::Sort | Cmd::View | Cmd::More | Cmd::Extra(_) => {
                 self.asked = Some(c);
                 unsafe {
                     let _ = PostMessageW(Some(self.hwnd), MSG_COMMAND_MENU, WPARAM(0), LPARAM(0));
@@ -1312,18 +1310,23 @@ impl Frame {
         log::line(&format!("command {c:?}: {r:?}"));
     }
 
-    fn new_item(&mut self, at: POINT, folder_only: bool) {
-        let Some(tab) = self.tab().filter(|tab| tab.path.is_some() && tab.query.is_empty()) else { return };
-        let folder_label = folder_only.then_some(self.s.folder);
-        if tab.shell_view().is_some_and(|view| menu::new_item(&view, at, self.s.new, folder_label)) {
+    /// The tab, where files can be made: not among search results, nor off the disk.
+    fn tab_to_fill(&self) -> Option<&Tab> {
+        self.tab().filter(|tab| tab.path.is_some() && tab.query.is_empty())
+    }
+
+    fn new_folder(&mut self, at: POINT) {
+        let Some(tab) = self.tab_to_fill() else { return };
+        if tab.shell_view().is_some_and(|view| menu::new_item(&view, at, self.s.new, self.s.folder)) {
             return;
         }
-        if folder_only && let Some(folder) = tab.history.current().cloned() {
+        if let Some(folder) = tab.history.current().cloned() {
             self.submit_operation(tab.id, operations::Action::NewFolder(folder, self.s.new_folder));
         }
     }
 
     fn accelerator(&mut self, msg: &MSG) -> Accelerator {
+        self.hide_tip();
         let vk = VIRTUAL_KEY(msg.wParam.0 as u16);
         let ctrl = key_down(VK_CONTROL);
         let alt = key_down(VK_MENU);
@@ -1337,15 +1340,15 @@ impl Frame {
             }
             let mut at = POINT { x: 0, y: self.chrome_px() };
             unsafe { let _ = ClientToScreen(self.hwnd, &mut at); }
-            self.new_item(at, true);
+            self.new_folder(at);
             return Accelerator::Handled;
         }
         if vk == VK_F4 && !alt {
             if self.address.is_none() {
                 self.edit_address();
+            } else {
+                self.toggle_history();
             }
-            let k = self.scale();
-            self.addresses.history(self.hwnd, k, client(self.hwnd).right as f32 / k);
             return Accelerator::Handled;
         }
         if (vk == VK_TAB || vk == VK_F6) && !ctrl && !alt && self.full_screen.is_none() && (in_frame || !in_edit) {
@@ -1450,6 +1453,7 @@ impl Frame {
                 return Accelerator::Handled;
             }
             Shortcut::RevealInTree => {
+                self.reveal_tries = 0;
                 self.reveal_in_tree();
                 return Accelerator::Handled;
             }
@@ -1525,7 +1529,7 @@ impl Frame {
                 }
             }
             VK_ESCAPE => {
-                if !searching && self.addresses.close() {
+                if !searching && self.addresses.close_suggestions() {
                     return true;
                 }
                 if searching {
@@ -2104,6 +2108,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_RBUTTONUP => {
                 let (x, y) = point(lp);
+                with(hwnd, Frame::hide_tip);
                 context_menus::show(hwnd, x, y);
                 LRESULT(0)
             }
@@ -2172,6 +2177,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 let cookie = with(hwnd, |f| {
                     f.window_active = (wp.0 & 0xffff) != 0;
+                    f.hide_tip();
                     f.draw();
                     f.sw_cookie
                 });
@@ -2199,6 +2205,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     f.addresses.complete(hwnd, k, client(hwnd).right as f32 / k);
                 });
                 LRESULT(0)
+            }
+            WM_DRAWITEM => {
+                address::draw_row(&*(lp.0 as *const _));
+                LRESULT(1)
             }
             address::MSG_PICK => {
                 with(hwnd, |f| {
@@ -2310,6 +2320,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 if let Some(slot) = find(hwnd) && slot.with(hwnd, Frame::breadcrumb_results).is_none() {
                     slot.crumb_wake.set(true);
                 }
+                LRESULT(0)
+            }
+            WM_TIMER if wp.0 == TIMER_REVEAL => {
+                with(hwnd, Frame::reveal_in_tree);
                 LRESULT(0)
             }
             WM_TIMER if wp.0 == TIMER_TIP => {

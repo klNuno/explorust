@@ -11,7 +11,7 @@ mod tip;
 mod uia;
 mod worker;
 
-pub use new_item::new_item;
+pub use new_item::{new_item, new_menu};
 pub use tip::Tip as TrackingTip;
 
 use crate::{OwnerVerb, model};
@@ -59,12 +59,13 @@ thread_local! {
 /// classic menu explicitly (Shift held).
 pub fn show(owner: HWND, cm: &IContextMenu, x: i32, y: i32, items: bool, classic: bool) {
     let prefer_classic = classic || classic_preferred();
-    show_at(owner, cm, POINT { x, y }, items, prefer_classic, classic, Instant::now(), None);
+    show_at(owner, cm, POINT { x, y }, items, prefer_classic, classic, Instant::now(), None, None);
 }
 
-/// `show` for a window that answers some of the verbs itself and opens folders in tabs.
-pub fn show_for_owner(owner: HWND, cm: &IContextMenu, x: i32, y: i32, classic: bool, route: &OwnerRoute) {
-    show_at(owner, cm, POINT { x, y }, true, classic || classic_preferred(), classic, Instant::now(), Some(route));
+/// `show` for a navigation pane, which answers some of the verbs itself and opens folders in
+/// tabs. `branch` says whether the folder's branch is open, for a folder that has one.
+pub fn show_for_branch(owner: HWND, cm: &IContextMenu, at: POINT, classic: bool, route: &OwnerRoute, branch: Option<bool>) {
+    show_at(owner, cm, at, true, classic || classic_preferred(), classic, Instant::now(), Some(route), Some(branch));
 }
 
 fn classic_preferred() -> bool {
@@ -88,8 +89,8 @@ fn classic_preferred() -> bool {
 }
 
 /// The menu of `cm`, filled on this thread (after the first frame when a menu of its kind was
-/// shown before).
-fn show_at(owner: HWND, cm: &IContextMenu, at: POINT, items: bool, classic: bool, extended: bool, t0: Instant, route: Option<&OwnerRoute>) {
+/// shown before). `tree` is the branch of a navigation pane's folder, open or not, if it has one.
+fn show_at(owner: HWND, cm: &IContextMenu, at: POINT, items: bool, classic: bool, extended: bool, t0: Instant, route: Option<&OwnerRoute>, tree: Option<Option<bool>>) {
     // SAFETY: a menu this thread creates, fills through the handler and destroys.
     let Ok(menu) = (unsafe { CreatePopupMenu() }) else { return };
     let mut flags = if items { CMF_CANRENAME } else { 0 };
@@ -105,7 +106,7 @@ fn show_at(owner: HWND, cm: &IContextMenu, at: POINT, items: bool, classic: bool
         let _ = unsafe { DestroyMenu(menu) };
         return;
     }
-    let key = if items { "items:local".to_string() } else { background_key(owner) };
+    let key = if tree.is_some() { "items:tree".to_string() } else if items { "items:local".to_string() } else { background_key(owner) };
     let mut fill = || {
         let t = Instant::now();
         // SAFETY: the handlers fill our menu on this thread.
@@ -113,7 +114,12 @@ fn show_at(owner: HWND, cm: &IContextMenu, at: POINT, items: bool, classic: bool
         let tq = t.elapsed().as_secs_f64() * 1000.0;
         let entries = read::entries(cm, menu, FIRST);
         log_entries(items, tq, hr, &entries, t.elapsed().as_secs_f64() * 1000.0);
-        if items && route.is_some() { model::with_new_tab(entries, render::lang::ui_language()) } else { entries }
+        let langid = render::lang::ui_language();
+        let entries = if items && route.is_some() { model::with_new_tab(entries, langid) } else { entries };
+        match tree {
+            Some(branch) => model::for_branch(entries, branch, langid),
+            None => entries,
+        }
     };
     let req = popup::Request {
         src: popup::Src::Local(cm.clone()),
@@ -519,7 +525,7 @@ fn on_context(defview: HWND, view: &IShellView, lp: LPARAM, t0: Instant, clipboa
         if let Some(s) = &site {
             let _ = s.SetSite(view);
         }
-        show_at(defview, &cm, POINT { x, y }, items, classic, shift, t0, route.as_ref());
+        show_at(defview, &cm, POINT { x, y }, items, classic, shift, t0, route.as_ref(), None);
         if let Some(s) = &site {
             let _ = s.SetSite(None);
         }
@@ -528,10 +534,10 @@ fn on_context(defview: HWND, view: &IShellView, lp: LPARAM, t0: Instant, clipboa
 }
 
 pub use classic::invoke;
-pub use compress::{run as compress, zip_title};
+pub use compress::Compress;
 pub use popup::prewarm;
 pub use read::verb;
-pub use popup::{track_command_bar, track_commands, track_commands_from_keyboard};
+pub use popup::{track_at, track_command_bar, track_commands, track_commands_from_keyboard};
 
 /// True when a WM_CONTEXTMENU came from the view itself (its list or item area), not from a
 /// child with its own menu such as the details view's column header.

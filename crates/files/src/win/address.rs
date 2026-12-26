@@ -4,8 +4,10 @@ use super::typed_paths;
 use crate::{address::completion_query, layout};
 use std::sync::{Arc, Mutex, mpsc};
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Gdi::{DEFAULT_GUI_FONT, GetStockObject};
-use windows::Win32::UI::Controls::SetWindowTheme;
+use windows::Win32::Graphics::Dwm::{DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute};
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_SELECTED, SetWindowTheme, WM_MOUSELEAVE};
+use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_core::w;
@@ -13,7 +15,14 @@ use windows_core::w;
 pub const MSG_COMPLETE: u32 = WM_APP + 0x12E;
 pub const MSG_PICK: u32 = WM_APP + 0x12F;
 const MAX_SUGGESTIONS: usize = 8;
-const ROW_DIP: f32 = 23.0;
+const ROW_DIP: f32 = 40.0;
+const TEXT_DIP: i32 = 14;
+/// The text's inset in a row, and the list's below the box.
+const INSET_DIP: f32 = 12.0;
+const GAP_DIP: f32 = 2.0;
+const BACK: COLORREF = COLORREF(0x2C2C2C);
+const HOT: COLORREF = COLORREF(0x3D3D3D);
+const TEXT: COLORREF = COLORREF(0xFFFFFF);
 
 pub struct Addresses {
     popup: Option<DropDown>,
@@ -29,6 +38,11 @@ impl Addresses {
     pub fn close(&mut self) -> bool {
         self.request = self.request.wrapping_add(1);
         self.popup.take().is_some()
+    }
+
+    /// Closes the completions of what is typed; the history goes with the box instead.
+    pub fn close_suggestions(&mut self) -> bool {
+        self.popup.as_ref().is_some_and(|popup| !popup.history) && self.close()
     }
 
     pub fn history(&mut self, owner: HWND, scale: f32, width: f32) {
@@ -96,6 +110,7 @@ struct DropDown {
     hwnd: HWND,
     paths: Vec<String>,
     history: bool,
+    font: HFONT,
 }
 
 impl DropDown {
@@ -104,15 +119,19 @@ impl DropDown {
             let hwnd = CreateWindowExW(
                 WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
                 w!("LISTBOX"), None,
-                WS_POPUP | WS_BORDER | WS_VSCROLL | WINDOW_STYLE(LBS_NOINTEGRALHEIGHT as u32),
+                WS_POPUP | WS_VSCROLL | WINDOW_STYLE((LBS_NOINTEGRALHEIGHT | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS) as u32),
                 0, 0, 0, 0, Some(owner), None, None, None,
             )?;
-            let popup = Self { hwnd, paths, history };
+            let font = CreateFontW(
+                -(TEXT_DIP as f32 * scale).round() as i32, 0, 0, 0, FW_NORMAL.0 as i32, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, w!("Segoe UI Variable Text"),
+            );
+            let popup = Self { hwnd, paths, history, font };
             if !SetWindowSubclass(hwnd, Some(popup_input), 1, owner.0 as usize).as_bool() {
                 return Err(windows_core::Error::empty());
             }
             let _ = SetWindowTheme(hwnd, w!("DarkMode_Explorer"), None);
-            let font = GetStockObject(DEFAULT_GUI_FONT);
+            let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &DWMWCP_ROUND as *const _ as _, 4);
             SendMessageW(hwnd, WM_SETFONT, Some(WPARAM(font.0 as usize)), None);
             for path in &popup.paths {
                 let path = shelldata::wide(path);
@@ -126,11 +145,11 @@ impl DropDown {
     fn place(&self, owner: HWND, scale: f32, width: f32) {
         let mut origin = POINT {
             x: (layout::ADDR_X * scale).round() as i32,
-            y: ((layout::BOX_TOP + layout::BOX_H) * scale).round() as i32,
+            y: ((layout::BOX_TOP + layout::BOX_H + GAP_DIP) * scale).round() as i32,
         };
         let w = ((layout::search_left(width) - layout::ADDR_X - 8.0) * scale).round() as i32;
         let row = (ROW_DIP * scale).round() as i32;
-        let h = row * self.paths.len().min(MAX_SUGGESTIONS) as i32 + 2;
+        let h = row * self.paths.len().min(MAX_SUGGESTIONS) as i32;
         unsafe {
             let _ = windows::Win32::Graphics::Gdi::ClientToScreen(owner, &mut origin);
             SendMessageW(self.hwnd, LB_SETITEMHEIGHT, None, Some(LPARAM(row as isize)));
@@ -146,13 +165,30 @@ impl DropDown {
 
 impl Drop for DropDown {
     fn drop(&mut self) {
-        unsafe { let _ = DestroyWindow(self.hwnd); }
+        // SAFETY: the list and its font are ours.
+        unsafe {
+            let _ = DestroyWindow(self.hwnd);
+            let _ = DeleteObject(self.font.into());
+        }
     }
 }
 
 unsafe extern "system" fn popup_input(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _: usize, owner: usize) -> LRESULT {
     unsafe {
         match msg {
+            WM_ERASEBKGND => {
+                let mut all = RECT::default();
+                let _ = GetClientRect(hwnd, &mut all);
+                fill(HDC(wp.0 as _), &all, BACK);
+                return LRESULT(1);
+            }
+            WM_MOUSEMOVE => {
+                let hit = SendMessageW(hwnd, LB_ITEMFROMPOINT, None, Some(lp)).0 as usize;
+                set_hot(hwnd, if hit >> 16 == 0 { hit as isize + 1 } else { 0 });
+                let mut leave = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
+                let _ = TrackMouseEvent(&mut leave);
+            }
+            WM_MOUSELEAVE => set_hot(hwnd, 0),
             WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
             // The default list box moves keyboard focus on button down.
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => return LRESULT(0),
@@ -166,6 +202,47 @@ unsafe extern "system" fn popup_input(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             _ => {}
         }
         DefSubclassProc(hwnd, msg, wp, lp)
+    }
+}
+
+/// The row under the pointer, counted from 1, kept with the window.
+fn set_hot(hwnd: HWND, row: isize) {
+    // SAFETY: our own list box, whose user data nothing else uses.
+    unsafe {
+        if SetWindowLongPtrW(hwnd, GWLP_USERDATA, row) != row {
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+    }
+}
+
+fn fill(dc: HDC, area: &RECT, color: COLORREF) {
+    // SAFETY: paints with a brush made and deleted here.
+    unsafe {
+        let brush = CreateSolidBrush(color);
+        FillRect(dc, area, brush);
+        let _ = DeleteObject(brush.into());
+    }
+}
+
+/// Paints a row of the list, which asks its owner for it.
+pub fn draw_row(row: &DRAWITEMSTRUCT) {
+    if row.itemID == u32::MAX {
+        return;
+    }
+    // SAFETY: draws in the context the list gives, which it takes back as it was.
+    unsafe {
+        let mut text = vec![0u16; SendMessageW(row.hwndItem, LB_GETTEXTLEN, Some(WPARAM(row.itemID as usize)), None).0.max(0) as usize + 1];
+        SendMessageW(row.hwndItem, LB_GETTEXT, Some(WPARAM(row.itemID as usize)), Some(LPARAM(text.as_mut_ptr() as isize)));
+        text.pop();
+        let hot = row.itemState.0 & ODS_SELECTED.0 != 0 || GetWindowLongPtrW(row.hwndItem, GWLP_USERDATA) == row.itemID as isize + 1;
+        fill(row.hDC, &row.rcItem, if hot { HOT } else { BACK });
+        let inset = ((row.rcItem.bottom - row.rcItem.top) as f32 * INSET_DIP / ROW_DIP) as i32;
+        let mut at = RECT { left: row.rcItem.left + inset, right: row.rcItem.right - inset, ..row.rcItem };
+        let saved = SaveDC(row.hDC);
+        SetBkMode(row.hDC, TRANSPARENT);
+        SetTextColor(row.hDC, TEXT);
+        DrawTextW(row.hDC, &mut text, &mut at, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_PATH_ELLIPSIS);
+        let _ = RestoreDC(row.hDC, saved);
     }
 }
 

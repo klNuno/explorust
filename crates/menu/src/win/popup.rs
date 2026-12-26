@@ -70,6 +70,8 @@ pub enum Side {
     Above { centered: bool },
     /// Below it, centered on it or ending there: a command bar's.
     Below { centered: bool },
+    /// From it, as a context menu.
+    Here,
 }
 
 struct Win {
@@ -291,7 +293,7 @@ impl Ui {
         }
         let widths = self.fonts.measure(&entries);
         let columns = match &self.src {
-            Some(Src::Commands(commands)) if matches!(commands.side, Side::Below { .. }) => model::Columns::command_bar(&entries),
+            Some(Src::Commands(commands)) if !matches!(commands.side, Side::Above { .. }) => model::Columns::command_bar(&entries),
             _ => model::Columns::CONTEXT,
         };
         let layout = model::layout(top.len(), &entries, &widths, columns);
@@ -303,6 +305,7 @@ impl Ui {
         } else if let Some(Src::Commands(commands)) = &self.src {
             match commands.side {
                 Side::Below { centered } => model::place_under(at.left, at.top, w, h, centered, area),
+                Side::Here => model::place(at.left, at.top, w, h, area),
                 Side::Above { centered } => {
                     let x = at.left - if centered { w / 2 } else { 0 };
                     let y = at.top - h;
@@ -924,6 +927,11 @@ pub fn track_commands(at: POINT, items: &[CommandItem], centered: bool) -> Optio
 /// Opens a command bar button's menu: below `at`, centered on it or ending there.
 pub fn track_command_bar(at: POINT, items: &[CommandItem], centered: bool) -> Option<u32> {
     track(at, items, Side::Below { centered })
+}
+
+/// Opens a context menu of a window's own at a point.
+pub fn track_at(at: POINT, items: &[CommandItem]) -> Option<u32> {
+    track(at, items, Side::Here)
 }
 
 fn track(at: POINT, items: &[CommandItem], side: Side) -> Option<u32> {

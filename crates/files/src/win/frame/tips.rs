@@ -6,7 +6,7 @@ use crate::contextual::Extra;
 /// How long the pointer rests before a tooltip, as Windows' own.
 const DELAY_MS: u32 = 500;
 /// Between the control and its tooltip, in DIPs.
-const GAP: f32 = 6.0;
+const GAP: f32 = 2.0;
 
 impl Frame {
     /// The pointer moved to another control.

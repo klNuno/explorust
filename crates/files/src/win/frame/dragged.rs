@@ -9,6 +9,7 @@ pub fn dragged_over(hwnd: HWND, mut at: POINT) -> Hit {
     with(hwnd, |f| {
         let hit = f.hit(at.x, at.y);
         f.set_hover(hit);
+        f.hide_tip();
         hit
     })
     .unwrap_or(Hit::None)

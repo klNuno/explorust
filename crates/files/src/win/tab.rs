@@ -470,14 +470,18 @@ impl Tab {
         unsafe { services.QueryService(&INameSpaceTreeControl::IID) }
     }
 
-    /// Opens the browser's navigation tree down to `item`.
-    pub fn reveal_in_tree(&self, item: &IShellItem) -> Result<()> {
+    /// Opens the browser's navigation tree down to the folder on screen, as far as it is filled.
+    pub fn reveal_in_tree(&self) -> Result<()> {
         let tree = self.tree()?;
-        unsafe {
-            tree.EnsureItemVisible(item)?;
-            let shown = (NSTCIS_SELECTED.0 | NSTCIS_EXPANDED.0) as u32;
-            tree.SetItemState(item, shown, shown)
+        let mut shown = Ok(());
+        for (index, (_, place)) in self.crumbs.iter().enumerate() {
+            let item = place.item()?;
+            let last = index + 1 == self.crumbs.len();
+            let state = (NSTCIS_EXPANDED.0 | if last { NSTCIS_SELECTED.0 } else { 0 }) as u32;
+            // SAFETY: calls to the control of this thread. The first folders may not be in it.
+            shown = unsafe { tree.EnsureItemVisible(&item).and_then(|()| tree.SetItemState(&item, state, state)) };
         }
+        shown
     }
 
     pub fn up(&self) {

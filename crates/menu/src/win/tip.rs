@@ -2,11 +2,13 @@
 //! the dark theme, shown under the hovered button after the hover delay.
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Graphics::Dwm::{DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUNDSMALL, DwmSetWindowAttribute};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{
-    SetWindowTheme, TOOLTIPS_CLASSW, TTF_ABSOLUTE, TTF_TRACK, TTM_ADDTOOLW, TTM_TRACKACTIVATE, TTM_TRACKPOSITION, TTM_UPDATETIPTEXTW,
+    SetWindowTheme, TOOLTIPS_CLASSW, TTF_ABSOLUTE, TTF_TRACK, TTM_ADDTOOLW, TTM_SETMARGIN, TTM_TRACKACTIVATE, TTM_TRACKPOSITION, TTM_UPDATETIPTEXTW,
     TTS_ALWAYSTIP, TTS_NOPREFIX, TTTOOLINFOW,
 };
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_core::{PWSTR, w};
 
@@ -38,6 +40,12 @@ impl Tip {
             )
             .ok()?;
             let _ = SetWindowTheme(hwnd, w!("DarkMode_Explorer"), None);
+            // The room and the corners of Windows 11's tooltips.
+            let k = GetDpiForWindow(owner).max(96) as f32 / 96.0;
+            let (x, y) = ((5.0 * k) as i32, (4.0 * k) as i32);
+            let margin = windows::Win32::Foundation::RECT { left: x, top: y, right: x, bottom: y };
+            SendMessageW(hwnd, TTM_SETMARGIN, None, Some(LPARAM(&margin as *const _ as isize)));
+            let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &DWMWCP_ROUNDSMALL as *const _ as _, 4);
             let mut tip = Tip { hwnd, owner, text: vec![0], shown: false };
             let ti = tip.info();
             SendMessageW(hwnd, TTM_ADDTOOLW, Some(WPARAM(0)), Some(LPARAM(&ti as *const _ as isize)));

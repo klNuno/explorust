@@ -208,7 +208,7 @@ fn new_folder(view: &IShellView, msg: &MSG) -> bool {
     let mut at = POINT::default();
     let _ = unsafe { GetCursorPos(&mut at) };
     // The verb finds the item in any language; the labels are for a menu that does not give it.
-    let made = [("New", "Folder"), ("Nouveau", "Dossier")].iter().any(|(new, folder)| menu::new_item(view, at, new, Some(folder)));
+    let made = [("New", "Folder"), ("Nouveau", "Dossier")].iter().any(|(new, folder)| menu::new_item(view, at, new, folder));
     log::line(&format!("Ctrl+Shift+N: {}", if made { "new folder" } else { "no New menu" }));
     true
 }

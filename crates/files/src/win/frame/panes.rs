@@ -3,6 +3,10 @@
 use super::*;
 use crate::panes::{Panes, Right};
 
+/// A branch of the tree fills on another thread: the folder is asked for again until it is there.
+const REVEAL_TRIES: usize = 30;
+const REVEAL_WAIT_MS: u32 = 60;
+
 impl Frame {
     fn toggle_details(&mut self) -> windows_core::Result<()> {
         if let Some(pane) = self.details.as_ref() {
@@ -85,10 +89,18 @@ impl Frame {
     }
 
     /// Opens the navigation tree down to the current folder.
-    pub(super) fn reveal_in_tree(&self) {
-        let Some(tab) = self.tab() else { return };
-        if let Some(item) = &tab.item && let Err(error) = tab.reveal_in_tree(item) {
-            log::line(&format!("navigation pane: cannot show the current folder: {error}"));
+    pub(super) fn reveal_in_tree(&mut self) {
+        // SAFETY: a timer of our own window.
+        let _ = unsafe { KillTimer(Some(self.hwnd), TIMER_REVEAL) };
+        let Some(shown) = self.tab().map(Tab::reveal_in_tree) else { return };
+        self.reveal_tries += 1;
+        match shown {
+            Ok(()) => {}
+            Err(_) if self.reveal_tries < REVEAL_TRIES => {
+                // SAFETY: as above.
+                unsafe { SetTimer(Some(self.hwnd), TIMER_REVEAL, REVEAL_WAIT_MS, None) };
+            }
+            Err(error) => log::line(&format!("navigation pane: cannot show the current folder: {error}")),
         }
     }
 }

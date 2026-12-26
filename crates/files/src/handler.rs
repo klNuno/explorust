@@ -16,6 +16,13 @@ pub fn verb_keys() -> Vec<String> {
         .collect()
 }
 
+/// What Windows' own key of the verb says, and ours over it must repeat: explore answers programs
+/// and stays out of the menus, and one window opens per folder of a selection.
+pub fn values(key: &str) -> &'static [(&'static str, &'static str)] {
+    let values: &[_] = &[("MultiSelectModel", "Document"), ("ProgrammaticAccessOnly", "")];
+    if key.ends_with("explore") { values } else { &values[..1] }
+}
+
 /// The command a verb runs: `"<exe>" "%1"`.
 pub fn command(exe: &str) -> String {
     format!("\"{exe}\" \"%1\"")
@@ -65,6 +72,12 @@ mod tests {
         let k = verb_keys();
         assert_eq!(k.len(), 6);
         assert!(k.contains(&"Software\\Classes\\Drive\\shell\\explore".to_string()));
+    }
+
+    #[test]
+    fn explore_stays_out_of_the_menus() {
+        let hidden = |key: &String| values(key).iter().any(|(name, _)| *name == "ProgrammaticAccessOnly");
+        assert!(verb_keys().iter().all(|key| hidden(key) == key.ends_with("explore")));
     }
 
     #[test]

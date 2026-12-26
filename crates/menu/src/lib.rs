@@ -21,7 +21,7 @@ mod win;
 
 #[cfg(target_os = "windows")]
 pub use win::{
-    OwnerRoute, TrackingTip, compress, hook, hook_for_owner, invoke, new_item, prewarm, show, show_for_owner, track_command_bar, track_commands, track_commands_from_keyboard, verb, zip_title,
+    Compress, OwnerRoute, TrackingTip, hook, hook_for_owner, invoke, new_item, new_menu, prewarm, show, show_for_branch, track_at, track_command_bar, track_commands, track_commands_from_keyboard, verb,
 };
 
 /// The verbs the window that shows the menu may answer itself, before any handler runs.
@@ -33,6 +33,8 @@ pub enum OwnerVerb {
     Open,
     /// `model::with_new_tab` adds its row.
     NewTab,
+    /// `model::for_branch` adds its row.
+    Branch,
     Rename,
 }
 
@@ -44,6 +46,7 @@ impl OwnerVerb {
             ("paste", Self::Paste),
             ("open", Self::Open),
             (model::NEW_TAB, Self::NewTab),
+            (model::BRANCH, Self::Branch),
             ("rename", Self::Rename),
         ]
             .into_iter()
