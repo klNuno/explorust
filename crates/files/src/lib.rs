@@ -49,6 +49,8 @@ mod shortcuts;
 #[cfg(any(test, target_os = "windows"))]
 mod start_folder;
 #[cfg(any(test, target_os = "windows"))]
+mod stops;
+#[cfg(any(test, target_os = "windows"))]
 mod tab_menu;
 pub mod text;
 pub mod uri;

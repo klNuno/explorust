@@ -5,6 +5,7 @@
 
 use crate::edit::LineEdit;
 use crate::layout::{self as L, Cmd, Hit};
+use crate::stops::{self, Stop};
 use crate::text::{self, Strings};
 use crate::win::gfx::{Canvas, Ink, rect};
 use render::{Color, rgba};
@@ -57,6 +58,8 @@ pub struct View<'a> {
     pub search_focus: bool,
     pub hover: Hit,
     pub pressed: Hit,
+    /// The keyboard stop with the focus.
+    pub focus: Option<Hit>,
     pub selection: bool,
     pub share: bool,
     pub paste: bool,
@@ -98,6 +101,21 @@ impl View<'_> {
         }
     }
 
+    /// Where Tab stops in the chrome.
+    pub fn stops(&self) -> Vec<Stop> {
+        stops::stops(self.w, self.tabs.len(), self.active, self.share, |hit| match hit {
+            Hit::Back => self.can_back,
+            Hit::Forward => self.can_forward,
+            Hit::Up => self.can_up,
+            Hit::Cmd(Cmd::Details) => true,
+            Hit::Cmd(Cmd::New) => self.ready && self.create,
+            Hit::Cmd(Cmd::Paste) => self.paste,
+            Hit::Cmd(Cmd::Sort | Cmd::View | Cmd::More) => self.ready,
+            Hit::Cmd(_) => self.selection,
+            _ => true,
+        })
+    }
+
     fn text_color(&self) -> Color {
         if self.window_active { TEXT } else { TEXT_INACTIVE }
     }
@@ -108,6 +126,9 @@ pub fn draw(c: &Canvas, v: &View) -> Vec<L::HitSpan> {
     tab_strip(c, v);
     let spans = nav_bar(c, v);
     command_bar(c, v);
+    if let Some(stop) = v.focus.and_then(|hit| v.stops().into_iter().find(|stop| stop.hit == hit)) {
+        c.outline(rect(stop.left, stop.top, stop.width, stop.height), 5.0, 2.0, TEXT);
+    }
     spans
 }
 

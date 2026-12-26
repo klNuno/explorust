@@ -8,6 +8,7 @@ use crate::history::Move;
 use crate::layout::{self as L, Cmd, Hit};
 use crate::panes::Panes;
 use crate::shortcuts::{Shortcut, shortcut};
+use crate::stops::{self, Stop};
 use crate::text::Strings;
 use crate::win::chrome::{self, TabView};
 use crate::win::details::Pane;
@@ -38,7 +39,7 @@ use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::System::Com::IServiceProvider;
 use windows::Win32::UI::Shell::{
-    FOLDERVIEWMODE, FVM_AUTO, IShellView, SIGDN_DESKTOPABSOLUTEEDITING, SVGIO_SELECTION,
+    FOLDERVIEWMODE, FVM_AUTO, IInputObject, IShellView, SIGDN_DESKTOPABSOLUTEEDITING, SVGIO_SELECTION,
     SVSI_DESELECTOTHERS, SVSI_ENSUREVISIBLE, SVSI_FOCUSED, SVSI_SELECT, SVUIA_ACTIVATE_FOCUS,
 };
 use windows_core::Interface;
@@ -103,6 +104,9 @@ pub struct Frame {
     hover: Hit,
     pressed: Hit,
     spans: Vec<L::HitSpan>,
+    /// The chrome's keyboard stops as last drawn, and the one with the focus.
+    stops: Vec<Stop>,
+    focus: Option<Hit>,
     crumb_request: usize,
     crumb_menu: Option<(POINT, Pidl)>,
     crumb_worker: Option<breadcrumb::Worker>,
@@ -361,6 +365,8 @@ pub fn create(place: &Pidl, x: i32, y: i32, reload_folder: Arc<Mutex<Option<Stri
             hover: Hit::None,
             pressed: Hit::None,
             spans: Vec::new(),
+            stops: Vec::new(),
+            focus: None,
             crumb_request: 0,
             crumb_menu: None,
             crumb_worker: None,
@@ -622,6 +628,23 @@ pub fn accelerator(msg: &MSG) -> bool {
             true
         }
         // The view can synchronously open a context menu. Release the frame borrow first.
+        Some(Accelerator::Panes(browser, forward)) => {
+            // The browser walks its own panes (S_OK); past the last one (S_FALSE, which windows-rs
+            // gives as a success too) it is the chrome's turn.
+            let inside = unsafe { (Interface::vtable(&browser).TranslateAcceleratorIO)(browser.as_raw(), msg) } == S_OK;
+            log::line(&format!("keyboard: the panes {} the focus", if inside { "keep" } else { "leave" }));
+            if !inside {
+                with(root, |f| f.focus_chrome(None, forward));
+            }
+            true
+        }
+        Some(Accelerator::Leave(browser)) => {
+            if let Err(e) = unsafe { browser.UIActivateIO(true, msg) } {
+                log::line(&format!("keyboard: the panes refuse the focus: {e}"));
+                with(root, |f| f.focus_view());
+            }
+            true
+        }
         Some(Accelerator::Shell(view)) => (unsafe { view.TranslateAccelerator(msg) }) == S_OK,
         _ => false,
     }
@@ -632,6 +655,9 @@ enum Accelerator {
     Handled,
     SystemMenu,
     Shell(IShellView),
+    /// Tab or F6 in the browser's panes (forward or back), then from the chrome into them.
+    Panes(IInputObject, bool),
+    Leave(IInputObject),
 }
 
 pub fn key_down(vk: VIRTUAL_KEY) -> bool {
@@ -834,6 +860,7 @@ impl Frame {
             search_focus: self.search_focus,
             hover: self.hover,
             pressed: self.pressed,
+            focus: self.focus.filter(|_| unsafe { GetFocus() } == self.hwnd),
             selection: selected > 0,
             share: self.share_available,
             paste: ready && create && clipboard::can_paste(),
@@ -850,7 +877,9 @@ impl Frame {
         if let Err(e) = self.canvas.end() {
             log::line(&format!("draw failed: {e}"));
         }
+        let stops = if full_screen { Vec::new() } else { view.stops() };
         self.spans = spans;
+        self.stops = stops;
         if let Some(pane) = self.details.as_mut() {
             let detail_item = match selected {
                 0 => t.and_then(|tab| tab.item.clone()),
@@ -904,6 +933,29 @@ impl Frame {
         if self.hover != h {
             self.hover = h;
             self.draw();
+        }
+    }
+
+    /// Moves the keyboard to the chrome's stop after `from`. False past the last one.
+    fn focus_chrome(&mut self, from: Option<Hit>, forward: bool) -> bool {
+        let Some(to) = stops::next(&self.stops, from, forward) else { return false };
+        self.focus_stop(to);
+        true
+    }
+
+    fn focus_stop(&mut self, stop: Hit) {
+        self.focus = None;
+        match stop {
+            Hit::Address => self.edit_address(),
+            Hit::Search => self.edit_search(),
+            _ => {
+                self.end_edit();
+                self.focus = Some(stop);
+                unsafe {
+                    let _ = SetFocus(Some(self.hwnd));
+                }
+                self.draw();
+            }
         }
     }
 
@@ -1286,6 +1338,42 @@ impl Frame {
             let k = self.scale();
             self.addresses.history(self.hwnd, k, client(self.hwnd).right as f32 / k);
             return Accelerator::Handled;
+        }
+        if (vk == VK_TAB || vk == VK_F6) && !ctrl && !alt && self.full_screen.is_none() && (in_frame || !in_edit) {
+            let browser = self.tab().and_then(|t| t.browser().eb.cast::<IInputObject>().ok());
+            let Some(browser) = browser else { return Accelerator::Ignored };
+            if !in_frame {
+                return Accelerator::Panes(browser, !shift);
+            }
+            let from = if self.address.is_some() { Some(Hit::Address) } else if self.search_focus { Some(Hit::Search) } else { self.focus };
+            // F6 goes from one part of the window to the next, Tab from one control to the next.
+            if vk == VK_TAB && self.focus_chrome(from, !shift) {
+                return Accelerator::Handled;
+            }
+            self.focus = None;
+            self.end_edit();
+            return Accelerator::Leave(browser);
+        }
+        if let Some(focus) = self.focus.filter(|_| in_frame && !in_edit) {
+            match vk {
+                VK_RETURN | VK_SPACE if !ctrl && !alt => {
+                    self.act(focus);
+                    return Accelerator::Handled;
+                }
+                VK_LEFT | VK_RIGHT if !ctrl && !alt => {
+                    if let Some(to) = stops::beside(&self.stops, focus, vk == VK_RIGHT) {
+                        self.focus_stop(to);
+                    }
+                    return Accelerator::Handled;
+                }
+                VK_ESCAPE => {
+                    self.focus = None;
+                    self.focus_view();
+                    self.draw();
+                    return Accelerator::Handled;
+                }
+                _ => {}
+            }
         }
         let ours = match vk {
             VK_ESCAPE if !in_edit && self.clear_search() => {
@@ -1940,6 +2028,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 with(hwnd, |f| {
                     let h = f.hit(x, y);
                     f.crumb_menu = None;
+                    f.focus = None;
                     if h == Hit::Address && f.address.is_some() {
                         f.address_pointer_x = Some(x);
                         f.address_pointer(x, key_down(VK_SHIFT), false);
@@ -2046,7 +2135,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_KILLFOCUS => {
                 with(hwnd, |f| {
-                    if f.address.is_some() || f.search_focus {
+                    let stop = f.focus.take().is_some();
+                    if stop || f.address.is_some() || f.search_focus {
                         f.end_edit();
                     }
                 });
@@ -2054,7 +2144,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_SETFOCUS => {
                 with(hwnd, |f| {
-                    if f.address.is_none() && !f.search_focus {
+                    if f.address.is_none() && !f.search_focus && f.focus.is_none() {
                         f.focus_view();
                     }
                 });
