@@ -58,6 +58,15 @@ impl Tip {
 
     /// Shows `text` with its top centre at screen point (x, y).
     pub fn show(&mut self, text: &str, x: i32, y: i32) {
+        self.place(text, x, |_| y);
+    }
+
+    /// Shows `text` with its bottom centre at screen point (x, y).
+    pub fn show_above(&mut self, text: &str, x: i32, y: i32) {
+        self.place(text, x, |height| y - height);
+    }
+
+    fn place(&mut self, text: &str, x: i32, top: impl Fn(i32) -> i32) {
         self.text = text.encode_utf16().chain([0]).collect();
         let ti = self.info();
         // SAFETY: messages to our tooltip; the info and its text outlive each call.
@@ -67,6 +76,7 @@ impl Tip {
             let mut r = windows::Win32::Foundation::RECT::default();
             let _ = GetWindowRect(self.hwnd, &mut r);
             let x = x - (r.right - r.left) / 2;
+            let y = top(r.bottom - r.top);
             let pos = ((y as u32 & 0xFFFF) << 16) | (x as u32 & 0xFFFF);
             SendMessageW(self.hwnd, TTM_TRACKPOSITION, Some(WPARAM(0)), Some(LPARAM(pos as isize)));
         }

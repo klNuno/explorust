@@ -92,6 +92,7 @@ pub fn entries(cm: &IContextMenu, menu: HMENU, first: u32) -> Vec<Entry> {
                 enabled: mii.fState.0 & (MFS_DISABLED.0 | MFS_GRAYED.0) == 0,
                 checked: mii.fState.0 & MFS_CHECKED.0 != 0,
                 radio: mii.fType.0 & MFT_RADIOCHECK.0 != 0,
+                choice: false,
                 default: !sub && default != u32::MAX && default == mii.wID,
                 submenu: mii.hSubMenu.0 as isize,
                 bitmap,

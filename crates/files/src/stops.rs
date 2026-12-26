@@ -13,7 +13,7 @@ pub struct Stop {
 }
 
 /// The stops of a window `w` wide, the ones `enabled` refuses left out.
-pub fn stops(w: f32, tabs: usize, active: usize, share: bool, enabled: impl Fn(Hit) -> bool) -> Vec<Stop> {
+pub fn stops(w: f32, tabs: usize, active: usize, share: bool, extras: &[L::HitSpan], enabled: impl Fn(Hit) -> bool) -> Vec<Stop> {
     let mut all = Vec::new();
     let mut add = |hit, left, top, width, height| {
         if enabled(hit) {
@@ -46,7 +46,10 @@ pub fn stops(w: f32, tabs: usize, active: usize, share: bool, enabled: impl Fn(H
     for (hit, left, width) in labelled {
         add(hit, left, top, width, L::CMD_H);
     }
-    add(Hit::Cmd(Cmd::More), L::command_more_x(w) - L::CMD_BTN_W / 2.0, top, L::CMD_BTN_W, L::CMD_H);
+    for span in extras.iter().filter(|span| span.hit != Hit::Cmd(Cmd::More)) {
+        add(span.hit, span.left, top, span.right - span.left, L::CMD_H);
+    }
+    add(Hit::Cmd(Cmd::More), L::more_x(w, extras) - L::CMD_BTN_W / 2.0, top, L::CMD_BTN_W, L::CMD_H);
     let details = if L::compact_commands(w) { 40.0 } else { L::CMD_DETAILS.2 };
     add(Hit::Cmd(Cmd::Details), w - details, top, details - 8.0, L::CMD_H);
     all
@@ -78,10 +81,30 @@ mod tests {
     const W: f32 = 1100.0;
 
     #[test]
+    fn contextual_buttons_come_after_view_and_push_see_more() {
+        use crate::contextual::Extra;
+        let extras = [Extra::EmptyBin, Extra::RestoreAll];
+        let spans = L::extra_spans(W, &extras, [140.0, 130.0].into_iter());
+        let all = stops(W, 1, 0, true, &spans, |_| true);
+        let hits: Vec<_> = all.iter().map(|stop| stop.hit).collect();
+        let at = |cmd| hits.iter().position(|hit| *hit == Hit::Cmd(cmd)).unwrap();
+        assert!(at(Cmd::View) < at(Cmd::Extra(Extra::EmptyBin)));
+        assert_eq!(at(Cmd::More), at(Cmd::Extra(Extra::RestoreAll)) + 1);
+        for stop in &all {
+            let hit = L::hit(stop.left + stop.width * 0.4, stop.top + stop.height / 2.0, W, 1, 0, &spans, true);
+            assert_eq!(hit, stop.hit);
+        }
+        // Too narrow for the second one: See more keeps its place before Details.
+        let spans = L::extra_spans(850.0, &extras, [140.0, 130.0].into_iter());
+        assert_eq!(spans.iter().map(|span| span.hit).collect::<Vec<_>>(), [Hit::Cmd(Cmd::Extra(Extra::EmptyBin)), Hit::Cmd(Cmd::More)]);
+        assert!(spans[1].right <= 850.0 - L::CMD_DETAILS.2);
+    }
+
+    #[test]
     fn a_stop_is_where_a_click_hits_the_same_control() {
         for share in [true, false] {
             for w in [W, 600.0] {
-                for stop in stops(w, 3, 1, share, |_| true) {
+                for stop in stops(w, 3, 1, share, &[], |_| true) {
                     let left_of_middle = stop.left + stop.width * 0.4;
                     let hit = L::hit(left_of_middle, stop.top + stop.height / 2.0, w, 3, 1, &[], share);
                     assert_eq!(hit, stop.hit, "width {w}, share {share}");
@@ -92,7 +115,7 @@ mod tests {
 
     #[test]
     fn tab_walks_the_rows_from_the_tabs_to_the_details_button() {
-        let all = stops(W, 2, 0, true, |_| true);
+        let all = stops(W, 2, 0, true, &[], |_| true);
         let mut at = None;
         let mut seen = Vec::new();
         while let Some(hit) = next(&all, at, true) {
@@ -108,14 +131,14 @@ mod tests {
 
     #[test]
     fn a_disabled_button_is_no_stop() {
-        let all = stops(W, 1, 0, true, |hit| hit != Hit::Back && hit != Hit::Forward);
+        let all = stops(W, 1, 0, true, &[], |hit| hit != Hit::Back && hit != Hit::Forward);
         assert_eq!(next(&all, Some(Hit::NewTab), true), Some(Hit::Up));
         assert_eq!(next(&all, Some(Hit::Back), true), Some(Hit::Tab(0)), "one that got disabled starts over");
     }
 
     #[test]
     fn arrows_stay_on_their_row() {
-        let all = stops(W, 2, 0, true, |_| true);
+        let all = stops(W, 2, 0, true, &[], |_| true);
         assert_eq!(beside(&all, Hit::Tab(0), true), Some(Hit::Tab(1)));
         assert_eq!(beside(&all, Hit::NewTab, true), None);
         assert_eq!(beside(&all, Hit::Back, false), None);

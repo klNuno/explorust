@@ -5,7 +5,7 @@
 //!
 //! Each fill has a generation; the worker keeps the menu of the latest one until the next fill.
 
-use super::{OwnerRoute, classic, log, read};
+use super::{OwnerRoute, classic, compress, log, read};
 use crate::model::{self, Entry};
 use crate::OwnerVerb;
 use std::cell::RefCell;
@@ -19,7 +19,7 @@ use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1D
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Ole::IObjectWithSite;
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
-use windows::Win32::UI::Shell::{IContextMenu, IShellFolder, IShellView, SHGetDesktopFolder};
+use windows::Win32::UI::Shell::{IContextMenu, IShellFolder, IShellItemArray, IShellView, SHCreateShellItemArray, SHGetDesktopFolder};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_core::{IUnknown, Interface, w};
 
@@ -71,6 +71,18 @@ struct Current {
     menu: HMENU,
     clipboard: Vec<(u32, OwnerVerb)>,
     site: Option<IObjectWithSite>,
+    /// The selection, when it can be compressed.
+    compress: Option<IShellItemArray>,
+}
+
+impl Current {
+    fn compress(&self, at: usize) {
+        // SAFETY: the site is the view this thread set.
+        let view: Option<IUnknown> = self.site.as_ref().and_then(|site| unsafe { site.GetSite() }.ok());
+        if let Some(items) = &self.compress {
+            compress::run(at, items, view.as_ref());
+        }
+    }
 }
 
 impl Drop for Current {
@@ -213,6 +225,9 @@ fn handle(job: Job) {
             let entries = CURRENT.with(|c| {
                 let c = c.borrow();
                 let cur = c.as_ref().filter(|c| c.gn == gn)?;
+                if menu == model::COMPRESS_MENU {
+                    return Some(compress::rows());
+                }
                 let sub = HMENU(menu as _);
                 read::init_popup(&cur.cm, sub, index);
                 Some(read::entries(&cur.cm, sub, super::FIRST))
@@ -220,9 +235,10 @@ fn handle(job: Job) {
             post(reply, Reply::Sub { gn, depth, row, entries: entries.unwrap_or_default() });
         }
         Job::Invoke { gn, id, owner, at, shift, ctrl } => {
-            let cm = CURRENT.with(|c| c.borrow().as_ref().filter(|c| c.gn == gn).map(|c| c.cm.clone()));
-            match cm {
-                Some(cm) => classic::invoke_with(&cm, HWND(owner as _), id, super::FIRST, POINT { x: at.0, y: at.1 }, shift, ctrl),
+            let current = CURRENT.with(|c| c.borrow().as_ref().filter(|c| c.gn == gn).cloned());
+            match current {
+                Some(current) if id >= model::COMPRESS_ID => current.compress((id - model::COMPRESS_ID) as usize),
+                Some(current) => classic::invoke_with(&current.cm, HWND(owner as _), id, super::FIRST, POINT { x: at.0, y: at.1 }, shift, ctrl),
                 None => log::line(&format!("worker: invoke {id} of stale menu {gn}")),
             }
         }
@@ -263,7 +279,7 @@ fn fill(gn: u64, folder: &[u8], children: &[Pidl], flags: u32, owner: HWND, site
         let t = Instant::now();
         let hr = cm.QueryContextMenu(menu, 0, super::FIRST, super::LAST, flags);
         let tq = t.elapsed().as_secs_f64() * 1000.0;
-        let entries = read::entries(&cm, menu, super::FIRST);
+        let mut entries = read::entries(&cm, menu, super::FIRST);
         let clipboard = entries.iter().filter_map(|entry| {
             OwnerVerb::from_canonical(&entry.verb).map(|verb| (entry.id, verb))
         }).collect();
@@ -273,7 +289,16 @@ fn fill(gn: u64, folder: &[u8], children: &[Pidl], flags: u32, owner: HWND, site
             t.elapsed().as_secs_f64() * 1000.0,
             site.is_some()
         ));
-        CURRENT.with(|c| *c.borrow_mut() = Some(Rc::new(Current { gn, cm, menu, site, clipboard })));
+        let t = Instant::now();
+        let parent = (folder.len() > 2).then_some(folder.as_ptr() as *const ITEMIDLIST);
+        let compress = Some(&apidl).filter(|apidl| !apidl.is_empty())
+            .and_then(|apidl| SHCreateShellItemArray(parent, &sf, Some(apidl)).ok())
+            .filter(compress::takes);
+        if let Some(row) = compress.as_ref().and_then(|_| compress::row()) {
+            entries = model::with_compress(entries, row);
+        }
+        log::line(&format!("worker: compress to: {} in {:.1} ms", compress.is_some(), t.elapsed().as_secs_f64() * 1000.0));
+        CURRENT.with(|c| *c.borrow_mut() = Some(Rc::new(Current { gn, cm, menu, site, clipboard, compress })));
         Ok(entries)
     }
 }

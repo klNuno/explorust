@@ -94,7 +94,9 @@ fn text_box(hwnd: HWND, search: bool, at: POINT) {
             f.edit_search();
         }
         let edit = if search { &f.search } else { f.address.as_ref()? };
-        Some((f.s, !edit.selected_text().is_empty()))
+        let selected = !edit.selected_text().is_empty();
+        f.text_menu = true;
+        Some((f.s, selected))
     }) else { return };
     const KEYS: [VIRTUAL_KEY; 4] = [VK_X, VK_C, VK_V, VK_A];
     let enabled = [selected, selected, menus::clipboard_text(hwnd).is_some(), true];
@@ -106,8 +108,21 @@ fn text_box(hwnd: HWND, search: bool, at: POINT) {
             if enabled { CommandItem::Item(id, label, glyph) } else { CommandItem::Disabled(label, glyph) }
         })
         .collect();
-    let Some(&key) = menu::track_commands(at, &items, false).and_then(|id| KEYS.get(id as usize - 1)) else { return };
-    with(hwnd, |f| f.edit_chord(key, true, false));
+    let key = menu::track_commands(at, &items, false).and_then(|id| KEYS.get(id as usize - 1));
+    with(hwnd, |f| {
+        f.text_menu = false;
+        // SAFETY: reads the foreground window and gives the focus back to our own.
+        unsafe {
+            if GetForegroundWindow() != hwnd {
+                f.end_edit();
+                return;
+            }
+            let _ = SetFocus(Some(hwnd));
+        }
+        if let Some(&key) = key {
+            f.edit_chord(key, true, false);
+        }
+    });
 }
 
 fn history(hwnd: HWND, direction: Move, at: POINT) {

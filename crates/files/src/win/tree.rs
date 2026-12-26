@@ -181,6 +181,11 @@ fn row_at(view: HWND, mut at: POINT) -> LPARAM {
     }
 }
 
+/// Whether a tree view is the navigation pane's of one of our tabs.
+pub fn is_ours(view: HWND) -> bool {
+    TREES.with(|t| t.borrow().iter().any(|(_, v, _)| *v == view))
+}
+
 /// A middle click on a folder of a tree view at a screen point opens it in a tab behind.
 pub fn middle_click(view: HWND, at: POINT) -> bool {
     let Some(control) = TREES.with(|t| t.borrow().iter().find(|(_, v, _)| *v == view).map(|(c, _, _)| *c)) else { return false };

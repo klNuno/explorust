@@ -23,6 +23,8 @@ pub struct Entry {
     pub enabled: bool,
     pub checked: bool,
     pub radio: bool,
+    /// It can carry a mark, on or not: a menu of such rows keeps a column for it.
+    pub choice: bool,
     pub default: bool,
     /// The submenu handle (an HMENU as an integer) for `Kind::Submenu`.
     pub submenu: isize,
@@ -56,6 +58,10 @@ pub enum CommandItem {
     Icon(u32, String, (u32, u32, Vec<u8>)),
     /// A greyed command.
     Disabled(String, char),
+    /// An option, on or off.
+    Check(u32, String, bool, char),
+    /// One choice of several, the current one with a bullet.
+    Radio(u32, String, bool, char),
     Header(String),
     Separator,
     Sub(String, Vec<CommandItem>, char),
@@ -78,6 +84,12 @@ pub(crate) fn command_rows(items: &[CommandItem], submenus: &mut Vec<Vec<Entry>>
             ),
             CommandItem::Icon(id, text, bitmap) => {
                 (text, Entry { id: *id, enabled: true, bitmap: Some(bitmap.clone()), ..Default::default() })
+            }
+            CommandItem::Check(id, text, on, glyph) => {
+                (text, Entry { id: *id, enabled: true, checked: *on, choice: true, glyph: Some(*glyph), ..Default::default() })
+            }
+            CommandItem::Radio(id, text, on, glyph) => {
+                (text, Entry { id: *id, enabled: true, checked: *on, radio: true, choice: true, glyph: Some(*glyph), ..Default::default() })
             }
             CommandItem::Disabled(text, glyph) => (text, Entry { glyph: Some(*glyph), ..Default::default() }),
             CommandItem::Header(text) => (text, Entry::default()),
@@ -424,6 +436,18 @@ pub fn with_new_tab(mut entries: Vec<Entry>, langid: u16) -> Vec<Entry> {
     entries
 }
 
+/// What `Entry::submenu` holds for `Compress to`, which no handler's menu backs, and the id of its
+/// first command.
+pub const COMPRESS_MENU: isize = -1;
+pub const COMPRESS_ID: u32 = 0x8010;
+
+/// `entries` with Explorer's `Compress to` where it has it: above `Copy as path`.
+pub fn with_compress(mut entries: Vec<Entry>, row: Entry) -> Vec<Entry> {
+    let at = entries.iter().position(|e| e.verb.eq_ignore_ascii_case("copyaspath")).unwrap_or(entries.len());
+    entries.insert(at, row);
+    entries
+}
+
 /// The tooltip of a destination's pin button.
 pub fn pin_tip(pinned: bool, langid: u16) -> &'static str {
     match (pinned, langid & 0x3FF == 0x0C) {
@@ -472,15 +496,44 @@ pub struct Layout {
     pub top: Vec<(f32, f32, f32, f32)>,
     /// Per entry, (y, h).
     pub rows: Vec<(f32, f32)>,
+    pub columns: Columns,
+}
+
+/// The left edges of a menu's columns, and its smallest width, in DIPs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Columns {
+    /// The check mark or bullet. Where the icon is, it takes the icon's place.
+    pub mark: f32,
+    pub icon: f32,
+    pub text: f32,
+    pub min: f32,
+}
+
+impl Columns {
+    /// A context menu's.
+    pub const CONTEXT: Columns = Columns { mark: metrics::ICON_X, icon: metrics::ICON_X, text: metrics::TEXT_X, min: metrics::MIN_W };
+
+    /// A command bar's menu, as wide as its rows: a column for marks when a row can carry one, a
+    /// column for icons when a row has one. Measured on Explorer's.
+    pub fn command_bar(entries: &[Entry]) -> Columns {
+        let marks = entries.iter().any(|e| e.choice);
+        let icons = entries.iter().any(|e| e.glyph.is_some_and(|glyph| glyph != ' '));
+        let (icon, text) = match (marks, icons) {
+            (true, true) => (43.0, 70.0),
+            (true, false) => (13.0, 43.0),
+            (false, _) => (13.0, 38.0),
+        };
+        Columns { mark: 13.0, icon, text, min: 96.0 }
+    }
 }
 
 /// Lays out `n_top` top buttons and the entries, given each entry's measured label and shortcut
 /// widths.
-pub fn layout(n_top: usize, entries: &[Entry], widths: &[(f32, f32)]) -> Layout {
+pub fn layout(n_top: usize, entries: &[Entry], widths: &[(f32, f32)], columns: Columns) -> Layout {
     use metrics::*;
-    let mut width = MIN_W;
+    let mut width = columns.min;
     for (e, &(lw, sw)) in entries.iter().zip(widths) {
-        let mut w = TEXT_X + lw + RIGHT;
+        let mut w = columns.text + lw + RIGHT;
         if sw > 0.0 {
             w += SHORTCUT_GAP + sw;
         }
@@ -512,7 +565,7 @@ pub fn layout(n_top: usize, entries: &[Entry], widths: &[(f32, f32)]) -> Layout 
         rows.push((y, h));
         y += h;
     }
-    Layout { width, height: (y + PAD).ceil(), top, rows }
+    Layout { width, height: (y + PAD).ceil(), top, rows, columns }
 }
 
 /// What a point in the menu hits.
@@ -590,6 +643,14 @@ pub fn place(x: i32, y: i32, w: i32, h: i32, area: (i32, i32, i32, i32)) -> (i32
     (px, py)
 }
 
+/// Where a menu a button opens goes: under the point, centered on it or ending at it, inside the
+/// work area.
+pub fn place_under(x: i32, y: i32, w: i32, h: i32, centered: bool, area: (i32, i32, i32, i32)) -> (i32, i32) {
+    let (l, t, r, b) = area;
+    let left = if centered { x - w / 2 } else { x - w };
+    (left.clamp(l, (r - w).max(l)), y.clamp(t, (b - h).max(t)))
+}
+
 /// Where a submenu of size (w, h) opens beside its parent row (row rect in screen pixels).
 pub fn place_sub(row: (i32, i32, i32, i32), w: i32, h: i32, area: (i32, i32, i32, i32), overlap: i32) -> (i32, i32) {
     let (rl, rt, rr, _) = row;
@@ -609,7 +670,7 @@ mod tests {
             Entry { id: 7, label: "Desktop".into(), enabled: true, pin: Some(true), ..Default::default() },
             Entry { id: 8, label: "Task".into(), enabled: true, ..Default::default() },
         ];
-        let l = layout(0, &entries, &[(60.0, 0.0), (30.0, 0.0)]);
+        let l = layout(0, &entries, &[(60.0, 0.0), (30.0, 0.0)], Columns::CONTEXT);
         let y = |i: usize| l.rows[i].0 + l.rows[i].1 / 2.0;
         assert_eq!(hit(&l, &entries, l.width - 20.0, y(0)), Some(Hit::Pin(0)));
         assert_eq!(hit(&l, &entries, l.width - 60.0, y(0)), Some(Hit::Row(0)));
@@ -716,7 +777,7 @@ mod tests {
     #[test]
     fn layout_and_hits() {
         let entries = vec![cmd(1, "Open", "open"), sep(), cmd(2, "Properties", "properties")];
-        let l = layout(2, &entries, &[(40.0, 0.0), (0.0, 0.0), (70.0, 40.0)]);
+        let l = layout(2, &entries, &[(40.0, 0.0), (0.0, 0.0), (70.0, 40.0)], Columns::CONTEXT);
         assert_eq!(l.width, metrics::MIN_W);
         assert_eq!(l.top.len(), 2);
         let (y0, h0) = l.rows[0];
@@ -725,7 +786,7 @@ mod tests {
         assert_eq!(hit(&l, &entries, 100.0, y1 + h1 / 2.0), None);
         let (bx, by, _, _) = l.top[1];
         assert_eq!(hit(&l, &entries, bx + 1.0, by + 1.0), Some(Hit::Top(1)));
-        let wide = layout(0, &entries, &[(600.0, 0.0), (0.0, 0.0), (70.0, 200.0)]);
+        let wide = layout(0, &entries, &[(600.0, 0.0), (0.0, 0.0), (70.0, 200.0)], Columns::CONTEXT);
         assert_eq!(wide.width, metrics::MAX_W);
     }
 
@@ -769,5 +830,35 @@ mod tests {
         let labels: Vec<&str> = l.iter().map(|e| e.label.as_str()).collect();
         assert_eq!(labels, ["Open", "", "Properties", "", "Show more options"]);
         assert!(r.get("bg:files").is_none());
+    }
+
+    #[test]
+    fn a_command_bar_menu_has_only_the_columns_its_rows_use() {
+        let rows = |items: &[CommandItem]| command_rows(items, &mut Vec::new());
+        let name = || String::from("Name");
+        let sort = rows(&[CommandItem::Radio(1, name(), true, ' '), CommandItem::Sub(name(), vec![], ' ')]);
+        let view = rows(&[CommandItem::Radio(1, name(), false, 'x'), CommandItem::Check(2, name(), true, 'y')]);
+        let more = rows(&[CommandItem::Item(1, name(), 'x')]);
+        let [sort, view, more] = [sort, view, more].map(|rows| Columns::command_bar(&rows));
+        assert!(sort.text > sort.mark && sort.text < view.text);
+        assert!(view.mark < view.icon && view.icon < view.text);
+        assert!(more.text < sort.text);
+    }
+
+    #[test]
+    fn a_button_s_menu_stays_in_the_work_area() {
+        let area = (0, 0, 1000, 700);
+        assert_eq!(place_under(500, 100, 200, 300, true, area), (400, 100));
+        assert_eq!(place_under(500, 100, 200, 300, false, area), (300, 100));
+        assert_eq!(place_under(50, 600, 200, 300, true, area), (0, 400));
+    }
+
+    #[test]
+    fn compress_to_stands_above_copy_as_path() {
+        let entry = |verb: &str| Entry { verb: verb.into(), ..Default::default() };
+        let row = Entry { submenu: COMPRESS_MENU, ..Default::default() };
+        let place = |entries: Vec<Entry>| with_compress(entries, row.clone()).iter().position(|e| e.submenu == COMPRESS_MENU);
+        assert_eq!(place(vec![entry("open"), entry("copyaspath"), entry("properties")]), Some(1));
+        assert_eq!(place(vec![entry("open")]), Some(1));
     }
 }

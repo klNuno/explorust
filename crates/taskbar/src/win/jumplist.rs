@@ -171,8 +171,7 @@ fn destination(link: &IShellLinkW, px: i32) -> Option<Item> {
     }
 }
 
-/// A shortcut an app put in its list. None for a separator, and for a link that leads nowhere (a
-/// packaged app's task).
+/// A shortcut an app put in its list. None for a separator, which leads nowhere.
 fn from_link(link: &IShellLinkW, px: i32) -> Option<Item> {
     let mut buf = [0u16; 1024];
     // SAFETY: reads of a live link into local buffers.
@@ -184,7 +183,12 @@ fn from_link(link: &IShellLinkW, px: i32) -> Option<Item> {
         if args.is_empty() && title.is_none() && let Some(item) = destination(link, px) {
             return Some(Item { object: link.cast().ok(), ..item });
         }
-        let path = text(link.GetPath(&mut buf, std::ptr::null_mut(), 0), &buf)?;
+        let Some(path) = text(link.GetPath(&mut buf, std::ptr::null_mut(), 0), &buf) else {
+            // A packaged app's task leads to the app, not to a file.
+            let app = destination(link, px)?;
+            let label = title.map(resolved).or_else(|| text(link.GetDescription(&mut buf), &buf)).unwrap_or(app.label);
+            return Some(Item { label, target: Target { args, ..app.target }, object: link.cast().ok(), icon: app.icon });
+        };
         let label = title.map(resolved).or_else(|| text(link.GetDescription(&mut buf), &buf)).unwrap_or_else(|| {
             path.rsplit('\\').next().unwrap_or(&path).to_string()
         });

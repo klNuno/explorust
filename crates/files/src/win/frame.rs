@@ -14,11 +14,12 @@ use crate::win::chrome::{self, TabView};
 use crate::win::details::Pane;
 use crate::win::gfx::{Canvas, Shared};
 use crate::completions::Completions;
+use crate::contextual::Extra;
 use crate::restyle::Restyle;
 use crate::win::shell::{self, Pidl};
 use crate::win::tab::{self, Tab};
 use crate::win::input::{self, BrowserInput};
-use crate::win::{address, breadcrumb, clipboard, drops, log, menus, operations, search, share, shellwindows, tree};
+use crate::win::{address, breadcrumb, clipboard, drops, folder_options, log, menus, operations, search, share, shellwindows, tree};
 use render::style::{self, Native, Part, WindowStyle};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -46,9 +47,12 @@ use windows_core::Interface;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_core::{PCWSTR, w};
 
+mod command_menus;
 mod context_menus;
+mod extras;
 mod dragged;
 mod full_screen;
+mod tips;
 mod panes;
 
 pub use dragged::{drag_held, drag_left, dragged_over, folder_at};
@@ -64,6 +68,8 @@ const MSG_HISTORY: u32 = 0x8000 + 0x12D;
 const MSG_RESTYLE: u32 = 0x8000 + 0x131;
 /// A new tab's folder resolved off this window's STA waits in its frame's `new_tabs`.
 const MSG_NEW_TAB: u32 = 0x8000 + 0x132;
+/// A command bar menu to open (`Frame::asked`).
+const MSG_COMMAND_MENU: u32 = 0x8000 + 0x133;
 /// `WM_POPUPSYSTEMMENU`: the taskbar asks a window for its menu (lParam: a screen point).
 const MSG_SYSTEM_MENU: u32 = 0x0313;
 /// How far a second window on the same folder sits from the first, in DIPs.
@@ -94,6 +100,7 @@ fn resolve_new_tab(hwnd: HWND, folder: crate::start_folder::StartFolder, queue: 
 const TIMER_SEARCH: usize = 2;
 const TIMER_CLIPBOARD_NOTICE: usize = 3;
 const TIMER_ADDRESS_SCROLL: usize = 4;
+const TIMER_TIP: usize = 5;
 const SEARCH_DELAY_MS: u32 = 125;
 const ADDRESS_SCROLL_INTERVAL_MS: u32 = 30;
 
@@ -120,10 +127,22 @@ pub struct Frame {
     addresses: address::Addresses,
     search: LineEdit,
     search_focus: bool,
+    /// The right-click menu of the text box being edited is open.
+    text_menu: bool,
+    /// The command bar's menu to open next.
+    asked: Option<Cmd>,
+    /// The buttons that come with the folder and the selection, what they were made for, and
+    /// where they are.
+    extras: Vec<Extra>,
+    extras_for: Option<extras::Made>,
+    extra_spans: Vec<L::HitSpan>,
+    selection_changes: usize,
     search_timer: bool,
     search_worker: Option<search::Worker>,
     operations: Option<operations::Worker>,
     clipboard_notice: Option<menu::TrackingTip>,
+    /// The tooltip of the hovered control.
+    tip: Option<menu::TrackingTip>,
     sharing: Option<share::Registration>,
     share_available: bool,
     details: Option<Pane>,
@@ -380,10 +399,17 @@ pub fn create(place: &Pidl, x: i32, y: i32, reload_folder: Arc<Mutex<Option<Stri
             addresses: address::Addresses::new(),
             search: LineEdit::default(),
             search_focus: false,
+            text_menu: false,
+            asked: None,
+            extras: Vec::new(),
+            extras_for: None,
+            extra_spans: Vec::new(),
+            selection_changes: 0,
             search_timer: false,
             search_worker: None,
             operations: None,
             clipboard_notice: None,
+            tip: None,
             sharing: None,
             share_available: share::available(),
             details: None,
@@ -462,6 +488,7 @@ pub fn prepare(hwnd: HWND) -> Preparation {
             f.view_created(browser);
         }
         f.parked = false;
+        f.restore_right_pane();
         f.window_active = true;
         f.draw();
         Preparation::Ready
@@ -474,6 +501,8 @@ pub fn show(hwnd: HWND, place: &Pidl) {
     // a taskbar request posted as it appears reaches the Files message loop.
     let cookie = shellwindows::register(hwnd, place);
     unsafe {
+        // The focus rectangle waits for the keyboard, unless the keyboard opened the window.
+        SendMessageW(hwnd, WM_CHANGEUISTATE, Some(WPARAM(UIS_INITIALIZE as usize)), Some(LPARAM(0)));
         let _ = ShowWindow(hwnd, SW_SHOWNA);
         let _ = RedrawWindow(Some(hwnd), None, None, RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW | RDW_ALLCHILDREN);
         let _ = DwmFlush();
@@ -541,8 +570,9 @@ pub fn middle_click(msg: &MSG) -> bool {
     }
     unsafe {
         let class = class_of(msg.hwnd);
-        if class == "SysTreeView32" && msg.message == WM_MBUTTONUP {
-            return tree::middle_click(msg.hwnd, msg.pt);
+        if class == "SysTreeView32" {
+            // The press alone would already select the folder and take the current tab there.
+            return if msg.message == WM_MBUTTONUP { tree::middle_click(msg.hwnd, msg.pt) } else { tree::is_ours(msg.hwnd) };
         }
         if class != "DirectUIHWND" {
             return false;
@@ -832,6 +862,7 @@ impl Frame {
         if self.parked {
             return;
         }
+        self.refresh_extras();
         let k = self.scale();
         let w = client(self.hwnd).right as f32 / k;
         let full_screen = self.full_screen.is_some();
@@ -846,6 +877,7 @@ impl Frame {
         let (applied, plan) = style::settled(self.hwnd, Part::Files);
         let roles = render::style::roles::Roles::of(&plan);
         self.canvas.set_roles(roles);
+        let extra_spans = chrome::extra_spans(&self.canvas, w, self.s, &self.extras);
         let view = chrome::View {
             w,
             bottom: L::chrome_bottom(k),
@@ -871,18 +903,21 @@ impl Frame {
             create,
             ready,
             details: self.details.is_some(),
+            extras: &extra_spans,
             window_active: self.window_active,
             maximized: unsafe { IsZoomed(self.hwnd) }.as_bool(),
             s: self.s,
         };
         self.canvas.begin();
         // The canvas lies over the items: in full screen it stays, transparent.
-        let spans = if full_screen { Vec::new() } else { chrome::draw(&self.canvas, &view) };
+        let mut spans = if full_screen { Vec::new() } else { chrome::draw(&self.canvas, &view) };
         if let Err(e) = self.canvas.end() {
             log::line(&format!("draw failed: {e}"));
         }
         let stops = if full_screen { Vec::new() } else { view.stops() };
+        spans.extend_from_slice(&extra_spans);
         self.spans = spans;
+        self.extra_spans = extra_spans;
         self.stops = stops;
         if let Some(pane) = self.details.as_mut() {
             let detail_item = match selected {
@@ -937,6 +972,7 @@ impl Frame {
         if self.hover != h {
             self.hover = h;
             self.draw();
+            self.tip_pointer_moved();
         }
     }
 
@@ -1263,50 +1299,15 @@ impl Frame {
                 self.new_item(below(L::label_bounds(w, cmd, x, l, r).1), false);
                 return;
             }
-            Cmd::Sort => {
-                if let Some(v) = &fv {
-                    let (cmd, _, x, _, _, l, r) = L::CMD_LABELLED[1];
-                    menus::sort(self.hwnd, v, self.s, below(L::label_bounds(w, cmd, x, l, r).1))
-                } else {
-                    Ok(())
+            // Their menus open once the frame is free.
+            Cmd::Sort | Cmd::View | Cmd::More | Cmd::Extra(_) => {
+                self.asked = Some(c);
+                unsafe {
+                    let _ = PostMessageW(Some(self.hwnd), MSG_COMMAND_MENU, WPARAM(0), LPARAM(0));
                 }
+                return;
             }
-            Cmd::View => {
-                if let Some(v) = &fv {
-                    let (cmd, _, x, _, _, l, r) = L::CMD_LABELLED[2];
-                    match menus::view(self.hwnd, v, self.s, below(L::label_bounds(w, cmd, x, l, r).1), self.panes, self.details.is_some()) {
-                        Ok(menus::ViewAction::NavigationPane) => self.toggle_navigation_pane(),
-                        Ok(menus::ViewAction::DetailsPane) => self.toggle_details(),
-                        Ok(menus::ViewAction::PreviewPane) => self.toggle_preview(),
-                        Ok(menus::ViewAction::None) => Ok(()),
-                        Err(error) => Err(error),
-                    }
-                } else {
-                    Ok(())
-                }
-            }
-            Cmd::More => {
-                if let (Some(v), Some(s)) = (&fv, &sv) {
-                    match menus::more(self.hwnd, v, self.s, below(L::command_more_x(w) - 17.0)) {
-                        Ok(true) => {
-                            let items = if shell::has_selection(v) {
-                                shell::selection(s).unwrap_or_default()
-                            } else {
-                                t.history.current().cloned().into_iter().collect()
-                            };
-                            if !items.is_empty() {
-                                self.submit_operation(t.id, operations::Action::Properties(items));
-                            }
-                            Ok(())
-                        }
-                        Ok(false) => Ok(()),
-                        Err(error) => Err(error),
-                    }
-                } else {
-                    Ok(())
-                }
-            }
-            Cmd::Details => self.toggle_details(),
+            Cmd::Details => self.choose_details(),
         };
         log::line(&format!("command {c:?}: {r:?}"));
     }
@@ -1452,8 +1453,8 @@ impl Frame {
                 self.reveal_in_tree();
                 return Accelerator::Handled;
             }
-            Shortcut::PreviewPane => self.toggle_preview(),
-            Shortcut::DetailsPane => self.toggle_details(),
+            Shortcut::PreviewPane => self.choose_preview(),
+            Shortcut::DetailsPane => self.choose_details(),
         };
         log::line(&format!("{chord:?}: {pane:?}"));
         self.draw();
@@ -2037,6 +2038,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let (x, y) = point(lp);
                 with(hwnd, |f| {
                     let h = f.hit(x, y);
+                    f.hide_tip();
                     f.crumb_menu = None;
                     f.focus = None;
                     if h == Hit::Address && f.address.is_some() {
@@ -2146,6 +2148,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             WM_KILLFOCUS => {
                 with(hwnd, |f| {
                     let stop = f.focus.take().is_some();
+                    // Its own menu only borrows the focus of a text box.
+                    if f.text_menu {
+                        return;
+                    }
                     if stop || f.address.is_some() || f.search_focus {
                         f.end_edit();
                     }
@@ -2251,10 +2257,27 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             tab::MSG_SELECTION => {
                 with(hwnd, |f| {
                     if f.tab().is_some_and(|t| t.browser().id == wp.0) {
+                        f.selection_changes += 1;
                         f.draw();
                     }
                 });
                 LRESULT(0)
+            }
+            MSG_COMMAND_MENU => {
+                if let Some(Some(command)) = with(hwnd, |f| f.asked.take()) {
+                    command_menus::show(hwnd, command);
+                }
+                LRESULT(0)
+            }
+            // The folder options changed: the views are not told by themselves.
+            WM_SETTINGCHANGE if folder_options::is_change(lp) => {
+                let views = with(hwnd, |f| f.tabs.iter().filter_map(Tab::shell_view).collect::<Vec<_>>()).unwrap_or_default();
+                for view in views {
+                    if let Ok(window) = view.GetWindow() {
+                        SendMessageW(window, WM_SETTINGCHANGE, Some(wp), Some(lp));
+                    }
+                }
+                DefWindowProcW(hwnd, msg, wp, lp)
             }
             WM_CLIPBOARDUPDATE => {
                 with(hwnd, |f| f.draw());
@@ -2287,6 +2310,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 if let Some(slot) = find(hwnd) && slot.with(hwnd, Frame::breadcrumb_results).is_none() {
                     slot.crumb_wake.set(true);
                 }
+                LRESULT(0)
+            }
+            WM_TIMER if wp.0 == TIMER_TIP => {
+                with(hwnd, Frame::show_tip);
                 LRESULT(0)
             }
             WM_TIMER if wp.0 == TIMER_CLIPBOARD_NOTICE => {

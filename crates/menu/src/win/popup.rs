@@ -60,7 +60,16 @@ pub enum Src {
 pub struct Commands {
     root: Vec<Entry>,
     submenus: Vec<Vec<Entry>>,
-    centered: bool,
+    side: Side,
+}
+
+/// Where a command menu opens from its point.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    /// Above it, starting there or centered on it: the taskbar's.
+    Above { centered: bool },
+    /// Below it, centered on it or ending there: a command bar's.
+    Below { centered: bool },
 }
 
 struct Win {
@@ -281,16 +290,25 @@ impl Ui {
             self.tracking.push(false);
         }
         let widths = self.fonts.measure(&entries);
-        let layout = model::layout(top.len(), &entries, &widths);
+        let columns = match &self.src {
+            Some(Src::Commands(commands)) if matches!(commands.side, Side::Below { .. }) => model::Columns::command_bar(&entries),
+            _ => model::Columns::CONTEXT,
+        };
+        let layout = model::layout(top.len(), &entries, &widths, columns);
         let (w, h) = (self.px(layout.width), self.px(layout.height));
         let area = work_area(at.left, at.top);
         let (x, y) = if sub {
             let (x, y) = model::place_sub((at.left, at.top, at.right, at.bottom), w, h, area, self.px(4.0));
             (x, y - self.px(model::metrics::PAD))
         } else if let Some(Src::Commands(commands)) = &self.src {
-            let x = at.left - if commands.centered { w / 2 } else { 0 };
-            let y = at.top - h;
-            (x.clamp(area.0, (area.2 - w).max(area.0)), y.clamp(area.1, (area.3 - h).max(area.1)))
+            match commands.side {
+                Side::Below { centered } => model::place_under(at.left, at.top, w, h, centered, area),
+                Side::Above { centered } => {
+                    let x = at.left - if centered { w / 2 } else { 0 };
+                    let y = at.top - h;
+                    (x.clamp(area.0, (area.2 - w).max(area.0)), y.clamp(area.1, (area.3 - h).max(area.1)))
+                }
+            }
         } else {
             model::place(at.left, at.top, w, h, area)
         };
@@ -484,7 +502,7 @@ impl Ui {
             _ => None,
         };
         let widths = self.fonts.measure(&list);
-        let layout = model::layout(top.len(), &list, &widths);
+        let layout = model::layout(top.len(), &list, &widths, model::Columns::CONTEXT);
         let (w, h) = (self.px(layout.width), self.px(layout.height));
         let area = work_area(self.at.x, self.at.y);
         let (x, y) = model::place(self.at.x, self.at.y, w, h, area);
@@ -900,13 +918,22 @@ fn drain_late() {
 
 /// Opens a menu above a screen position. Returns the chosen command id.
 pub fn track_commands(at: POINT, items: &[CommandItem], centered: bool) -> Option<u32> {
+    track(at, items, Side::Above { centered })
+}
+
+/// Opens a command bar button's menu: below `at`, centered on it or ending there.
+pub fn track_command_bar(at: POINT, items: &[CommandItem], centered: bool) -> Option<u32> {
+    track(at, items, Side::Below { centered })
+}
+
+fn track(at: POINT, items: &[CommandItem], side: Side) -> Option<u32> {
     if items.is_empty() {
         let _ = take_keyboard();
         return None;
     }
     let mut submenus = Vec::new();
     let root = model::command_rows(items, &mut submenus);
-    let src = Src::Commands(Rc::new(Commands { root, submenus, centered }));
+    let src = Src::Commands(Rc::new(Commands { root, submenus, side }));
     let req = Request {
         src, at, t0: Instant::now(), key: String::new(), items: false, more: "", fill: None,
     };

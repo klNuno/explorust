@@ -20,7 +20,9 @@ pub use model::CommandItem;
 mod win;
 
 #[cfg(target_os = "windows")]
-pub use win::{OwnerRoute, TrackingTip, hook, hook_for_owner, new_item, prewarm, show, show_for_owner, track_commands, track_commands_from_keyboard};
+pub use win::{
+    OwnerRoute, TrackingTip, compress, hook, hook_for_owner, invoke, new_item, prewarm, show, show_for_owner, track_command_bar, track_commands, track_commands_from_keyboard, verb, zip_title,
+};
 
 /// The verbs the window that shows the menu may answer itself, before any handler runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

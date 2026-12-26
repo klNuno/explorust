@@ -25,6 +25,8 @@ mod chrome_look;
 mod command_line;
 #[cfg(any(test, target_os = "windows"))]
 mod completions;
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+mod contextual;
 #[cfg(any(test, target_os = "windows"))]
 mod cut;
 #[cfg(any(test, target_os = "windows"))]

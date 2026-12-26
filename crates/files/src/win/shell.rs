@@ -4,6 +4,7 @@
 
 use std::{collections::HashSet, ffi::c_void};
 use std::sync::{Arc, Mutex};
+use crate::panes::Right;
 use crate::start_folder::StartFolder;
 use windows::Win32::Foundation::{E_ABORT, E_INVALIDARG, HWND, LPARAM, POINTL};
 use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
@@ -11,8 +12,8 @@ use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTask
 use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Ole::{DROPEFFECT_COPY, DROPEFFECT_MOVE, DROPEFFECT_NONE, IDropTarget};
-use windows::Win32::System::Registry::{HKEY_CURRENT_USER, REG_DWORD, RRF_RT_REG_DWORD, RegGetValueW};
-use windows::Win32::System::SystemServices::{MK_CONTROL, MK_SHIFT, SFGAO_BROWSABLE, SFGAO_FOLDER, SFGAO_LINK};
+use windows::Win32::System::Registry::{HKEY_CURRENT_USER, REG_BINARY, REG_DWORD, RRF_RT_REG_BINARY, RRF_RT_REG_DWORD, RegGetValueW};
+use windows::Win32::System::SystemServices::{MK_CONTROL, MK_SHIFT, SFGAO_BROWSABLE, SFGAO_FOLDER, SFGAO_LINK, SFGAO_STREAM};
 use windows::Win32::UI::Controls::SetWindowTheme;
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::*;
@@ -194,6 +195,31 @@ pub fn this_pc() -> Option<Pidl> {
     Pidl::parse("shell:MyComputerFolder")
 }
 
+pub fn is_recycle_bin(folder: Option<&Pidl>) -> bool {
+    thread_local! {
+        static BIN: Option<Pidl> = Pidl::parse("shell:RecycleBinFolder");
+    }
+    folder.is_some() && BIN.with(|bin| bin.as_ref() == folder)
+}
+
+/// The names of the selected files, a folder's empty. None past `most`.
+pub fn selected_names(view: &IShellView, most: usize) -> Option<Vec<String>> {
+    let Ok(items) = (unsafe { view.GetItemObject::<IShellItemArray>(SVGIO_SELECTION) }) else { return Some(Vec::new()) };
+    unsafe {
+        let count = items.GetCount().ok()?;
+        if count as usize > most {
+            return None;
+        }
+        (0..count).map(|i| {
+            let item = items.GetItemAt(i).ok()?;
+            // An archive is a file and a folder at once: only its file side counts.
+            let kind = item.GetAttributes(SFGAO_FOLDER | SFGAO_STREAM).unwrap_or(SFGAO_FOLDER);
+            let folder = kind.contains(SFGAO_FOLDER) && !kind.contains(SFGAO_STREAM);
+            Some(if folder { String::new() } else { name(&item, SIGDN_PARENTRELATIVEPARSING) })
+        }).collect()
+    }
+}
+
 /// `HKCU\...\Explorer\Advanced\LaunchTo`, Folder Options' "Open File Explorer to".
 fn launch_to() -> Option<u32> {
     let mut value = 0u32;
@@ -238,6 +264,28 @@ pub fn set_navigation_pane_visible(visible: bool) {
     unsafe {
         let _ = SHSetValueW(HKEY_CURRENT_USER, FILES_SETTINGS, NAVIGATION_PANE, REG_DWORD.0,
             Some((&value as *const u32).cast()), size_of::<u32>() as u32);
+    }
+}
+
+const RIGHT_PANE_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Modules\\GlobalSettings\\DetailsContainer");
+const RIGHT_PANE: PCWSTR = w!("DetailsContainer");
+
+/// The pane File Explorer keeps on the right of the items, ours and Windows' own alike.
+pub fn right_pane() -> Right {
+    let mut value = [0u8; 8];
+    let mut size = value.len() as u32;
+    let read = unsafe {
+        RegGetValueW(HKEY_CURRENT_USER, RIGHT_PANE_KEY, RIGHT_PANE, RRF_RT_REG_BINARY, None,
+            Some(value.as_mut_ptr().cast()), Some(&mut size))
+    };
+    if read.is_ok() { Right::from_bytes(&value[..size as usize]) } else { Right::None }
+}
+
+pub fn set_right_pane(right: Right) {
+    let value = right.bytes();
+    unsafe {
+        let _ = SHSetValueW(HKEY_CURRENT_USER, RIGHT_PANE_KEY, RIGHT_PANE, REG_BINARY.0,
+            Some(value.as_ptr().cast()), value.len() as u32);
     }
 }
 

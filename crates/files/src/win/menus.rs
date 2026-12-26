@@ -1,10 +1,7 @@
-//! The command bar's drop-down menus (sort, view, see more), Win32 popup menus in the dark theme
-//! the process asked for, and the clipboard text the edit boxes paste.
+//! What the command bar's menus read and change in the view, the Win32 popup of the breadcrumb in
+//! the dark theme the process asked for, and the clipboard text the edit boxes paste.
 
-use crate::panes::Panes;
-use crate::text::Strings;
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND, POINT};
-use windows::Win32::Storage::EnhancedStorage::{PKEY_DateModified, PKEY_ItemNameDisplay, PKEY_ItemTypeText, PKEY_Size};
 use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData};
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::UI::Shell::*;
@@ -39,29 +36,6 @@ fn track(menu: HMENU, owner: HWND, at: POINT) -> u32 {
     unsafe { TrackPopupMenuEx(menu, (TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN).0, at.x, at.y, owner, None) }.0 as u32
 }
 
-pub fn sort(hwnd: HWND, v: &IFolderView2, s: &Strings, at: POINT) -> windows_core::Result<()> {
-    let keys = [PKEY_ItemNameDisplay, PKEY_DateModified, PKEY_ItemTypeText, PKEY_Size];
-    let mut cur = [SORTCOLUMN::default()];
-    let _ = unsafe { v.GetSortColumns(&mut cur) };
-    let mut cur = cur[0];
-    if !keys.contains(&cur.propkey) {
-        cur = SORTCOLUMN { propkey: keys[0], direction: SORT_ASCENDING };
-    }
-    let mut items: Vec<(u32, &str, bool)> =
-        keys.iter().enumerate().map(|(i, k)| (i as u32 + 1, s.sort_by[i], cur.propkey == *k)).collect();
-    items.push((0, "", false));
-    items.push((10, s.ascending, cur.direction == SORT_ASCENDING));
-    items.push((11, s.descending, cur.direction == SORT_DESCENDING));
-    let pick = popup(hwnd, &items, at);
-    let col = match pick {
-        1..=4 => SORTCOLUMN { propkey: keys[pick as usize - 1], direction: cur.direction },
-        10 => SORTCOLUMN { direction: SORT_ASCENDING, ..cur },
-        11 => SORTCOLUMN { direction: SORT_DESCENDING, ..cur },
-        _ => return Ok(()),
-    };
-    unsafe { v.SetSortColumns(&[col]) }
-}
-
 const VIEWS: [(FOLDERVIEWMODE, i32); 8] = [
     (FVM_ICON, 256),
     (FVM_ICON, 96),
@@ -73,69 +47,34 @@ const VIEWS: [(FOLDERVIEWMODE, i32); 8] = [
     (FVM_CONTENT, 32),
 ];
 
-pub enum ViewAction {
-    None,
-    NavigationPane,
-    DetailsPane,
-    PreviewPane,
-}
+/// The glyphs of `Strings::views`, in the same order.
+pub const VIEW_GLYPHS: [char; 8] =
+    ['\u{E91B}', '\u{E8B9}', '\u{E740}', '\u{F0E2}', '\u{EA37}', '\u{E8FD}', '\u{ECA5}', '\u{E8EF}'];
 
-pub fn view(hwnd: HWND, v: &IFolderView2, s: &Strings, at: POINT, panes: Panes, details: bool) -> windows_core::Result<ViewAction> {
+/// The view on screen, as an index of `Strings::views`.
+pub fn current_view(v: &IFolderView2) -> Option<usize> {
     let (mut mode, mut size) = (FVM_AUTO, 0);
-    let _ = unsafe { v.GetViewModeAndIconSize(&mut mode, &mut size) };
-    let current = VIEWS.iter().position(|&(m, sz)| m == mode && (m != FVM_ICON || sz == size));
-    let items: Vec<(u32, &str, bool)> =
-        (0..VIEWS.len()).map(|i| (i as u32 + 1, s.views[i], current == Some(i))).collect();
-    const NAVIGATION: u32 = 20;
-    const DETAILS: u32 = 21;
-    const PREVIEW: u32 = 22;
-    let pick = unsafe {
-        let menu = CreatePopupMenu()?;
-        append_items(menu, &items);
-        if let Ok(show) = CreatePopupMenu() {
-            append_items(show, &[
-                (NAVIGATION, s.navigation_pane, panes.navigation),
-                (DETAILS, s.details_pane, details),
-                (PREVIEW, s.preview_pane, panes.preview),
-            ]);
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            let label = shelldata::wide(s.show);
-            if AppendMenuW(menu, MF_POPUP, show.0 as usize, PCWSTR(label.as_ptr())).is_err() {
-                let _ = DestroyMenu(show);
-            }
-        }
-        let pick = track(menu, hwnd, at);
-        let _ = DestroyMenu(menu);
-        pick
-    };
-    match pick {
-        NAVIGATION => Ok(ViewAction::NavigationPane),
-        DETAILS => Ok(ViewAction::DetailsPane),
-        PREVIEW => Ok(ViewAction::PreviewPane),
-        _ => {
-            if let Some(&(mode, size)) = (pick as usize).checked_sub(1).and_then(|i| VIEWS.get(i)) {
-                unsafe { v.SetViewModeAndIconSize(mode, size)? };
-            }
-            Ok(ViewAction::None)
-        }
-    }
+    unsafe { v.GetViewModeAndIconSize(&mut mode, &mut size) }.ok()?;
+    VIEWS.iter().position(|&(m, sz)| m == mode && (m != FVM_ICON || sz == size))
 }
 
-/// See more: select all, select none, properties.
-pub fn more(hwnd: HWND, v: &IFolderView2, s: &Strings, at: POINT) -> windows_core::Result<bool> {
-    let items = [(1, s.select_all, false), (2, s.select_none, false), (0, "", false), (3, s.properties, false)];
-    match popup(hwnd, &items, at) {
-        pick @ (1 | 2) => unsafe {
-            let n = v.ItemCount(SVGIO_ALLVIEW)?;
-            let flag = if pick == 1 { SVSI_SELECT } else { SVSI_DESELECT };
-            for i in 0..n {
+pub fn set_view(v: &IFolderView2, index: usize) -> windows_core::Result<()> {
+    let Some(&(mode, size)) = VIEWS.get(index) else { return Ok(()) };
+    unsafe { v.SetViewModeAndIconSize(mode, size) }
+}
+
+/// Selects the items `wanted` keeps, told whether each was selected.
+pub fn select(v: &IFolderView2, wanted: impl Fn(bool) -> bool) -> windows_core::Result<()> {
+    unsafe {
+        for i in 0..v.ItemCount(SVGIO_ALLVIEW)? {
+            let was = v.GetSelectionState(v.Item(i)?).is_ok_and(|state| state & SVSI_SELECT.0 as u32 != 0);
+            if wanted(was) != was {
+                let flag = if was { SVSI_DESELECT } else { SVSI_SELECT };
                 v.SelectItem(i, flag.0 as u32)?;
             }
-        },
-        3 => return Ok(true),
-        _ => {}
+        }
     }
-    Ok(false)
+    Ok(())
 }
 
 const CF_UNICODETEXT: u32 = 13;

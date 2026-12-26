@@ -5,8 +5,10 @@ mod address;
 mod breadcrumb;
 mod chrome;
 mod clipboard;
+mod columns;
 mod details;
 mod drops;
+mod folder_options;
 mod frame;
 mod gfx;
 mod inbox;
@@ -23,6 +25,7 @@ mod shellwindows;
 mod tab;
 mod tree;
 mod typed_paths;
+mod verbs;
 mod view_state;
 mod views;
 

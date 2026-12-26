@@ -1,6 +1,7 @@
 //! Windows side: the HMENU reader, the classic menu, the Windows 11 popup and the view hook.
 
 mod classic;
+mod compress;
 mod log;
 mod new_item;
 mod paint;
@@ -526,8 +527,11 @@ fn on_context(defview: HWND, view: &IShellView, lp: LPARAM, t0: Instant, clipboa
     }
 }
 
+pub use classic::invoke;
+pub use compress::{run as compress, zip_title};
 pub use popup::prewarm;
-pub use popup::{track_commands, track_commands_from_keyboard};
+pub use read::verb;
+pub use popup::{track_command_bar, track_commands, track_commands_from_keyboard};
 
 /// True when a WM_CONTEXTMENU came from the view itself (its list or item area), not from a
 /// child with its own menu such as the details view's column header.

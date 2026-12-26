@@ -1,10 +1,10 @@
 //! The panes around the items: navigation and preview are the browser's own, details is ours.
 
 use super::*;
-use crate::panes::Panes;
+use crate::panes::{Panes, Right};
 
 impl Frame {
-    pub(super) fn toggle_details(&mut self) -> windows_core::Result<()> {
+    fn toggle_details(&mut self) -> windows_core::Result<()> {
         if let Some(pane) = self.details.as_ref() {
             self.canvas.remove_layer(&pane.canvas)?;
             self.details = None;
@@ -21,7 +21,41 @@ impl Frame {
         Ok(())
     }
 
-    pub(super) fn toggle_preview(&mut self) -> windows_core::Result<()> {
+    pub(super) fn right_pane(&self) -> Right {
+        match (self.details.is_some(), self.panes.preview) {
+            (true, _) => Right::Details,
+            (_, true) => Right::Preview,
+            _ => Right::None,
+        }
+    }
+
+    /// Shows or hides the details pane, in this window and the next ones.
+    pub(super) fn choose_details(&mut self) -> windows_core::Result<()> {
+        self.toggle_details().map(|()| shell::set_right_pane(self.right_pane()))
+    }
+
+    /// Shows or hides the preview pane, in this window and the next ones.
+    pub(super) fn choose_preview(&mut self) -> windows_core::Result<()> {
+        self.toggle_preview().map(|()| shell::set_right_pane(self.right_pane()))
+    }
+
+    /// Opens the window with the pane the last one was left with. A window prepared ahead may
+    /// have been built before that choice.
+    pub(super) fn restore_right_pane(&mut self) {
+        let (now, wanted) = (self.right_pane(), shell::right_pane());
+        let done = match wanted {
+            _ if wanted == now => Ok(()),
+            Right::Details => self.toggle_details(),
+            Right::Preview => self.toggle_preview(),
+            Right::None if now == Right::Details => self.toggle_details(),
+            Right::None => self.toggle_preview(),
+        };
+        if let Err(error) = done {
+            log::line(&format!("right pane {wanted:?}: {error}"));
+        }
+    }
+
+    fn toggle_preview(&mut self) -> windows_core::Result<()> {
         if self.details.is_some() {
             self.toggle_details()?;
         }

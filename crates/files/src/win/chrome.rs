@@ -3,6 +3,7 @@
 //! command bar. The window's material shows through under Explorer's own row layers; the native
 //! panes below keep Windows' opaque fill, as in Windows 11's File Explorer.
 
+use crate::contextual::Extra;
 use crate::edit::LineEdit;
 use crate::layout::{self as L, Cmd, Hit};
 use crate::stops::{self, Stop};
@@ -66,6 +67,8 @@ pub struct View<'a> {
     pub create: bool,
     pub ready: bool,
     pub details: bool,
+    /// The buttons that come with the folder and the selection, then See more after them.
+    pub extras: &'a [L::HitSpan],
     pub window_active: bool,
     pub maximized: bool,
     pub s: &'static Strings,
@@ -103,14 +106,14 @@ impl View<'_> {
 
     /// Where Tab stops in the chrome.
     pub fn stops(&self) -> Vec<Stop> {
-        stops::stops(self.w, self.tabs.len(), self.active, self.share, |hit| match hit {
+        stops::stops(self.w, self.tabs.len(), self.active, self.share, self.extras, |hit| match hit {
             Hit::Back => self.can_back,
             Hit::Forward => self.can_forward,
             Hit::Up => self.can_up,
             Hit::Cmd(Cmd::Details) => true,
             Hit::Cmd(Cmd::New) => self.ready && self.create,
             Hit::Cmd(Cmd::Paste) => self.paste,
-            Hit::Cmd(Cmd::Sort | Cmd::View | Cmd::More) => self.ready,
+            Hit::Cmd(Cmd::Sort | Cmd::View | Cmd::More | Cmd::Extra(_)) => self.ready,
             Hit::Cmd(_) => self.selection,
             _ => true,
         })
@@ -130,6 +133,19 @@ pub fn draw(c: &Canvas, v: &View) -> Vec<L::HitSpan> {
         c.outline(rect(stop.left, stop.top, stop.width, stop.height), 5.0, 2.0, TEXT);
     }
     spans
+}
+
+/// Where the buttons of `extras` go after View, and See more after them. The ones with no room are
+/// left out: See more lists them.
+pub fn extra_spans(c: &Canvas, w: f32, s: &Strings, extras: &[Extra]) -> Vec<L::HitSpan> {
+    let widths = extras.iter().map(|&extra| {
+        if L::compact_commands(w) {
+            L::CMD_BTN_W
+        } else {
+            L::EXTRA_TEXT + c.measure(&c.sh.fonts.ui12, s.extras[extra as usize]).ceil() + L::EXTRA_PAD
+        }
+    });
+    L::extra_spans(w, extras, widths)
 }
 
 fn tab_strip(c: &Canvas, v: &View) {
@@ -347,7 +363,21 @@ fn command_bar(c: &Canvas, v: &View) {
         let color = if !on { TEXT_DISABLED } else if cmd == Cmd::Delete { TEXT } else { ACCENT_ICON };
         c.glyph(&c.sh.fonts.glyph16, g, cx, cy, 16.0, color);
     }
-    let more = L::command_more_x(w);
+    for span in v.extras {
+        let Hit::Cmd(Cmd::Extra(extra)) = span.hit else { continue };
+        if let Some(f) = v.state(span.hit) {
+            c.round(rect(span.left, cy - L::CMD_H / 2.0, span.right - span.left, L::CMD_H), 5.0, f);
+        }
+        let color = if extra == Extra::EmptyBin { TEXT } else { ACCENT_ICON };
+        c.glyph(&c.sh.fonts.glyph16, extra.glyph(), span.left + L::EXTRA_GLYPH, cy, 16.0, color);
+        if !L::compact_commands(w) {
+            c.text(&c.sh.fonts.ui12, v.s.extras[extra as usize], span.left + L::EXTRA_TEXT, span.right, b, TEXT);
+        }
+    }
+    let more = L::more_x(w, v.extras);
+    if let Some(first) = v.extras.iter().find(|span| matches!(span.hit, Hit::Cmd(Cmd::Extra(_)))) {
+        c.fill(rect(first.left - 4.0, cy - 16.0, 1.0, 32.0), CMD_SEP);
+    }
     if v.ready {
         if let Some(f) = v.state(Hit::Cmd(Cmd::More)) {
             c.round(rect(more - 17.0, cy - 16.0, 34.0, 32.0), 5.0, f);
