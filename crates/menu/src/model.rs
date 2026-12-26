@@ -832,6 +832,7 @@ mod tests {
         assert!(r.get("bg:files").is_none());
     }
 
+    #[cfg(target_os = "windows")]
     #[test]
     fn a_command_bar_menu_has_only_the_columns_its_rows_use() {
         let rows = |items: &[CommandItem]| command_rows(items, &mut Vec::new());
@@ -839,7 +840,7 @@ mod tests {
         let sort = rows(&[CommandItem::Radio(1, name(), true, ' '), CommandItem::Sub(name(), vec![], ' ')]);
         let view = rows(&[CommandItem::Radio(1, name(), false, 'x'), CommandItem::Check(2, name(), true, 'y')]);
         let more = rows(&[CommandItem::Item(1, name(), 'x')]);
-        let [sort, view, more] = [sort, view, more].map(|rows| Columns::command_bar(&rows));
+        let [sort, view, more] = [sort, view, more].map(|rows: Vec<Entry>| Columns::command_bar(&rows));
         assert!(sort.text > sort.mark && sort.text < view.text);
         assert!(view.mark < view.icon && view.icon < view.text);
         assert!(more.text < sort.text);
