@@ -526,6 +526,19 @@ fn keyboard(key: VIRTUAL_KEY) -> bool {
     false
 }
 
+/// A middle click closes the window under it.
+fn on_middle(lp: LPARAM) {
+    let act = with(|t| {
+        let (x, y) = dips(lp, t.scale);
+        match t.hit(x, y) {
+            Hover::Window(i) | Hover::WindowClose(i) => Act::CloseWindow(t.entries[i].hwnd, t.entries[i].title.clone()),
+            _ => Act::None,
+        }
+    })
+    .unwrap_or(Act::None);
+    run(act);
+}
+
 fn on_up(lp: LPARAM) {
     let act = with(|t| {
         let (x, y) = dips(lp, t.scale);
@@ -634,6 +647,10 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
         }
         WM_LBUTTONUP => {
             on_up(lp);
+            LRESULT(0)
+        }
+        WM_MBUTTONUP => {
+            on_middle(lp);
             LRESULT(0)
         }
         WM_KEYDOWN if keyboard(VIRTUAL_KEY(wp.0 as u16)) => LRESULT(0),

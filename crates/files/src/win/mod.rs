@@ -6,6 +6,7 @@ mod breadcrumb;
 mod chrome;
 mod clipboard;
 mod details;
+mod drops;
 mod frame;
 mod gfx;
 mod inbox;

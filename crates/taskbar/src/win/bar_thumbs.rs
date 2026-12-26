@@ -3,7 +3,7 @@
 use super::*;
 
 /// How long the pointer rests before something opens under it.
-fn hover_ms() -> u32 {
+pub(in crate::win) fn hover_ms() -> u32 {
     let mut ms = 400u32;
     // SAFETY: fills a local.
     let _ = unsafe { SystemParametersInfoW(SPI_GETMOUSEHOVERTIME, 0, Some(&mut ms as *mut _ as _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)) };
@@ -114,6 +114,7 @@ impl Bar {
                 // SAFETY: reads the flyout's rect.
                 let _ = unsafe { GetWindowRect(f.hwnd, &mut r) };
                 log::line(&format!("thumbnails open: button {i} {}, {} windows at {},{} {}x{} in {} ms", g.app_key(), g.wins.len(), r.left, r.top, r.right - r.left, r.bottom - r.top, t.elapsed().as_millis()));
+                crate::win::drops::register(f.hwnd, self.hwnd);
                 self.thumbs = Some(f);
             }
             Err(e) => log::line(&format!("thumbnails: {e}")),

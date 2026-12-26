@@ -1,5 +1,5 @@
-//! The chrome's right-click menus: a tab's, the places behind Back and Forward, and the window's
-//! own. A menu runs a modal loop, so none is opened while the frame is borrowed.
+//! The chrome's right-click menus: a tab's, the places behind Back and Forward, the address, its
+//! text and the search box's, and the window's own. A menu runs a modal loop, so none is opened while the frame is borrowed.
 
 use super::*;
 use crate::tab_menu::{Close, closing};
@@ -7,6 +7,9 @@ use menu::CommandItem;
 
 const CLOSE_GLYPH: char = '\u{E711}';
 const DUPLICATE_GLYPH: char = '\u{E8C8}';
+const CUT_GLYPH: char = '\u{E8C6}';
+const COPY_GLYPH: char = '\u{E8C8}';
+const PASTE_GLYPH: char = '\u{E77F}';
 const NO_GLYPH: char = ' ';
 /// Explorer's history menu goes no further back.
 const PLACES: usize = 10;
@@ -20,6 +23,9 @@ pub(super) fn show(hwnd: HWND, x: i32, y: i32) {
         Hit::Tab(index) | Hit::TabClose(index) => tab(hwnd, index, at),
         Hit::Back => history(hwnd, Move::Back, at),
         Hit::Forward => history(hwnd, Move::Forward, at),
+        Hit::Address if with(hwnd, |f| f.address.is_some()) == Some(true) => text_box(hwnd, false, at),
+        Hit::Search => text_box(hwnd, true, at),
+        Hit::Address | Hit::Crumb(_) | Hit::CrumbChildren(_) | Hit::CrumbAncestors(_) => address(hwnd, at),
         _ => {}
     }
 }
@@ -56,6 +62,52 @@ fn tab(hwnd: HWND, index: usize, at: POINT) {
         }
         f.draw();
     });
+}
+
+/// The address of the folder on screen, whichever part of it was clicked.
+fn address(hwnd: HWND, at: POINT) {
+    let Some(s) = with(hwnd, |f| f.s) else { return };
+    let items = [
+        CommandItem::Item(1, s.copy_address.to_owned(), COPY_GLYPH),
+        CommandItem::Item(2, s.copy_address_text.to_owned(), NO_GLYPH),
+        CommandItem::Item(3, s.edit_address.to_owned(), NO_GLYPH),
+        CommandItem::Item(4, s.delete_history.to_owned(), NO_GLYPH),
+    ];
+    match menu::track_commands(at, &items, false) {
+        Some(1 | 2) => {
+            if let Some(text) = with(hwnd, |f| f.address_text()) {
+                menus::copy_text(hwnd, &text);
+            }
+        }
+        Some(3) => {
+            with(hwnd, Frame::edit_address);
+        }
+        Some(4) => crate::win::typed_paths::clear(),
+        _ => {}
+    }
+}
+
+/// The menu of the search box, or of the address being typed: what its keys do.
+fn text_box(hwnd: HWND, search: bool, at: POINT) {
+    let Some(Some((s, selected))) = with(hwnd, |f| {
+        if search && !f.search_focus {
+            f.edit_search();
+        }
+        let edit = if search { &f.search } else { f.address.as_ref()? };
+        Some((f.s, !edit.selected_text().is_empty()))
+    }) else { return };
+    const KEYS: [VIRTUAL_KEY; 4] = [VK_X, VK_C, VK_V, VK_A];
+    let enabled = [selected, selected, menus::clipboard_text(hwnd).is_some(), true];
+    let shortcuts = ["Ctrl+X", "Ctrl+C", "Ctrl+V", "Ctrl+A"];
+    let glyphs = [CUT_GLYPH, COPY_GLYPH, PASTE_GLYPH, NO_GLYPH];
+    let items: Vec<_> = (1..).zip(s.text_box).zip(shortcuts).zip(glyphs).zip(enabled)
+        .map(|((((id, label), shortcut), glyph), enabled)| {
+            let label = format!("{label}\t{shortcut}");
+            if enabled { CommandItem::Item(id, label, glyph) } else { CommandItem::Disabled(label, glyph) }
+        })
+        .collect();
+    let Some(&key) = menu::track_commands(at, &items, false).and_then(|id| KEYS.get(id as usize - 1)) else { return };
+    with(hwnd, |f| f.edit_chord(key, true, false));
 }
 
 fn history(hwnd: HWND, direction: Move, at: POINT) {

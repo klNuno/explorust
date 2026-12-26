@@ -40,6 +40,7 @@ fn open(d: &Display, theme: &Theme, settings: &Settings) -> windows_core::Result
     let monitor = RECT { left: b.left, top: b.top, right: b.right, bottom: b.bottom };
     let hwnd = new_window(CLASS, monitor)?;
     style_bar(hwnd);
+    crate::win::drops::register(hwnd, hwnd);
     let top = |h_px| if settings.autohide { S::slide_top(monitor.bottom, h_px, 0.0) } else { monitor.bottom - h_px };
     match place(hwnd, monitor, theme, top) {
         Ok((h_px, scene)) => {
@@ -48,6 +49,7 @@ fn open(d: &Display, theme: &Theme, settings: &Settings) -> windows_core::Result
             Ok(View::new(hwnd, monitor, h_px, scene, settings.autohide, window, settled))
         }
         Err(e) => {
+            crate::win::drops::revoke(hwnd);
             // SAFETY: the window made above.
             let _ = unsafe { DestroyWindow(hwnd) };
             Err(e)
@@ -59,6 +61,7 @@ fn open(d: &Display, theme: &Theme, settings: &Settings) -> windows_core::Result
 pub(super) fn close(view: View) {
     let (hwnd, monitor) = (view.hwnd, view.monitor);
     drop(view);
+    crate::win::drops::revoke(hwnd);
     // SAFETY: a window of this thread.
     let _ = unsafe { DestroyWindow(hwnd) };
     if monitors().is_some_and(|all| all.contains(&to_rect(monitor))) {

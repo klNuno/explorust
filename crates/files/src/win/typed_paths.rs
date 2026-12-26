@@ -32,13 +32,20 @@ fn read_committed() -> Result<Vec<String>> {
     key.history()
 }
 
+/// Empties the history.
+pub fn clear() {
+    if let Err(error) = change(Vec::clear) {
+        log::line(&format!("address: cannot clear TypedPaths: {error}"));
+    }
+}
+
 pub fn record(path: String) {
-    if let Err(error) = try_record(path) {
+    if let Err(error) = change(|history| remember(history, path)) {
         log::line(&format!("address: cannot write TypedPaths: {error}"));
     }
 }
 
-fn try_record(path: String) -> Result<()> {
+fn change(edit: impl FnOnce(&mut Vec<String>)) -> Result<()> {
     let _guard = TYPED_PATHS_LOCK.lock().unwrap();
     // Dropping the transaction handle rolls back on any write error.
     let tx = Transaction(unsafe { CreateTransaction(null_mut(), null_mut(), 0, 0, 0, 0, PCWSTR::null())? });
@@ -50,7 +57,7 @@ fn try_record(path: String) -> Result<()> {
         ).ok()?;
     }
     let mut history = key.history()?;
-    remember(&mut history, path);
+    edit(&mut history);
     for (index, path) in (1..=HISTORY_LIMIT).zip(history.iter().map(Some).chain(std::iter::repeat(None))) {
         key.write(index, path.map(String::as_str))?;
     }

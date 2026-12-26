@@ -18,7 +18,7 @@ use crate::restyle::Restyle;
 use crate::win::shell::{self, Pidl};
 use crate::win::tab::{self, Tab};
 use crate::win::input::{self, BrowserInput};
-use crate::win::{address, breadcrumb, clipboard, log, menus, operations, search, share, shellwindows, tree};
+use crate::win::{address, breadcrumb, clipboard, drops, log, menus, operations, search, share, shellwindows, tree};
 use render::style::{self, Native, Part, WindowStyle};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -47,8 +47,11 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_core::{PCWSTR, w};
 
 mod context_menus;
+mod dragged;
 mod full_screen;
 mod panes;
+
+pub use dragged::{drag_held, drag_left, dragged_over, folder_at};
 
 const CLASS: PCWSTR = w!("explorust.FilesWindow");
 pub const MSG_RELAYOUT: u32 = 0x8000 + 0x123;
@@ -409,6 +412,7 @@ pub fn create(place: &Pidl, x: i32, y: i32, reload_folder: Arc<Mutex<Option<Stri
             new_tab_wake: Cell::new(false),
         });
         FRAMES.with(|f| f.borrow_mut().push((hwnd, rc.clone())));
+        drops::register(hwnd);
         // The frame becomes the whole window except Windows' resize borders.
         let prepared = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)
             .and_then(|()| {
@@ -975,16 +979,20 @@ impl Frame {
         }
     }
 
+    /// The folder on screen as the address box writes it.
+    fn address_text(&self) -> String {
+        self.tab()
+            .and_then(|t| t.item.as_ref())
+            .map(|i| shell::fs_path(i).unwrap_or_else(|| shell::name(i, SIGDN_DESKTOPABSOLUTEEDITING)))
+            .unwrap_or_default()
+    }
+
     fn edit_address(&mut self) {
         self.show_chrome();
         self.addresses.close();
         self.release_address_pointer();
         self.address_scroll = None;
-        let text = self
-            .tab()
-            .and_then(|t| t.item.as_ref())
-            .map(|i| shell::fs_path(i).unwrap_or_else(|| shell::name(i, SIGDN_DESKTOPABSOLUTEEDITING)))
-            .unwrap_or_default();
+        let text = self.address_text();
         let mut e = LineEdit::default();
         e.set(&text);
         self.address = Some(e);
@@ -1490,8 +1498,10 @@ impl Frame {
 
     /// Keys while the address or search box has the focus.
     fn edit_key(&mut self, vk: VIRTUAL_KEY) -> bool {
-        let ctrl = key_down(VK_CONTROL);
-        let shift = key_down(VK_SHIFT);
+        self.edit_chord(vk, key_down(VK_CONTROL), key_down(VK_SHIFT))
+    }
+
+    fn edit_chord(&mut self, vk: VIRTUAL_KEY, ctrl: bool, shift: bool) -> bool {
         let searching = self.search_focus;
         let Some(e) = (if searching { Some(&mut self.search) } else { self.address.as_mut() }) else { return false };
         match vk {
@@ -2303,6 +2313,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 LRESULT(0)
             }
             WM_DESTROY => {
+                drops::revoke(hwnd);
                 let _ = windows::Win32::System::DataExchange::RemoveClipboardFormatListener(hwnd);
                 BROWSES.with(|pending| pending.borrow_mut().retain(|(window, _, _)| *window != hwnd));
                 NAVIGATION.with(|pending| pending.borrow_mut().retain(|(window, _, _)| *window != hwnd));

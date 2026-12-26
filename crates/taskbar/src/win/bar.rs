@@ -71,6 +71,9 @@ struct JumpMenu {
 
 #[path = "bar_drag.rs"]
 mod drag;
+#[path = "bar_drop.rs"]
+mod drop_over;
+pub(super) use drop_over::{drag_held, drag_left, dragged_over, pin_program};
 #[path = "bar_jump.rs"]
 mod jumps;
 #[path = "bar_second.rs"]
@@ -79,6 +82,7 @@ mod second;
 mod slide;
 #[path = "bar_thumbs.rs"]
 mod thumb;
+pub(super) use thumb::hover_ms;
 #[path = "bar_view.rs"]
 mod view;
 #[path = "bar_tray_drag.rs"]
@@ -410,6 +414,7 @@ fn create(class: &HSTRING) -> windows_core::Result<()> {
         let cmd = CreateWindowExW(WINDOW_EX_STYLE(0), PCWSTR(class.as_ptr()), w!(""), WINDOW_STYLE(0), 0, 0, 0, 0, Some(HWND_MESSAGE), None, Some(inst.into()), None)?;
         bus::listen(cmd);
         BAR_HWND.with(|h| h.set(hwnd.0 as isize));
+        super::drops::register(hwnd, hwnd);
         let theme = current_theme();
         style_bar(hwnd);
         let settings = settings::read();
@@ -1230,6 +1235,10 @@ impl Bar {
         let k = self.scale();
         let x = (lp.0 & 0xffff) as i16 as f32 / k;
         let y = (lp.0 >> 16 & 0xffff) as i16 as f32 / k;
+        self.right_hit_at(x, y)
+    }
+
+    fn right_hit_at(&self, x: f32, y: f32) -> Option<crate::right::Hit> {
         let hit = || if self.is_primary() { self.side().layout.hit(x, y) } else { self.right.hit(x, y) };
         (0.0..G::BAR_H).contains(&y).then(hit).flatten()
     }

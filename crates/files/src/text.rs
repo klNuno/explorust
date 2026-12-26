@@ -28,6 +28,12 @@ pub struct Strings {
     pub close_other_tabs: &'static str,
     pub close_tabs_right: &'static str,
     pub duplicate_tab: &'static str,
+    pub copy_address: &'static str,
+    pub copy_address_text: &'static str,
+    pub edit_address: &'static str,
+    pub delete_history: &'static str,
+    /// Cut, copy, paste, select all: the menu of a text box.
+    pub text_box: [&'static str; 4],
 }
 
 pub const EN: Strings = Strings {
@@ -57,6 +63,11 @@ pub const EN: Strings = Strings {
     close_other_tabs: "Close other tabs",
     close_tabs_right: "Close tabs to the right",
     duplicate_tab: "Duplicate tab",
+    copy_address: "Copy address",
+    copy_address_text: "Copy address as text",
+    edit_address: "Edit address",
+    delete_history: "Delete history",
+    text_box: ["Cut", "Copy", "Paste", "Select all"],
 };
 
 pub const FR: Strings = Strings {
@@ -95,6 +106,11 @@ pub const FR: Strings = Strings {
     close_other_tabs: "Fermer les autres onglets",
     close_tabs_right: "Fermer les onglets à droite",
     duplicate_tab: "Dupliquer l'onglet",
+    copy_address: "Copier l'adresse",
+    copy_address_text: "Copier l'adresse en tant que texte",
+    edit_address: "Modifier l'adresse",
+    delete_history: "Supprimer l'historique",
+    text_box: ["Couper", "Copier", "Coller", "Sélectionner tout"],
 };
 
 /// Strings for a UI language tag such as `fr-FR`; English for anything else.
