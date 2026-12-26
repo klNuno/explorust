@@ -539,7 +539,7 @@ impl Columns {
     /// column for icons when a row has one. Measured on Explorer's.
     pub fn command_bar(entries: &[Entry]) -> Columns {
         let marks = entries.iter().any(|e| e.choice);
-        let icons = entries.iter().any(|e| e.glyph.is_some_and(|glyph| glyph != ' '));
+        let icons = entries.iter().any(|e| e.bitmap.is_some() || e.glyph.is_some_and(|glyph| glyph != ' '));
         let (icon, text) = match (marks, icons) {
             (true, true) => (43.0, 70.0),
             (true, false) => (13.0, 43.0),

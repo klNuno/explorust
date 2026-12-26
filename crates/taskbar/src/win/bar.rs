@@ -2108,6 +2108,7 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             LRESULT(0)
         }),
         WM_APP_SURFACE => with_view(hwnd, |b| {
+            b.each_view(Bar::close_thumbs);
             b.surface_reveal(None);
             LRESULT(0)
         }),
