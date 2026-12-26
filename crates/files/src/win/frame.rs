@@ -1334,7 +1334,7 @@ impl Frame {
         let in_frame = msg.hwnd == self.hwnd;
         let in_edit = if in_frame { self.address.is_some() || self.search_focus } else { class_of(msg.hwnd) == "Edit" };
         let items = self.tab().filter(|_| !in_frame && !in_edit).and_then(|t| t.focused_items(msg.hwnd));
-        if vk == VK_N && crate::file_commands::new_folder_shortcut(in_frame, ctrl, shift, alt) {
+        if vk == VK_N && crate::file_commands::new_folder_shortcut(in_edit && !in_frame, ctrl, shift, alt) {
             if in_edit {
                 self.end_edit();
             }
