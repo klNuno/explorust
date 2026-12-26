@@ -2,6 +2,14 @@
 
 use super::*;
 
+/// How long the pointer rests before something opens under it.
+pub(in crate::win) fn hover_ms() -> u32 {
+    let mut ms = 400u32;
+    // SAFETY: fills a local.
+    let _ = unsafe { SystemParametersInfoW(SPI_GETMOUSEHOVERTIME, 0, Some(&mut ms as *mut _ as _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)) };
+    ms.max(1)
+}
+
 impl Bar {
     pub(super) fn close_thumbs(&mut self) {
         self.thumbs = None;
@@ -49,9 +57,7 @@ impl Bar {
                 }
                 HoverStep::Arm(i) => {
                     self.thumb_want = Some(i);
-                    let mut ms = 400u32;
-                    let _ = SystemParametersInfoW(SPI_GETMOUSEHOVERTIME, 0, Some(&mut ms as *mut _ as _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
-                    SetTimer(Some(self.hwnd), TIMER_THUMB_OPEN, ms.max(1), None);
+                    SetTimer(Some(self.hwnd), TIMER_THUMB_OPEN, hover_ms(), None);
                 }
                 HoverStep::Disarm => {
                     self.thumb_want = None;
@@ -59,6 +65,21 @@ impl Bar {
                 }
                 HoverStep::Close => self.close_thumbs(),
             }
+        }
+    }
+
+    /// The thumbnails follow the keyboard (Win+T): after the hover delay on the first button, at
+    /// once from a button to the next.
+    pub(super) fn focus_thumbs(&mut self) {
+        let slot = self.focus_slot().filter(|&i| i > 0 && self.groups.get(i - 1).is_some_and(|g| !g.wins.is_empty()));
+        match slot {
+            Some(i) if self.thumbs.is_some() => self.open_thumbs(i),
+            Some(i) => {
+                self.thumb_want = Some(i);
+                // SAFETY: a timer on our own window.
+                unsafe { SetTimer(Some(self.hwnd), TIMER_THUMB_OPEN, hover_ms(), None) };
+            }
+            None => self.close_thumbs(),
         }
     }
 
@@ -93,6 +114,7 @@ impl Bar {
                 // SAFETY: reads the flyout's rect.
                 let _ = unsafe { GetWindowRect(f.hwnd, &mut r) };
                 log::line(&format!("thumbnails open: button {i} {}, {} windows at {},{} {}x{} in {} ms", g.app_key(), g.wins.len(), r.left, r.top, r.right - r.left, r.bottom - r.top, t.elapsed().as_millis()));
+                crate::win::drops::register(f.hwnd, self.hwnd);
                 self.thumbs = Some(f);
             }
             Err(e) => log::line(&format!("thumbnails: {e}")),

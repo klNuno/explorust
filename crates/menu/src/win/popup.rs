@@ -60,7 +60,18 @@ pub enum Src {
 pub struct Commands {
     root: Vec<Entry>,
     submenus: Vec<Vec<Entry>>,
-    centered: bool,
+    side: Side,
+}
+
+/// Where a command menu opens from its point.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    /// Above it, starting there or centered on it: the taskbar's.
+    Above { centered: bool },
+    /// Below it, centered on it or ending there: a command bar's.
+    Below { centered: bool },
+    /// From it, as a context menu.
+    Here,
 }
 
 struct Win {
@@ -281,16 +292,26 @@ impl Ui {
             self.tracking.push(false);
         }
         let widths = self.fonts.measure(&entries);
-        let layout = model::layout(top.len(), &entries, &widths);
+        let columns = match &self.src {
+            Some(Src::Commands(commands)) if !matches!(commands.side, Side::Above { .. }) => model::Columns::command_bar(&entries),
+            _ => model::Columns::CONTEXT,
+        };
+        let layout = model::layout(top.len(), &entries, &widths, columns);
         let (w, h) = (self.px(layout.width), self.px(layout.height));
         let area = work_area(at.left, at.top);
         let (x, y) = if sub {
             let (x, y) = model::place_sub((at.left, at.top, at.right, at.bottom), w, h, area, self.px(4.0));
             (x, y - self.px(model::metrics::PAD))
         } else if let Some(Src::Commands(commands)) = &self.src {
-            let x = at.left - if commands.centered { w / 2 } else { 0 };
-            let y = at.top - h;
-            (x.clamp(area.0, (area.2 - w).max(area.0)), y.clamp(area.1, (area.3 - h).max(area.1)))
+            match commands.side {
+                Side::Below { centered } => model::place_under(at.left, at.top, w, h, centered, area),
+                Side::Here => model::place(at.left, at.top, w, h, area),
+                Side::Above { centered } => {
+                    let x = at.left - if centered { w / 2 } else { 0 };
+                    let y = at.top - h;
+                    (x.clamp(area.0, (area.2 - w).max(area.0)), y.clamp(area.1, (area.3 - h).max(area.1)))
+                }
+            }
         } else {
             model::place(at.left, at.top, w, h, area)
         };
@@ -432,6 +453,10 @@ impl Ui {
                     self.finish(Some(Pick::Command(id, verb)));
                 }
             }
+            Hit::Pin(i) => {
+                let id = self.levels[depth].entries[i].id;
+                self.finish(Some(Pick::Command(id | model::PIN_BUTTON, String::new())));
+            }
             Hit::Row(i) => {
                 let e = &self.levels[depth].entries[i];
                 if !e.enabled {
@@ -453,6 +478,15 @@ impl Ui {
         }
     }
 
+    /// The menu of a destination's own row. False when the row has none.
+    fn row_menu(&mut self, depth: usize, hit: Option<Hit>) -> bool {
+        let Some(Hit::Row(i) | Hit::Pin(i)) = hit else { return false };
+        let Some(e) = self.levels.get(depth).and_then(|l| l.entries.get(i)).filter(|e| e.pin.is_some()) else { return false };
+        let id = e.id;
+        self.finish(Some(Pick::Command(id | model::ROW_MENU, String::new())));
+        true
+    }
+
     /// The handlers' rows arrived: the root level shows them in place of the static part, the
     /// window and its swap chain take the new size, and a row picked meanwhile runs.
     fn merge(&mut self, entries: &[Entry]) {
@@ -471,7 +505,7 @@ impl Ui {
             _ => None,
         };
         let widths = self.fonts.measure(&list);
-        let layout = model::layout(top.len(), &list, &widths);
+        let layout = model::layout(top.len(), &list, &widths, model::Columns::CONTEXT);
         let (w, h) = (self.px(layout.width), self.px(layout.height));
         let area = work_area(self.at.x, self.at.y);
         let (x, y) = model::place(self.at.x, self.at.y, w, h, area);
@@ -586,7 +620,13 @@ impl Ui {
             VK_F10 if !matches!(self.src, Some(Src::Commands(_))) && unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0 => {
                 return self.finish(Some(Pick::More));
             }
-            VK_APPS => return self.finish(None),
+            VK_APPS => {
+                let depth = self.levels.len().saturating_sub(1);
+                if !self.row_menu(depth, self.levels.get(depth).and_then(|l| l.hover)) {
+                    self.finish(None);
+                }
+                return;
+            }
             _ => return,
         };
         self.apply(key);
@@ -644,7 +684,7 @@ impl Ui {
             if let Some(t) = self.tip.as_mut() {
                 t.hide();
             }
-            if matches!(h, Some(Hit::Top(_))) {
+            if matches!(h, Some(Hit::Top(_) | Hit::Pin(_))) {
                 let root = self.pool[0].hwnd;
                 // SAFETY: a one-shot timer on our root window.
                 unsafe {
@@ -664,13 +704,22 @@ impl Ui {
     /// The tooltip timer: name the hovered top-row button under it.
     fn tip_timer(&mut self) {
         let Some(l) = self.levels.first() else { return };
-        let Some(Hit::Top(i)) = l.hover else { return };
-        let Some((verb, _)) = l.top.get(i) else { return };
-        let text = model::top_tip(verb, render::lang::ui_language());
+        let lang = render::lang::ui_language();
+        let (text, (bx, by, bw, bh)) = match l.hover {
+            Some(Hit::Top(i)) => match l.top.get(i) {
+                Some((verb, _)) => (model::top_tip(verb, lang), l.layout.top[i]),
+                None => return,
+            },
+            Some(Hit::Pin(i)) => {
+                let (y, h) = l.layout.rows[i];
+                let w = model::metrics::PIN_W;
+                (model::pin_tip(l.entries[i].pin == Some(true), lang), (l.layout.width - model::metrics::INSET - w, y, w, h))
+            }
+            _ => return,
+        };
         if text.is_empty() {
             return;
         }
-        let (bx, by, bw, bh) = l.layout.top[i];
         let (x, y) = (l.origin.0 + self.px(bx + bw / 2.0), l.origin.1 + self.px(by + bh) + self.px(6.0));
         if let Some(t) = self.tip.as_mut() {
             t.show(text, x, y);
@@ -746,6 +795,7 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 let (x, y) = dips(lp, ui.scale);
                 let l = &ui.levels[d];
                 match model::hit(&l.layout, &l.entries, x, y) {
+                    hit if msg == WM_RBUTTONUP && ui.row_menu(d, hit) => {}
                     Some(hit) => ui.activate(d, hit, false),
                     None => ui.draw(d),
                 }
@@ -871,13 +921,27 @@ fn drain_late() {
 
 /// Opens a menu above a screen position. Returns the chosen command id.
 pub fn track_commands(at: POINT, items: &[CommandItem], centered: bool) -> Option<u32> {
+    track(at, items, Side::Above { centered })
+}
+
+/// Opens a command bar button's menu: below `at`, centered on it or ending there.
+pub fn track_command_bar(at: POINT, items: &[CommandItem], centered: bool) -> Option<u32> {
+    track(at, items, Side::Below { centered })
+}
+
+/// Opens a context menu of a window's own at a point.
+pub fn track_at(at: POINT, items: &[CommandItem]) -> Option<u32> {
+    track(at, items, Side::Here)
+}
+
+fn track(at: POINT, items: &[CommandItem], side: Side) -> Option<u32> {
     if items.is_empty() {
         let _ = take_keyboard();
         return None;
     }
     let mut submenus = Vec::new();
     let root = model::command_rows(items, &mut submenus);
-    let src = Src::Commands(Rc::new(Commands { root, submenus, centered }));
+    let src = Src::Commands(Rc::new(Commands { root, submenus, side }));
     let req = Request {
         src, at, t0: Instant::now(), key: String::new(), items: false, more: "", fill: None,
     };

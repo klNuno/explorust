@@ -20,6 +20,9 @@ const SHELL_HOSTS: [&str; 6] = [
     "lockapp.exe",
 ];
 
+/// Files' windows, the only ones of our own that can be an app over the whole monitor (F11).
+const FILES: &str = "explorust.FilesWindow";
+
 pub fn monitor_at(bounds: &RECT) -> HMONITOR {
     // SAFETY: reads the supplied screen coordinates.
     unsafe { MonitorFromRect(bounds, MONITOR_DEFAULTTONULL) }
@@ -138,8 +141,11 @@ fn is_application(fg: HWND) -> bool {
     let mut pid = 0;
     // SAFETY: reads the owner PID into a local.
     unsafe { GetWindowThreadProcessId(fg, Some(&mut pid)) };
-    if pid == 0 || pid == std::process::id() {
+    if pid == 0 {
         return false;
+    }
+    if pid == std::process::id() {
+        return super::tasks::class_name(fg) == FILES;
     }
     let exe = shelldata::items::process_path(pid).unwrap_or_default();
     let file = exe

@@ -50,7 +50,7 @@ use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWi
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE, VK_LEFT, VK_RETURN,
-    VK_APPS, VK_RIGHT, VK_SHIFT, VK_SPACE,
+    VK_APPS, VK_CONTROL, VK_RIGHT, VK_SHIFT, VK_SPACE,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_core::{HSTRING, PCWSTR, w};
@@ -61,12 +61,19 @@ struct JumpMenu {
     y: i32,
     key: String,
     nodes: Vec<menu::Node>,
-    recent: Vec<String>,
+    /// The id Windows files the app's lists under.
+    list_id: String,
+    items: Vec<jumplist::Item>,
+    /// The first ones are pinned.
+    pinned: usize,
     pin_request: PinRequest,
 }
 
 #[path = "bar_drag.rs"]
 mod drag;
+#[path = "bar_drop.rs"]
+mod drop_over;
+pub(super) use drop_over::{drag_held, drag_left, dragged_over, pin_program};
 #[path = "bar_jump.rs"]
 mod jumps;
 #[path = "bar_second.rs"]
@@ -75,6 +82,7 @@ mod second;
 mod slide;
 #[path = "bar_thumbs.rs"]
 mod thumb;
+pub(super) use thumb::hover_ms;
 #[path = "bar_view.rs"]
 mod view;
 #[path = "bar_tray_drag.rs"]
@@ -173,8 +181,10 @@ enum Effect {
     WinX { keyboard: bool },
     /// Start, opened from the Start button of the bar on this monitor.
     Start(isize),
-    /// The jump list of slot n.
-    JumpList(usize),
+    /// The jump list of slot n; `keyboard`: Win+Alt+n or the menu key asked for it.
+    JumpList { slot: usize, keyboard: bool },
+    /// Shift+right click on a button: its window's own system menu, at this point of the screen.
+    SystemMenu(HWND, LPARAM),
     Context(context::Kind, i32, i32),
 }
 
@@ -287,6 +297,7 @@ fn teardown() {
             let _ = DeregisterShellHookWindow(bar.hwnd);
             let _ = WTSUnRegisterSessionNotification(bar.hwnd);
             bar.views.drain(1..).for_each(second::close);
+            super::drops::revoke(bar.hwnd);
             let _ = DestroyWindow(bar.hwnd);
             let _ = DestroyWindow(bar.cmd);
         }
@@ -404,6 +415,7 @@ fn create(class: &HSTRING) -> windows_core::Result<()> {
         let cmd = CreateWindowExW(WINDOW_EX_STYLE(0), PCWSTR(class.as_ptr()), w!(""), WINDOW_STYLE(0), 0, 0, 0, 0, Some(HWND_MESSAGE), None, Some(inst.into()), None)?;
         bus::listen(cmd);
         BAR_HWND.with(|h| h.set(hwnd.0 as isize));
+        super::drops::register(hwnd, hwnd);
         let theme = current_theme();
         style_bar(hwnd);
         let settings = settings::read();
@@ -766,14 +778,26 @@ fn run_effect(hwnd: HWND, e: Effect) {
                 }
             }
         }
-        Effect::JumpList(i) => {
-            let Some(jump) = with_view(hwnd, |b| b.jump_list(i)).flatten() else { return };
-            let _ = with_view(hwnd, |b| b.set_menu_up(true));
-            let id = menu::track(jump.owner, jump.x, jump.y, &jump.nodes, true);
-            let _ = with_view(hwnd, |b| b.set_menu_up(false));
-            log::line(&format!("jump list {i}: picked {id}"));
-            if let Some(p) = jump::pick(id) {
-                let _ = with_view(hwnd, |b| b.jump_pick(jump, p));
+        Effect::SystemMenu(window, at) => actions::system_menu(window, at),
+        Effect::JumpList { slot: i, keyboard } => {
+            // A pinned, unpinned or removed item shows the list again, as it is now.
+            loop {
+                let Some(jump) = with_view(hwnd, |b| b.jump_list(i)).flatten() else { return };
+                let _ = with_view(hwnd, |b| b.set_menu_up(true));
+                let show = if keyboard { menu::track_from_keyboard } else { menu::track };
+                let id = show(jump.owner, jump.x, jump.y, &jump.nodes, true);
+                let picked = jump::pick(id);
+                let step = picked.map_or(jumps::Step::Done, |p| jumps::item_step(&jump, p, keyboard));
+                let _ = with_view(hwnd, |b| b.set_menu_up(false));
+                log::line(&format!("jump list {i}: picked {id}"));
+                match step {
+                    jumps::Step::Again => continue,
+                    jumps::Step::Done => {}
+                    jumps::Step::Pick(p) => {
+                        let _ = with_view(hwnd, |b| b.jump_pick(jump, p));
+                    }
+                }
+                break;
             }
         }
         Effect::Context(kind, x, y) => {
@@ -1212,6 +1236,10 @@ impl Bar {
         let k = self.scale();
         let x = (lp.0 & 0xffff) as i16 as f32 / k;
         let y = (lp.0 >> 16 & 0xffff) as i16 as f32 / k;
+        self.right_hit_at(x, y)
+    }
+
+    fn right_hit_at(&self, x: f32, y: f32) -> Option<crate::right::Hit> {
         let hit = || if self.is_primary() { self.side().layout.hit(x, y) } else { self.right.hit(x, y) };
         (0.0..G::BAR_H).contains(&y).then(hit).flatten()
     }
@@ -1432,14 +1460,14 @@ impl Bar {
             return None;
         }
         let action = action(&self.model, &g)?;
-        if action != Action::Launch {
+        if !matches!(action, Action::Launch | Action::LaunchElevated) {
             log::line(&format!("click {i} {}: {action:?}", g.app_key()));
         }
         match action {
             Action::Activate(h) => self.push(Effect::Activate(HWND(h as _))),
             Action::Minimize(h) => self.push(Effect::Minimize(HWND(h as _))),
             Action::ChooseWindow => self.open_thumbs(i),
-            Action::Launch => {
+            Action::Launch | Action::LaunchElevated => {
                 let explorer = g.key == crate::task_windows::EXPLORER_KEY || g.key.ends_with("\\explorer.exe")
                     || pin.is_some_and(|pin| pin.file_explorer);
                 if explorer {
@@ -1457,6 +1485,7 @@ impl Bar {
                     } else {
                         Launch::Path(g.wins.first().and_then(|h| self.exes.get(h))?.clone())
                     };
+                    let launch = if action == Action::LaunchElevated { Launch::Elevated(Box::new(launch)) } else { launch };
                     let click = LaunchClick { slot: i, key: g.app_key().to_owned() };
                     self.push(Effect::Launch(launch, Some(click)));
                 }
@@ -1465,6 +1494,14 @@ impl Bar {
             }
         }
         Some(action)
+    }
+
+    /// The window of slot `i` used last.
+    fn last_window(&self, i: usize) -> Option<HWND> {
+        match self.model.last_active(self.groups.get(i.checked_sub(1)?)?)? {
+            Action::Activate(h) => Some(HWND(h as _)),
+            _ => None,
+        }
     }
 
     fn slot_at(&self, lp: LPARAM) -> (Option<usize>, bool) {
@@ -1713,8 +1750,19 @@ impl Bar {
                     Some(model.shortcut(group, cmd == bus::Command::TaskbarNthNew))
                 });
             }
+            bus::Command::TaskbarNthAdmin if arg > 0 => {
+                self.use_slot(arg as usize, |_, _| Some(Action::LaunchElevated));
+            }
             bus::Command::TaskbarNthRecent if arg > 0 => {
                 self.use_slot(arg as usize, Model::last_active);
+            }
+            bus::Command::TaskbarNthMenu if (1..=self.groups.len() as isize).contains(&arg) => {
+                self.slide_to(true);
+                self.push(Effect::JumpList { slot: arg as usize, keyboard: true });
+            }
+            bus::Command::DesktopPeek => {
+                let shown = super::peek::desktop(self.hwnd, arg != 0);
+                log::line(&format!("desktop peek {}: {shown}", arg != 0));
             }
             bus::Command::WinX => self.push(Effect::WinX { keyboard: true }),
             bus::Command::TrayFocus | bus::Command::TaskbarFocus => {
@@ -1745,6 +1793,7 @@ impl Bar {
                 let n = self.row().buttons;
                 self.focus = Some(pins::Focus::at(usize::from(n > 1), &self.groups, &self.pins));
                 self.push(Effect::FocusBar);
+                self.focus_thumbs();
                 self.paint();
             }
         }
@@ -1783,6 +1832,7 @@ impl Bar {
         }
         if self.focus.is_some() && vk == VK_ESCAPE.0 {
             self.focus = None;
+            self.focus_thumbs();
             if let Some(a) = self.model.active {
                 self.push(Effect::Activate(HWND(a as _)));
             }
@@ -1794,7 +1844,7 @@ impl Bar {
         let slot = self.focus_slot().filter(|&f| f < n);
         match (vk, slot) {
             (v, Some(f)) if v == VK_APPS.0 => {
-                self.push(if f == 0 { Effect::WinX { keyboard: true } } else { Effect::JumpList(f) });
+                self.push(if f == 0 { Effect::WinX { keyboard: true } } else { Effect::JumpList { slot: f, keyboard: true } });
                 return true;
             }
             (v, f) if v == VK_LEFT.0 && n > 0 && self.focus.is_some() => {
@@ -1815,6 +1865,7 @@ impl Bar {
             }
             _ => return false,
         }
+        self.focus_thumbs();
         self.paint();
         true
     }
@@ -1923,6 +1974,10 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         }
         WM_WTSSESSION_CHANGE => with_view(hwnd, |b| {
             b.notification_session.changed(wp.0 as u32);
+            if wp.0 as u32 == WTS_SESSION_LOCK {
+                // The lock screen takes the release of the Windows key, which ends Win+comma.
+                super::peek::desktop(b.hwnd, false);
+            }
             LRESULT(0)
         }),
         WM_MOUSEACTIVATE => Some(LRESULT(MA_NOACTIVATE as isize)),
@@ -1996,7 +2051,19 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                 if let (Some(i), _) = b.slot_at(lp) {
                     log::line(&format!("right click on button {i}"));
                     b.thumb_gate.menu(i);
-                    b.push(if i == 0 { Effect::WinX { keyboard: false } } else { Effect::JumpList(i) });
+                    // SAFETY: reads the key state of this thread's input.
+                    let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+                    let window = shift.then(|| b.last_window(i)).flatten();
+                    b.push(match window {
+                        _ if i == 0 => Effect::WinX { keyboard: false },
+                        Some(window) => {
+                            let wr = b.window_rect();
+                            let x = wr.left + (lp.0 & 0xffff) as i16 as i32;
+                            let y = wr.top + (lp.0 >> 16) as i16 as i32;
+                            Effect::SystemMenu(window, LPARAM(((y & 0xffff) << 16 | (x & 0xffff)) as isize))
+                        }
+                        None => Effect::JumpList { slot: i, keyboard: false },
+                    });
                     return LRESULT(0);
                 }
                 let wr = b.window_rect();
@@ -2046,6 +2113,7 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             LRESULT(0)
         }),
         WM_APP_SURFACE => with_view(hwnd, |b| {
+            b.each_view(Bar::close_thumbs);
             b.surface_reveal(None);
             LRESULT(0)
         }),
@@ -2080,7 +2148,12 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             let (slot, _) = b.slot_at(lp);
             let task_slot = if rh.is_some() { None } else { slot };
             b.set_hover(task_slot);
-            b.thumb_hover(task_slot);
+            // Windows repeats the last position when a window opens or closes: nobody pointed at the button.
+            // SAFETY: reads the position of the message being handled.
+            let at = unsafe { GetMessagePos() };
+            if std::mem::replace(&mut b.pointer, at) != at || b.thumbs.is_some() {
+                b.thumb_hover(task_slot);
+            }
             let closed = task_slot.and_then(|i| b.closed_pin_name(i)).is_some();
             let tip = if b.menu_up || b.pressed.is_some() || b.side().pressed.is_some() {
                 None
@@ -2184,7 +2257,16 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             } else if let Some(i) = slot.filter(|_| slot == pressed) {
                 let closed = b.closed_pin_name(i).is_some();
                 b.side().mute(crate::right::tip(None, slot, closed));
-                b.click_slot(i, shift);
+                // SAFETY: reads the key state of this thread's input.
+                let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+                if ctrl && i > 0 {
+                    let action = b.use_slot(i, |model, group| {
+                        Some(if shift { Action::LaunchElevated } else { model.shortcut(group, false) })
+                    });
+                    b.thumb_gate.clicked(i, action);
+                } else {
+                    b.click_slot(i, shift);
+                }
             } else if pressed.is_some() && slot.is_none() && clock {
                 b.push(Effect::Post(bus::Command::NotificationCenter));
             }
@@ -2198,6 +2280,7 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             if (wp.0 & 0xffff) as u32 == WA_INACTIVE {
                 with_view(hwnd, |b| {
                     if b.focus.take().is_some() | b.tray_focus.take().is_some() {
+                        b.focus_thumbs();
                         b.paint();
                     }
                 });
@@ -2245,7 +2328,8 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                     // SAFETY: our own timer.
                     let _ = unsafe { KillTimer(Some(hwnd), TIMER_THUMB_OPEN) };
                     let want = b.thumb_want.take();
-                    if let Some(i) = b.thumb_gate.due(want, b.hover, b.menu_up) {
+                    let focused = want.filter(|_| want == b.focus_slot() && !b.menu_up);
+                    if let Some(i) = focused.or_else(|| b.thumb_gate.due(want, b.hover, b.menu_up)) {
                         b.open_thumbs(i);
                     }
                 }

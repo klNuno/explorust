@@ -2,8 +2,8 @@
 //! `TrackPopupMenuEx`, owned by a hidden window that forwards the owner-draw and popup messages to
 //! the handler, and the command invocation shared with the Windows 11 menu.
 
-use super::{ClipboardRoute, log};
-use crate::ClipboardVerb;
+use super::{OwnerRoute, log};
+use crate::OwnerVerb;
 use std::cell::RefCell;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
@@ -113,7 +113,7 @@ fn track(cm: &IContextMenu, menu: HMENU, x: i32, y: i32) -> u32 {
     id
 }
 
-pub fn run(cm: &IContextMenu, menu: HMENU, owner: HWND, at: POINT, route: Option<&ClipboardRoute>, commands: &[(u32, ClipboardVerb)]) {
+pub fn run(cm: &IContextMenu, menu: HMENU, owner: HWND, at: POINT, route: Option<&OwnerRoute>, commands: &[(u32, OwnerVerb)]) {
     let id = track(cm, menu, at.x, at.y);
     let routed = commands.iter().find(|(command, _)| *command == id)
         .is_some_and(|(_, verb)| route.is_some_and(|handle| handle(*verb)));

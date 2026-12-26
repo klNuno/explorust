@@ -1,5 +1,7 @@
 //! Geometry and hit targets of our chrome at 100% scale.
 
+use crate::contextual::Extra;
+
 pub const TABSTRIP_H: f32 = 44.0;
 pub const NAVBAR_BOTTOM: f32 = 92.0;
 pub const CMDBAR_BOTTOM: f32 = 139.0;
@@ -63,6 +65,8 @@ pub enum Cmd {
     View,
     More,
     Details,
+    /// A button that comes with the folder or the selection.
+    Extra(Extra),
 }
 
 /// Icon buttons of the command bar: command, glyph, center x.
@@ -185,6 +189,36 @@ pub fn command_more_x(w: f32) -> f32 {
     if compact_commands(w) { 462.0 } else { CMD_MORE_CX }
 }
 
+/// A contextual button: its glyph's center, its label and what follows it, from its left edge.
+pub const EXTRA_GLYPH: f32 = 17.0;
+pub const EXTRA_TEXT: f32 = 33.0;
+pub const EXTRA_PAD: f32 = 10.0;
+
+/// The buttons of `extras`, as wide as `widths`, from View on, then See more: as many as leave it
+/// its place before Details. Nothing without a button.
+pub fn extra_spans(w: f32, extras: &[Extra], widths: impl Iterator<Item = f32>) -> Vec<HitSpan> {
+    if extras.is_empty() {
+        return Vec::new();
+    }
+    let details = if compact_commands(w) { 40.0 } else { CMD_DETAILS.2 };
+    let mut left = command_more_x(w) - CMD_BTN_W / 2.0 + 5.0;
+    let mut spans = Vec::new();
+    for (&extra, width) in extras.iter().zip(widths) {
+        if left + width + CMD_BTN_W > w - details {
+            break;
+        }
+        spans.push(HitSpan { left, right: left + width, hit: Hit::Cmd(Cmd::Extra(extra)) });
+        left += width + 2.0;
+    }
+    spans.push(HitSpan { left, right: left + CMD_BTN_W, hit: Hit::Cmd(Cmd::More) });
+    spans
+}
+
+/// The center of See more, after the contextual buttons.
+pub fn more_x(w: f32, extras: &[HitSpan]) -> f32 {
+    extras.iter().find(|span| span.hit == Hit::Cmd(Cmd::More)).map_or(command_more_x(w), |span| (span.left + span.right) / 2.0)
+}
+
 pub fn label_bounds(w: f32, cmd: Cmd, center: f32, left: f32, right: f32) -> (f32, f32, f32) {
     if compact_commands(w) {
         match cmd {
@@ -245,7 +279,8 @@ pub fn hit(x: f32, y: f32, w: f32, tabs: usize, active: usize, crumbs: &[HitSpan
         }
         let search = search_left(w);
         if x >= ADDR_X && x < search - 8.0 {
-            if let Some(button) = crumbs.iter().find(|button| x >= button.left && x < button.right) {
+            let shown = |button: &&HitSpan| !matches!(button.hit, Hit::Cmd(_)) && x >= button.left && x < button.right;
+            if let Some(button) = crumbs.iter().find(shown) {
                 return button.hit;
             }
             return Hit::Address;
@@ -258,6 +293,9 @@ pub fn hit(x: f32, y: f32, w: f32, tabs: usize, active: usize, crumbs: &[HitSpan
     if !within(y, CMD_CY, CMD_H) {
         return Hit::None;
     }
+    if let Some(button) = crumbs.iter().find(|span| matches!(span.hit, Hit::Cmd(_)) && x >= span.left && x < span.right) {
+        return button.hit;
+    }
     for (c, _, cx) in command_icons(share) {
         if within(x, cx, CMD_BTN_W) {
             return Hit::Cmd(c);
@@ -269,7 +307,7 @@ pub fn hit(x: f32, y: f32, w: f32, tabs: usize, active: usize, crumbs: &[HitSpan
             return Hit::Cmd(c);
         }
     }
-    if within(x, command_more_x(w), CMD_BTN_W) {
+    if !crumbs.iter().any(|span| span.hit == Hit::Cmd(Cmd::More)) && within(x, command_more_x(w), CMD_BTN_W) {
         return Hit::Cmd(Cmd::More);
     }
     let details_width = if compact_commands(w) { 40.0 } else { CMD_DETAILS.2 };

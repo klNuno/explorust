@@ -37,7 +37,7 @@ pub enum Action {
 /// `hover`, `depth` 0 for the root.
 pub fn on_key(entries: &[Entry], n_top: usize, hover: Option<Hit>, depth: usize, key: Key) -> Action {
     let row = match hover {
-        Some(Hit::Row(r)) => Some(r),
+        Some(Hit::Row(r) | Hit::Pin(r)) => Some(r),
         _ => None,
     };
     match key {
@@ -64,10 +64,12 @@ pub fn on_key(entries: &[Entry], n_top: usize, hover: Option<Hit>, depth: usize,
         Key::Right => match hover {
             Some(Hit::Top(i)) => Action::Select(Some(Hit::Top((i + 1) % n_top.max(1)))),
             Some(Hit::Row(r)) if entries[r].kind == Kind::Submenu && entries[r].enabled => Action::Open(r),
+            Some(Hit::Row(r)) if entries[r].pin.is_some() => Action::Select(Some(Hit::Pin(r))),
             _ => Action::None,
         },
         Key::Left => match hover {
             Some(Hit::Top(i)) => Action::Select(Some(Hit::Top((i + n_top.max(1) - 1) % n_top.max(1)))),
+            Some(Hit::Pin(r)) => Action::Select(Some(Hit::Row(r))),
             _ if depth > 0 => Action::Back,
             _ => Action::None,
         },
@@ -137,6 +139,19 @@ mod tests {
 
     fn row(i: usize) -> Option<Hit> {
         Some(Hit::Row(i))
+    }
+
+    #[test]
+    fn the_arrows_reach_a_destinations_pin_button() {
+        let e = [
+            Entry { id: 1, label: "Music".into(), enabled: true, pin: Some(false), ..Default::default() },
+            Entry { id: 2, label: "Close".into(), enabled: true, ..Default::default() },
+        ];
+        assert_eq!(on_key(&e, 0, Some(Hit::Row(0)), 0, Key::Right), Action::Select(Some(Hit::Pin(0))));
+        assert_eq!(on_key(&e, 0, Some(Hit::Pin(0)), 0, Key::Left), Action::Select(Some(Hit::Row(0))));
+        assert_eq!(on_key(&e, 0, Some(Hit::Pin(0)), 0, Key::Down), Action::Select(Some(Hit::Row(1))));
+        assert_eq!(on_key(&e, 0, Some(Hit::Pin(0)), 0, Key::Enter), Action::Activate(Hit::Pin(0)));
+        assert_eq!(on_key(&e, 0, Some(Hit::Row(1)), 0, Key::Right), Action::None);
     }
 
     #[test]

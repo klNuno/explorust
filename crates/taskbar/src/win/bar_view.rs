@@ -27,6 +27,8 @@ pub(super) struct View {
     pub thumbs: Option<ThumbFlyout>,
     /// The slot whose hover delay runs.
     pub thumb_want: Option<usize>,
+    /// Where the pointer was at its last move, on the screen.
+    pub pointer: u32,
     pub thumb_gate: HoverGate,
     /// Auto-hide slide: 0 hidden, 1 shown, where it goes, and when the last frame ran.
     pub shown: f32,
@@ -65,6 +67,7 @@ impl View {
             last_step: Instant::now(),
             thumbs: None,
             thumb_want: None,
+            pointer: 0,
             thumb_gate: HoverGate::default(),
             shown: if autohide { 0.0 } else { 1.0 },
             want_shown: !autohide,

@@ -13,6 +13,7 @@ pub mod anchor;
 pub mod appbar;
 pub mod appcommand;
 pub mod displays;
+pub mod drag_over;
 pub mod geom;
 pub mod icon_order;
 pub mod jump;

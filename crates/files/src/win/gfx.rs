@@ -206,6 +206,16 @@ impl Canvas {
         }
     }
 
+    /// A rounded outline `width` thick, inside `r`.
+    pub fn outline(&self, r: D2D_RECT_F, radius: f32, width: f32, c: impl Into<Ink>) {
+        if let Some(b) = self.brush(c) {
+            let half = width / 2.0;
+            let inside = D2D_RECT_F { left: r.left + half, top: r.top + half, right: r.right - half, bottom: r.bottom - half };
+            let rr = D2D1_ROUNDED_RECT { rect: inside, radiusX: radius, radiusY: radius };
+            unsafe { self.ctx.DrawRoundedRectangle(&rr, &b, width, None) };
+        }
+    }
+
     fn layout(&self, f: &Format, s: &str, width: f32) -> Option<IDWriteTextLayout> {
         let w: Vec<u16> = s.encode_utf16().collect();
         unsafe { self.sh.dwrite.CreateTextLayout(&w, &f.f, width.max(1.0), 100.0).ok() }

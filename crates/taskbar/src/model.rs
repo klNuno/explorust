@@ -61,6 +61,8 @@ pub(crate) fn app_key(key: &str) -> &str {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     Launch,
+    /// Another instance, as administrator.
+    LaunchElevated,
     Activate(Hwnd),
     Minimize(Hwnd),
     ChooseWindow,
@@ -177,7 +179,7 @@ impl Model {
         self.shortcut(g, new_instance)
     }
 
-    /// Keyboard shortcuts keep direct activation and cycling.
+    /// Keyboard shortcuts and Ctrl+click keep direct activation and cycling.
     pub(crate) fn shortcut(&self, g: &Group, new_instance: bool) -> Action {
         if new_instance || g.wins.is_empty() {
             return Action::Launch;

@@ -23,6 +23,8 @@ pub struct Entry {
     pub enabled: bool,
     pub checked: bool,
     pub radio: bool,
+    /// It can carry a mark, on or not: a menu of such rows keeps a column for it.
+    pub choice: bool,
     pub default: bool,
     /// The submenu handle (an HMENU as an integer) for `Kind::Submenu`.
     pub submenu: isize,
@@ -30,7 +32,14 @@ pub struct Entry {
     pub bitmap: Option<(u32, u32, Vec<u8>)>,
     /// The item is drawn by its handler (`MFT_OWNERDRAW`): no text came with it.
     pub owner_draw: bool,
+    /// A jump list destination: pinned to its list or not. It has a pin button and a menu.
+    pub pin: Option<bool>,
 }
+
+/// Added to the id of a destination: its pin button was picked.
+pub const PIN_BUTTON: u32 = 0x1000_0000;
+/// Added to the id of a destination: its own menu was asked (right click, the menu key).
+pub const ROW_MENU: u32 = 0x2000_0000;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Kind {
@@ -45,19 +54,44 @@ pub enum Kind {
 /// A row in an explorust command menu.
 pub enum CommandItem {
     Item(u32, String, char),
+    /// A command with its own icon: width, height, premultiplied BGRA.
+    Icon(u32, String, (u32, u32, Vec<u8>)),
+    /// A greyed command.
+    Disabled(String, char),
+    /// An option, on or off.
+    Check(u32, String, bool, char),
+    /// One choice of several, the current one with a bullet.
+    Radio(u32, String, bool, char),
     Header(String),
     Separator,
     Sub(String, Vec<CommandItem>, char),
+    /// A command that is a jump list destination, pinned to its list or not: it also answers with
+    /// its id and [`PIN_BUTTON`] or [`ROW_MENU`].
+    Destination(Box<CommandItem>, bool),
 }
 
 #[cfg(target_os = "windows")]
 pub(crate) fn command_rows(items: &[CommandItem], submenus: &mut Vec<Vec<Entry>>) -> Vec<Entry> {
     items.iter().map(|item| {
         let (raw, mut entry) = match item {
+            CommandItem::Destination(item, pinned) => {
+                let mut rows = command_rows(std::slice::from_ref(item), submenus);
+                return Entry { pin: Some(*pinned), ..rows.pop().unwrap_or_default() };
+            }
             CommandItem::Item(id, text, glyph) => (
                 text,
                 Entry { id: *id, enabled: true, glyph: Some(*glyph), ..Default::default() },
             ),
+            CommandItem::Icon(id, text, bitmap) => {
+                (text, Entry { id: *id, enabled: true, bitmap: Some(bitmap.clone()), ..Default::default() })
+            }
+            CommandItem::Check(id, text, on, glyph) => {
+                (text, Entry { id: *id, enabled: true, checked: *on, choice: true, glyph: Some(*glyph), ..Default::default() })
+            }
+            CommandItem::Radio(id, text, on, glyph) => {
+                (text, Entry { id: *id, enabled: true, checked: *on, radio: true, choice: true, glyph: Some(*glyph), ..Default::default() })
+            }
+            CommandItem::Disabled(text, glyph) => (text, Entry { glyph: Some(*glyph), ..Default::default() }),
             CommandItem::Header(text) => (text, Entry::default()),
             CommandItem::Separator => return Entry { kind: Kind::Separator, ..Default::default() },
             CommandItem::Sub(text, items, glyph) => {
@@ -386,6 +420,65 @@ pub fn tidy(list: Vec<Entry>) -> Vec<Entry> {
     out
 }
 
+/// The verb of Explorer's `Open in new tab`.
+pub const NEW_TAB: &str = "opennewtab";
+/// Its id, above the ones given to the handlers.
+pub const NEW_TAB_ID: u32 = 0x8000;
+
+/// `entries` with Explorer's `Open in new tab` above `Open in new window`. Windows' own command
+/// hides itself in any window but Explorer's, so a window with tabs adds the row and answers it.
+pub fn with_new_tab(mut entries: Vec<Entry>, langid: u16) -> Vec<Entry> {
+    let is = |e: &Entry, verb: &str| e.kind == Kind::Command && e.enabled && e.verb.eq_ignore_ascii_case(verb);
+    if let Some(at) = entries.iter().position(|e| is(e, "opennewwindow")) && !entries.iter().any(|e| is(e, NEW_TAB)) {
+        let label = if langid & 0x3FF == 0x0C { "Ouvrir dans un nouvel onglet" } else { "Open in new tab" };
+        entries.insert(at, Entry { id: NEW_TAB_ID, label: label.into(), verb: NEW_TAB.into(), enabled: true, ..Default::default() });
+    }
+    entries
+}
+
+/// The verb of the row that opens or closes a folder's branch in a navigation pane, and its id.
+pub const BRANCH: &str = "togglebranch";
+pub const BRANCH_ID: u32 = 0x8001;
+
+/// `entries` as Explorer's navigation pane shows them: no `Open`, which a click does there, and
+/// first the row that opens or closes the branch, for a folder that has one.
+pub fn for_branch(mut entries: Vec<Entry>, expanded: Option<bool>, langid: u16) -> Vec<Entry> {
+    entries.retain(|e| !e.verb.eq_ignore_ascii_case("open"));
+    if let Some(expanded) = expanded {
+        let (label, glyph) = match (expanded, langid & 0x3FF == 0x0C) {
+            (false, false) => ("Expand", '\u{F164}'),
+            (false, true) => ("D\u{E9}velopper", '\u{F164}'),
+            (true, false) => ("Collapse", '\u{F166}'),
+            (true, true) => ("R\u{E9}duire", '\u{F166}'),
+        };
+        let row = Entry { id: BRANCH_ID, label: label.into(), verb: BRANCH.into(), glyph: Some(glyph), enabled: true, ..Default::default() };
+        entries.splice(0..0, [row, Entry { kind: Kind::Separator, ..Default::default() }]);
+    }
+    entries
+}
+
+/// What `Entry::submenu` holds for `Compress to`, which no handler's menu backs, and the id of its
+/// first command.
+pub const COMPRESS_MENU: isize = -1;
+pub const COMPRESS_ID: u32 = 0x8010;
+
+/// `entries` with Explorer's `Compress to` where it has it: above `Copy as path`.
+pub fn with_compress(mut entries: Vec<Entry>, row: Entry) -> Vec<Entry> {
+    let at = entries.iter().position(|e| e.verb.eq_ignore_ascii_case("copyaspath")).unwrap_or(entries.len());
+    entries.insert(at, row);
+    entries
+}
+
+/// The tooltip of a destination's pin button.
+pub fn pin_tip(pinned: bool, langid: u16) -> &'static str {
+    match (pinned, langid & 0x3FF == 0x0C) {
+        (false, false) => "Pin to this list",
+        (false, true) => "\u{C9}pingler \u{E0} cette liste",
+        (true, false) => "Unpin from this list",
+        (true, true) => "D\u{E9}tacher de cette liste",
+    }
+}
+
 /// `Show more options` in the UI language (a LANGID's primary language, 0x0C French).
 pub fn more_label(langid: u16) -> &'static str {
     if langid & 0x3FF == 0x0C { "Afficher d\u{2019}autres options" } else { "Show more options" }
@@ -411,6 +504,8 @@ pub mod metrics {
     pub const MAX_W: f32 = 560.0;
     pub const RADIUS: f32 = 4.0;
     pub const CORNER_RADIUS: f32 = 8.0;
+    /// The pin button at the right of a destination, inside the row's highlight.
+    pub const PIN_W: f32 = 32.0;
 }
 
 /// Where each row sits, in DIPs from the menu's top left.
@@ -422,20 +517,56 @@ pub struct Layout {
     pub top: Vec<(f32, f32, f32, f32)>,
     /// Per entry, (y, h).
     pub rows: Vec<(f32, f32)>,
+    pub columns: Columns,
+}
+
+/// The left edges of a menu's columns, and its smallest width, in DIPs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Columns {
+    /// The check mark or bullet. Where the icon is, it takes the icon's place.
+    pub mark: f32,
+    pub icon: f32,
+    pub text: f32,
+    pub min: f32,
+    pub separator: f32,
+}
+
+impl Columns {
+    /// A context menu's.
+    pub const CONTEXT: Columns = Columns { mark: metrics::ICON_X, icon: metrics::ICON_X, text: metrics::TEXT_X, min: metrics::MIN_W, separator: metrics::SEP_H };
+
+    /// A command bar's menu, as wide as its rows: a column for marks when a row can carry one, a
+    /// column for icons when a row has one. Measured on Explorer's.
+    pub fn command_bar(entries: &[Entry]) -> Columns {
+        let marks = entries.iter().any(|e| e.choice);
+        let icons = entries.iter().any(|e| e.bitmap.is_some() || e.glyph.is_some_and(|glyph| glyph != ' '));
+        let (icon, text) = match (marks, icons) {
+            (true, true) => (43.0, 70.0),
+            (true, false) => (13.0, 43.0),
+            (false, true) => (13.0, 38.0),
+            (false, false) => (13.0, 17.0),
+        };
+        // Explorer's menus of choices are of another kind than the ones of commands.
+        let separator = if marks { 3.0 } else { metrics::SEP_H };
+        Columns { mark: 13.0, icon, text, min: 96.0, separator }
+    }
 }
 
 /// Lays out `n_top` top buttons and the entries, given each entry's measured label and shortcut
 /// widths.
-pub fn layout(n_top: usize, entries: &[Entry], widths: &[(f32, f32)]) -> Layout {
+pub fn layout(n_top: usize, entries: &[Entry], widths: &[(f32, f32)], columns: Columns) -> Layout {
     use metrics::*;
-    let mut width = MIN_W;
+    let mut width = columns.min;
     for (e, &(lw, sw)) in entries.iter().zip(widths) {
-        let mut w = TEXT_X + lw + RIGHT;
+        let mut w = columns.text + lw + RIGHT;
         if sw > 0.0 {
             w += SHORTCUT_GAP + sw;
         }
         if e.kind == Kind::Submenu {
             w += CHEVRON_W;
+        }
+        if e.pin.is_some() {
+            w += PIN_W - (RIGHT - INSET);
         }
         width = width.max(w);
     }
@@ -455,11 +586,11 @@ pub fn layout(n_top: usize, entries: &[Entry], widths: &[(f32, f32)]) -> Layout 
     }
     let mut rows = Vec::with_capacity(entries.len());
     for e in entries {
-        let h = if e.kind == Kind::Separator { SEP_H } else { ITEM_H };
+        let h = if e.kind == Kind::Separator { columns.separator } else { ITEM_H };
         rows.push((y, h));
         y += h;
     }
-    Layout { width, height: (y + PAD).ceil(), top, rows }
+    Layout { width, height: (y + PAD).ceil(), top, rows, columns }
 }
 
 /// What a point in the menu hits.
@@ -467,6 +598,8 @@ pub fn layout(n_top: usize, entries: &[Entry], widths: &[(f32, f32)]) -> Layout 
 pub enum Hit {
     Top(usize),
     Row(usize),
+    /// The pin button of a destination's row.
+    Pin(usize),
 }
 
 pub fn hit(l: &Layout, entries: &[Entry], x: f32, y: f32) -> Option<Hit> {
@@ -480,6 +613,9 @@ pub fn hit(l: &Layout, entries: &[Entry], x: f32, y: f32) -> Option<Hit> {
     }
     for (i, &(ry, rh)) in l.rows.iter().enumerate() {
         if y >= ry && y < ry + rh {
+            if entries[i].pin.is_some() && x >= l.width - metrics::INSET - metrics::PIN_W {
+                return Some(Hit::Pin(i));
+            }
             return (entries[i].kind != Kind::Separator).then_some(Hit::Row(i));
         }
     }
@@ -532,6 +668,14 @@ pub fn place(x: i32, y: i32, w: i32, h: i32, area: (i32, i32, i32, i32)) -> (i32
     (px, py)
 }
 
+/// Where a menu a button opens goes: under the point, centered on it or ending at it, inside the
+/// work area.
+pub fn place_under(x: i32, y: i32, w: i32, h: i32, centered: bool, area: (i32, i32, i32, i32)) -> (i32, i32) {
+    let (l, t, r, b) = area;
+    let left = if centered { x - w / 2 } else { x - w };
+    (left.clamp(l, (r - w).max(l)), y.clamp(t, (b - h).max(t)))
+}
+
 /// Where a submenu of size (w, h) opens beside its parent row (row rect in screen pixels).
 pub fn place_sub(row: (i32, i32, i32, i32), w: i32, h: i32, area: (i32, i32, i32, i32), overlap: i32) -> (i32, i32) {
     let (rl, rt, rr, _) = row;
@@ -544,6 +688,19 @@ pub fn place_sub(row: (i32, i32, i32, i32), w: i32, h: i32, area: (i32, i32, i32
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_destination_has_a_pin_button_at_its_right() {
+        let entries = [
+            Entry { id: 7, label: "Desktop".into(), enabled: true, pin: Some(true), ..Default::default() },
+            Entry { id: 8, label: "Task".into(), enabled: true, ..Default::default() },
+        ];
+        let l = layout(0, &entries, &[(60.0, 0.0), (30.0, 0.0)], Columns::CONTEXT);
+        let y = |i: usize| l.rows[i].0 + l.rows[i].1 / 2.0;
+        assert_eq!(hit(&l, &entries, l.width - 20.0, y(0)), Some(Hit::Pin(0)));
+        assert_eq!(hit(&l, &entries, l.width - 60.0, y(0)), Some(Hit::Row(0)));
+        assert_eq!(hit(&l, &entries, l.width - 20.0, y(1)), Some(Hit::Row(1)));
+    }
 
     #[test]
     fn the_access_key_position_is_the_letter_after_the_ampersand() {
@@ -601,6 +758,31 @@ mod tests {
     }
 
     #[test]
+    fn a_navigation_pane_folder_has_its_branch_first_and_no_open() {
+        let folder = vec![
+            Entry { id: 5, label: "Open".into(), verb: "open".into(), enabled: true, ..Default::default() },
+            Entry { id: 6, label: "Open in new window".into(), verb: "opennewwindow".into(), enabled: true, ..Default::default() },
+        ];
+        let labels = |expanded, langid| for_branch(folder.clone(), expanded, langid).into_iter().map(|e| e.label).collect::<Vec<_>>();
+        assert_eq!(labels(None, 0x409), ["Open in new window"]);
+        assert_eq!(labels(Some(true), 0x409), ["Collapse", "", "Open in new window"]);
+        assert_eq!(labels(Some(false), 0x40C)[0], "D\u{E9}velopper");
+    }
+
+    #[test]
+    fn a_folder_opens_in_a_new_tab_above_a_new_window() {
+        let folder = vec![cmd(1, "&Open", "open"), cmd(2, "Op&en in new window", "opennewwindow"), cmd(3, "Pin to Start", "pintostart")];
+        let labels = |e: &[Entry]| e.iter().map(|e| e.label.clone()).collect::<Vec<_>>();
+        let with = with_new_tab(folder.clone(), 0x409);
+        assert_eq!(labels(&with), ["Open", "Open in new tab", "Open in new window", "Pin to Start"]);
+        assert_eq!((with[1].id, with[1].verb.as_str(), with[1].enabled), (NEW_TAB_ID, "opennewtab", true));
+        assert_eq!(with_new_tab(folder, 0x40C)[1].label, "Ouvrir dans un nouvel onglet");
+        assert_eq!(with_new_tab(with.clone(), 0x409), with, "a row Windows already gives stays alone");
+        let file = vec![cmd(1, "&Open", "open"), cmd(2, "Edit", "edit")];
+        assert_eq!(with_new_tab(file.clone(), 0x409), file, "a file has no tab");
+    }
+
+    #[test]
     fn keyboard_anchor_in_the_item() {
         let view = (100, 100, 900, 700);
         assert_eq!(keyboard_anchor((110, 130, 710, 152), view), Some((230, 141)));
@@ -632,7 +814,7 @@ mod tests {
     #[test]
     fn layout_and_hits() {
         let entries = vec![cmd(1, "Open", "open"), sep(), cmd(2, "Properties", "properties")];
-        let l = layout(2, &entries, &[(40.0, 0.0), (0.0, 0.0), (70.0, 40.0)]);
+        let l = layout(2, &entries, &[(40.0, 0.0), (0.0, 0.0), (70.0, 40.0)], Columns::CONTEXT);
         assert_eq!(l.width, metrics::MIN_W);
         assert_eq!(l.top.len(), 2);
         let (y0, h0) = l.rows[0];
@@ -641,7 +823,7 @@ mod tests {
         assert_eq!(hit(&l, &entries, 100.0, y1 + h1 / 2.0), None);
         let (bx, by, _, _) = l.top[1];
         assert_eq!(hit(&l, &entries, bx + 1.0, by + 1.0), Some(Hit::Top(1)));
-        let wide = layout(0, &entries, &[(600.0, 0.0), (0.0, 0.0), (70.0, 200.0)]);
+        let wide = layout(0, &entries, &[(600.0, 0.0), (0.0, 0.0), (70.0, 200.0)], Columns::CONTEXT);
         assert_eq!(wide.width, metrics::MAX_W);
     }
 
@@ -685,5 +867,36 @@ mod tests {
         let labels: Vec<&str> = l.iter().map(|e| e.label.as_str()).collect();
         assert_eq!(labels, ["Open", "", "Properties", "", "Show more options"]);
         assert!(r.get("bg:files").is_none());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_command_bar_menu_has_only_the_columns_its_rows_use() {
+        let rows = |items: &[CommandItem]| command_rows(items, &mut Vec::new());
+        let name = || String::from("Name");
+        let sort = rows(&[CommandItem::Radio(1, name(), true, ' '), CommandItem::Sub(name(), vec![], ' ')]);
+        let view = rows(&[CommandItem::Radio(1, name(), false, 'x'), CommandItem::Check(2, name(), true, 'y')]);
+        let more = rows(&[CommandItem::Item(1, name(), 'x')]);
+        let [sort, view, more] = [sort, view, more].map(|rows: Vec<Entry>| Columns::command_bar(&rows));
+        assert!(sort.text > sort.mark && sort.text < view.text);
+        assert!(view.mark < view.icon && view.icon < view.text);
+        assert!(more.text < sort.text);
+    }
+
+    #[test]
+    fn a_button_s_menu_stays_in_the_work_area() {
+        let area = (0, 0, 1000, 700);
+        assert_eq!(place_under(500, 100, 200, 300, true, area), (400, 100));
+        assert_eq!(place_under(500, 100, 200, 300, false, area), (300, 100));
+        assert_eq!(place_under(50, 600, 200, 300, true, area), (0, 400));
+    }
+
+    #[test]
+    fn compress_to_stands_above_copy_as_path() {
+        let entry = |verb: &str| Entry { verb: verb.into(), ..Default::default() };
+        let row = Entry { submenu: COMPRESS_MENU, ..Default::default() };
+        let place = |entries: Vec<Entry>| with_compress(entries, row.clone()).iter().position(|e| e.submenu == COMPRESS_MENU);
+        assert_eq!(place(vec![entry("open"), entry("copyaspath"), entry("properties")]), Some(1));
+        assert_eq!(place(vec![entry("open")]), Some(1));
     }
 }

@@ -110,6 +110,9 @@ mod win {
             };
             if r == ERROR_SUCCESS {
                 ok &= set(key, handler::MARKER, "1");
+                for (name, value) in handler::values(&verb) {
+                    ok &= set(key, name, value);
+                }
                 unsafe {
                     let _ = RegCloseKey(key);
                 }

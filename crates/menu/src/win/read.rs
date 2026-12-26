@@ -1,7 +1,7 @@
 //! Reads an HMENU a context menu handler filled: text, verb, state, bitmap and submenus.
 
 use crate::model::{Entry, Kind, mnemonic_at, parse_label};
-use crate::ClipboardVerb;
+use crate::OwnerVerb;
 use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, GetDIBits, GetObjectW, HBITMAP,
@@ -25,12 +25,12 @@ pub fn verb(cm: &IContextMenu, offset: u32) -> String {
 }
 
 /// Cut, Copy and Paste are top-level shell commands. Resolve them while the popup is filled.
-pub fn clipboard_ids(cm: &IContextMenu, menu: HMENU) -> Vec<(u32, ClipboardVerb)> {
+pub fn owned_ids(cm: &IContextMenu, menu: HMENU) -> Vec<(u32, OwnerVerb)> {
     unsafe {
         (0..GetMenuItemCount(Some(menu)).max(0))
             .map(|row| GetMenuItemID(menu, row))
             .filter(|&id| (super::FIRST..=super::LAST).contains(&id))
-            .filter_map(|id| ClipboardVerb::from_canonical(&verb(cm, id - super::FIRST)).map(|verb| (id, verb)))
+            .filter_map(|id| OwnerVerb::from_canonical(&verb(cm, id - super::FIRST)).map(|verb| (id, verb)))
             .collect()
     }
 }
@@ -92,10 +92,12 @@ pub fn entries(cm: &IContextMenu, menu: HMENU, first: u32) -> Vec<Entry> {
                 enabled: mii.fState.0 & (MFS_DISABLED.0 | MFS_GRAYED.0) == 0,
                 checked: mii.fState.0 & MFS_CHECKED.0 != 0,
                 radio: mii.fType.0 & MFT_RADIOCHECK.0 != 0,
+                choice: false,
                 default: !sub && default != u32::MAX && default == mii.wID,
                 submenu: mii.hSubMenu.0 as isize,
                 bitmap,
                 owner_draw,
+                pin: None,
             });
         }
         out

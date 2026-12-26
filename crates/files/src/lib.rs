@@ -18,9 +18,15 @@
 #[cfg(any(test, target_os = "windows"))]
 mod address;
 #[cfg(any(test, target_os = "windows"))]
+mod automation;
+#[cfg(any(test, target_os = "windows"))]
 mod chrome_look;
 #[cfg(any(test, target_os = "windows"))]
+mod command_line;
+#[cfg(any(test, target_os = "windows"))]
 mod completions;
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+mod contextual;
 #[cfg(any(test, target_os = "windows"))]
 mod cut;
 #[cfg(any(test, target_os = "windows"))]
@@ -41,11 +47,19 @@ mod scope;
 #[cfg(any(test, target_os = "windows"))]
 mod search_delivery;
 #[cfg(any(test, target_os = "windows"))]
+mod shortcuts;
+#[cfg(any(test, target_os = "windows"))]
 mod start_folder;
+#[cfg(any(test, target_os = "windows"))]
+mod stops;
+#[cfg(any(test, target_os = "windows"))]
+mod tab_menu;
 pub mod text;
 pub mod uri;
 #[cfg(any(test, target_os = "windows"))]
 mod view_mode;
+#[cfg(any(test, target_os = "windows"))]
+mod zoom;
 
 #[cfg(target_os = "windows")]
 mod win;

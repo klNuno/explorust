@@ -109,6 +109,12 @@ pub enum Command {
     /// HWND), or stop (0): the emoji panel is driven from the keyboard while the app it types in
     /// stays in front. Answered by the hook with `MSG_LENT_KEY`.
     LendKeys = 35,
+    /// Win+Alt+number: open the slot's jump list.
+    TaskbarNthMenu = 36,
+    /// Win+comma: see the desktop through the windows (lParam 1) until Win goes up (0).
+    DesktopPeek = 37,
+    /// Win+Ctrl+Shift+number: launch the slot's app as administrator.
+    TaskbarNthAdmin = 38,
 }
 
 impl Command {
@@ -150,6 +156,9 @@ impl Command {
             33 => WinA,
             34 => HoldKeys,
             35 => LendKeys,
+            36 => TaskbarNthMenu,
+            37 => DesktopPeek,
+            38 => TaskbarNthAdmin,
             _ => return None,
         })
     }
@@ -163,7 +172,9 @@ impl Command {
             | DesktopNew | DesktopSwitch | DesktopClose | SnapLayouts => Owner::Switcher,
             NotificationCenter | QuickSettings => Owner::Notify,
             ClipboardHistory | EmojiPanel => Owner::Panels,
-            WinX | TaskbarNth | TaskbarNthNew | TaskbarNthRecent | TaskbarFocus | TrayFocus => Owner::Taskbar,
+            WinX | TaskbarNth | TaskbarNthNew | TaskbarNthRecent | TaskbarNthMenu | TaskbarNthAdmin | TaskbarFocus | TrayFocus | DesktopPeek => {
+                Owner::Taskbar
+            }
             FilesOpen => Owner::Files,
             ShowDesktop | DesktopMinimize | DesktopRestore => Owner::Desktop,
             ShellAction => Owner::Shell,
@@ -499,12 +510,12 @@ mod tests {
 
     #[test]
     fn every_command_round_trips() {
-        for v in 1..=35 {
+        for v in 1..=38 {
             let c = Command::from_u32(v).unwrap();
             assert_eq!(c as u32, v);
         }
         assert!(Command::from_u32(0).is_none());
-        assert!(Command::from_u32(36).is_none());
+        assert!(Command::from_u32(39).is_none());
         assert_eq!(Command::DesktopMinimize.owner(), Owner::Desktop);
         assert_eq!(Command::DesktopRestore.owner(), Owner::Desktop);
         assert_eq!(Command::TaskbarNthNew.owner(), Owner::Taskbar);

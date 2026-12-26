@@ -449,6 +449,7 @@ impl Drop for ThumbFlyout {
     fn drop(&mut self) {
         self.end_peek();
         unregister(&mut self.thumbs);
+        super::drops::revoke(self.hwnd);
         // SAFETY: the window this flyout owns.
         let _ = unsafe { DestroyWindow(self.hwnd) };
     }

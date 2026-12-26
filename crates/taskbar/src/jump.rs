@@ -1,25 +1,88 @@
-//! A button's jump list as data, in Windows' order: the app's pinned items, its recent (or
-//! frequent) items, its tasks, then the app name (starts a new instance), pin or unpin, and close
-//! window or close all windows. Menu ids say which list an item came from.
+//! A button's jump list as data, in Windows' order: the app's pinned items, then the categories the
+//! app gave (its own, recent or frequent items, its tasks) or its recent items when it gave none,
+//! then the app name (starts a new instance), pin or unpin, and close window or close all windows.
 
 pub const ID_LAUNCH: u32 = 1;
 pub const ID_PIN: u32 = 2;
 pub const ID_CLOSE: u32 = 3;
 pub const ID_END_TASK: u32 = 4;
 pub const ID_UNPIN: u32 = 5;
-pub const ID_PINNED: u32 = 100;
-pub const ID_RECENT: u32 = 300;
-pub const ID_TASK: u32 = 500;
+/// The items of every section, numbered through the whole list.
+pub const ID_ITEM: u32 = 100;
+const MAX_ITEMS: usize = 400;
+/// Windows' own number of destinations per category. Tasks are all shown.
 const MAX_PER_LIST: usize = 10;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Title {
+    Pinned,
+    Recent,
+    Frequent,
+    Tasks,
+    /// A category the app named itself.
+    Named(String),
+}
+
+impl Title {
+    fn text(&self, french: bool) -> String {
+        let t = |en: &str, fr: &str| if french { fr } else { en }.to_string();
+        match self {
+            Title::Pinned => t("Pinned", "Épinglé"),
+            Title::Recent => t("Recent", "Récent"),
+            Title::Frequent => t("Frequent", "Fréquent"),
+            Title::Tasks => t("Tasks", "Tâches"),
+            Title::Named(name) => name.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Section<T> {
+    pub title: Title,
+    pub items: Vec<T>,
+}
+
+/// Puts a jump list in Windows' order. `categories`: what the app gave, `recent`: its recent items
+/// (the frequent ones for File Explorer), shown when it gave nothing. A pinned item is not repeated
+/// in the recent ones: `same` tells whether two items open the same thing.
+pub fn sections<T>(
+    pinned: Vec<T>, categories: Option<Vec<Section<T>>>, recent: Section<T>, same: impl Fn(&T, &T) -> bool,
+) -> Vec<Section<T>> {
+    let mut out = vec![Section { title: Title::Pinned, items: pinned }];
+    out.extend(categories.unwrap_or_else(|| vec![recent]));
+    let (pinned, rest) = out.split_first_mut().expect("the pinned section");
+    for section in rest {
+        section.items.retain(|item| section.title == Title::Tasks || !pinned.items.iter().any(|p| same(p, item)));
+        if section.title != Title::Tasks {
+            section.items.truncate(MAX_PER_LIST);
+        }
+    }
+    out.retain(|section| !section.items.is_empty());
+    out
+}
+
+pub const PROGRAM_FILES: &str = "{6D809377-6AF0-444B-8957-A3773F02200E}";
+pub const PROGRAM_FILES_X86: &str = "{7C5A40EF-A0FB-4BFC-874A-C0F2E0B9FA8E}";
+pub const SYSTEM: &str = "{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}";
+pub const WINDOWS: &str = "{F38BF404-1D43-42F2-9305-67DE0B28FC23}";
+
+/// The id Windows files the jump list of a program under when the program gives none: its path, with
+/// the known folder it is in as a GUID. `folders`: (path, GUID), a folder before the one it is in.
+pub fn implicit_id(path: &str, folders: &[(&str, &str)]) -> String {
+    folders
+        .iter()
+        .find_map(|(folder, guid)| {
+            let (start, rest) = (path.get(..folder.len())?, path.get(folder.len()..)?);
+            (start.eq_ignore_ascii_case(folder) && rest.starts_with('\\')).then(|| format!("{guid}{rest}"))
+        })
+        .unwrap_or_else(|| path.to_string())
+}
 
 #[derive(Default)]
 pub struct Input {
     pub app: String,
-    pub pinned_items: Vec<String>,
-    pub recent: Vec<String>,
-    /// True when `recent` holds the frequent list (apps that ask for it).
-    pub frequent: bool,
-    pub tasks: Vec<String>,
+    /// The labels of each section, from [`sections`].
+    pub sections: Vec<Section<String>>,
     pub pinned_to_bar: bool,
     pub windows: usize,
     /// Settings > System > For developers > End task is on.
@@ -28,8 +91,10 @@ pub struct Input {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Entry {
-    Header(&'static str),
+    Header(String),
     Item(u32, String),
+    /// A document or folder of a list, pinned to it or not.
+    Destination(u32, String, bool),
     Separator,
 }
 
@@ -41,21 +106,32 @@ pub enum Pick {
     Unpin,
     Close,
     EndTask,
-    Pinned(usize),
-    Recent(usize),
-    Task(usize),
+    /// The nth item of all the sections.
+    Item(usize),
+    /// Its pin button, and its own menu.
+    PinItem(usize),
+    ItemMenu(usize),
 }
 
+/// Added to an item's id by the menu (`menu::model`): its pin button, its own menu.
+pub const PIN_BUTTON: u32 = 0x1000_0000;
+pub const ROW_MENU: u32 = 0x2000_0000;
+
 pub fn pick(id: u32) -> Option<Pick> {
+    if id & (PIN_BUTTON | ROW_MENU) != 0 {
+        return match pick(id & !(PIN_BUTTON | ROW_MENU))? {
+            Pick::Item(n) if id & PIN_BUTTON != 0 => Some(Pick::PinItem(n)),
+            Pick::Item(n) => Some(Pick::ItemMenu(n)),
+            _ => None,
+        };
+    }
     Some(match id {
         ID_LAUNCH => Pick::Launch,
         ID_PIN => Pick::Pin,
         ID_UNPIN => Pick::Unpin,
         ID_CLOSE => Pick::Close,
         ID_END_TASK => Pick::EndTask,
-        i if (ID_PINNED..ID_RECENT).contains(&i) => Pick::Pinned((i - ID_PINNED) as usize),
-        i if (ID_RECENT..ID_TASK).contains(&i) => Pick::Recent((i - ID_RECENT) as usize),
-        i if (ID_TASK..ID_TASK + 200).contains(&i) => Pick::Task((i - ID_TASK) as usize),
+        i if (ID_ITEM..ID_ITEM + MAX_ITEMS as u32).contains(&i) => Pick::Item((i - ID_ITEM) as usize),
         _ => return None,
     })
 }
@@ -70,23 +146,47 @@ fn plain(s: &str) -> String {
     s.replace('&', "&&")
 }
 
+/// What the menu of a destination offers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ItemVerb {
+    Open,
+    Pin,
+    Unpin,
+    Remove,
+    Properties,
+}
+
+/// The menu of a destination, in Windows' order: a pinned one is unpinned, not removed.
+pub fn item_menu(pinned: bool, french: bool) -> Vec<(ItemVerb, &'static str)> {
+    let t = |en: &'static str, fr: &'static str| if french { fr } else { en };
+    let mut out = vec![(ItemVerb::Open, t("Open", "Ouvrir"))];
+    if pinned {
+        out.push((ItemVerb::Unpin, t("Unpin from this list", "Détacher de cette liste")));
+    } else {
+        out.push((ItemVerb::Pin, t("Pin to this list", "Épingler à cette liste")));
+        out.push((ItemVerb::Remove, t("Remove from this list", "Supprimer de cette liste")));
+    }
+    out.push((ItemVerb::Properties, t("Properties", "Propriétés")));
+    out
+}
+
 pub fn build(i: &Input, french: bool) -> Vec<Entry> {
     let t = |en: &'static str, fr: &'static str| if french { fr } else { en };
     let mut out = Vec::new();
-    let section = |out: &mut Vec<Entry>, title: &'static str, items: &[String], base: u32| {
-        if items.is_empty() {
-            return;
+    let mut id = ID_ITEM;
+    for section in &i.sections {
+        out.push(Entry::Header(section.title.text(french)));
+        for label in &section.items {
+            out.push(match section.title {
+                Title::Tasks => Entry::Item(id, plain(label)),
+                _ => Entry::Destination(id, plain(label), section.title == Title::Pinned),
+            });
+            id += 1;
         }
-        out.push(Entry::Header(title));
-        for (n, s) in items.iter().take(MAX_PER_LIST).enumerate() {
-            out.push(Entry::Item(base + n as u32, plain(s)));
-        }
+    }
+    if !out.is_empty() {
         out.push(Entry::Separator);
-    };
-    section(&mut out, t("Pinned", "Épinglé"), &i.pinned_items, ID_PINNED);
-    let recent_title = if i.frequent { t("Frequent", "Fréquent") } else { t("Recent", "Récent") };
-    section(&mut out, recent_title, &i.recent, ID_RECENT);
-    section(&mut out, t("Tasks", "Tâches"), &i.tasks, ID_TASK);
+    }
     out.push(Entry::Item(ID_LAUNCH, plain(&i.app)));
     let (id, pin) = if i.pinned_to_bar {
         (ID_UNPIN, t("Unpin from taskbar", "Détacher de la barre des tâches"))
@@ -150,29 +250,57 @@ mod tests {
         );
     }
 
+    fn section(title: Title, items: &[&str]) -> Section<String> {
+        Section { title, items: items.iter().map(|s| s.to_string()).collect() }
+    }
+
     #[test]
-    fn sections_in_order() {
+    fn sections_follow_each_other_and_a_separator_ends_them() {
         let i = Input {
             app: "A & B".into(),
-            pinned_items: vec!["p".into()],
-            recent: (0..12).map(|n| format!("r{n}")).collect(),
-            tasks: vec!["New window".into()],
+            sections: vec![section(Title::Pinned, &["p & q"]), section(Title::Tasks, &["New window", "New tab"])],
             pinned_to_bar: true,
             windows: 2,
             ..Default::default()
         };
-        let e = build(&i, true);
-        assert_eq!(e[0], Entry::Header("Épinglé"));
-        assert_eq!(e[1], Entry::Item(ID_PINNED, "p".into()));
-        assert_eq!(e[2], Entry::Separator);
-        assert_eq!(e[3], Entry::Header("Récent"));
-        assert_eq!(e[4 + 9], Entry::Item(ID_RECENT + 9, "r9".into()));
-        assert_eq!(e[14], Entry::Separator);
-        assert_eq!(e[15], Entry::Header("Tâches"));
-        assert_eq!(e[16], Entry::Item(ID_TASK, "New window".into()));
-        assert_eq!(e[18], Entry::Item(ID_LAUNCH, "A && B".into()));
-        assert_eq!(e[19], Entry::Item(ID_UNPIN, "Détacher de la barre des tâches".into()));
-        assert_eq!(e[20], Entry::Item(ID_CLOSE, "Fermer toutes les fenêtres".into()));
+        assert_eq!(
+            build(&i, true),
+            [
+                Entry::Header("Épinglé".into()),
+                Entry::Destination(ID_ITEM, "p && q".into(), true),
+                Entry::Header("Tâches".into()),
+                Entry::Item(ID_ITEM + 1, "New window".into()),
+                Entry::Item(ID_ITEM + 2, "New tab".into()),
+                Entry::Separator,
+                Entry::Item(ID_LAUNCH, "A && B".into()),
+                Entry::Item(ID_UNPIN, "Détacher de la barre des tâches".into()),
+                Entry::Item(ID_CLOSE, "Fermer toutes les fenêtres".into()),
+            ]
+        );
+        assert_eq!(pick(ID_ITEM + 2), Some(Pick::Item(2)));
+    }
+
+    #[test]
+    fn a_pinned_item_is_not_repeated_among_the_frequent_ones() {
+        let frequent = section(Title::Frequent, &["Desktop", "Public", "Music"]);
+        let got = sections(vec!["Desktop".to_string(), "Music".to_string()], None, frequent, |a, b| a == b);
+        assert_eq!(got, [section(Title::Pinned, &["Desktop", "Music"]), section(Title::Frequent, &["Public"])]);
+    }
+
+    #[test]
+    fn the_apps_own_categories_replace_the_recent_items() {
+        let many: Vec<String> = (0..12).map(|n| format!("r{n}")).collect();
+        let own = vec![
+            Section { title: Title::Named("Bookmarks".into()), items: many.clone() },
+            Section { title: Title::Tasks, items: many.clone() },
+            section(Title::Recent, &[]),
+        ];
+        let got = sections(Vec::new(), Some(own), section(Title::Recent, &["x"]), |a, b| a == b);
+        assert_eq!(got.len(), 2, "empty sections are left out: {got:?}");
+        assert_eq!((got[0].title.text(false).as_str(), got[0].items.len()), ("Bookmarks", 10));
+        assert_eq!((got[1].title.text(false).as_str(), got[1].items.len()), ("Tasks", 12));
+        let recent = sections(Vec::new(), None, section(Title::Recent, &["x"]), |a, b| a == b);
+        assert_eq!(recent, [section(Title::Recent, &["x"])]);
     }
 
     #[test]
@@ -199,10 +327,25 @@ mod tests {
 
     #[test]
     fn picks() {
-        assert_eq!(pick(ID_RECENT + 3), Some(Pick::Recent(3)));
-        assert_eq!(pick(ID_PINNED), Some(Pick::Pinned(0)));
-        assert_eq!(pick(ID_TASK + 1), Some(Pick::Task(1)));
+        assert_eq!(pick(ID_ITEM), Some(Pick::Item(0)));
         assert_eq!(pick(ID_CLOSE), Some(Pick::Close));
         assert_eq!(pick(0), None);
+        assert_eq!(pick((ID_ITEM + 3) | PIN_BUTTON), Some(Pick::PinItem(3)));
+        assert_eq!(pick((ID_ITEM + 3) | ROW_MENU), Some(Pick::ItemMenu(3)));
+        assert_eq!(pick(ID_CLOSE | PIN_BUTTON), None);
+    }
+
+    #[test]
+    fn a_program_without_an_id_is_known_by_its_folder() {
+        let folders = [
+            (r"C:\Program Files (x86)", PROGRAM_FILES_X86), (r"C:\Program Files", PROGRAM_FILES),
+            (r"C:\Windows\System32", SYSTEM), (r"C:\Windows", WINDOWS),
+        ];
+        let id = |path: &str| implicit_id(path, &folders);
+        assert_eq!(id(r"c:\program files\VideoLAN\vlc.exe"), r"{6D809377-6AF0-444B-8957-A3773F02200E}\VideoLAN\vlc.exe");
+        assert_eq!(id(r"C:\Program Files (x86)\a\b.exe"), r"{7C5A40EF-A0FB-4BFC-874A-C0F2E0B9FA8E}\a\b.exe");
+        assert_eq!(id(r"C:\Windows\System32\cmd.exe"), r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\cmd.exe");
+        assert_eq!(id(r"D:\Games\g.exe"), r"D:\Games\g.exe");
+        assert_eq!(id(r"C:\Windowsold\g.exe"), r"C:\Windowsold\g.exe");
     }
 }

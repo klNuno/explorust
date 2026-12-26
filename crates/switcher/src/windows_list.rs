@@ -21,6 +21,10 @@ pub struct Entry {
     pub exe: String,
 }
 
+/// Our File Explorer's windows carry Windows' own File Explorer icon, as on the taskbar.
+const FILES_CLASS: &str = "explorust.FilesWindow";
+const EXPLORER_ID: &str = "Microsoft.Windows.Explorer";
+
 fn class_name(hwnd: HWND) -> String {
     let mut buf = [0u16; 128];
     // SAFETY: fills a local buffer.
@@ -70,13 +74,18 @@ pub fn entry(hwnd: HWND, own: HWND) -> Option<Entry> {
     let pid = pid_of(hwnd);
     let exe = items::process_path(pid).unwrap_or_default();
     let aumid = if class == "ApplicationFrameWindow" {
+        if shelldata::app_views::is_dialog_frame(hwnd) {
+            return None;
+        }
         // A frame shows its app's CoreWindow; with none it is an empty or suspended frame.
         // SAFETY: a child lookup by class.
         let core = unsafe { FindWindowExW(Some(hwnd), None, w!("Windows.UI.Core.CoreWindow"), None) }.ok();
         let core_aumid = core.filter(|c| !c.is_invalid()).and_then(|c| items::process_app_id(pid_of(c)));
         Some(items::window_app_id(hwnd).or(core_aumid)?)
     } else {
-        items::window_app_id(hwnd).or_else(|| items::process_app_id(pid))
+        items::window_app_id(hwnd)
+            .or_else(|| (class == FILES_CLASS).then(|| EXPLORER_ID.to_string()))
+            .or_else(|| items::process_app_id(pid))
     };
     let key = aumid.clone().unwrap_or_else(|| exe.clone()).to_lowercase();
     Some(Entry { hwnd, title, key, aumid, exe })

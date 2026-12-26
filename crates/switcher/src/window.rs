@@ -454,6 +454,10 @@ fn on_next(back: bool, persistent: bool) {
         s.orig = unsafe { GetForegroundWindow() };
         s.entries = wl::snapshot(s.panel);
         s.keep_icons();
+        if s.entries.is_empty() {
+            log::line("next: no window to switch to");
+            return None;
+        }
         s.sel = model::first(s.entries.len(), back);
         s.phase = Phase::Pending;
         // SAFETY: timers on our own command window.
@@ -718,7 +722,8 @@ fn on_mouse_move(hwnd: HWND, lp: LPARAM) {
     });
 }
 
-fn on_click(lp: LPARAM) {
+/// A click on a tile goes to its window, a middle click closes it, as in Windows' own views.
+fn on_click(lp: LPARAM, middle: bool) {
     enum Act {
         None,
         Commit,
@@ -730,7 +735,7 @@ fn on_click(lp: LPARAM) {
         }
         let (x, y) = dips(lp, s.scale);
         let Some(i) = s.layout.hit(x, y) else { return Act::None };
-        if s.layout.tiles[i].close().contains(x, y) {
+        if middle || s.layout.tiles[i].close().contains(x, y) {
             let e = &s.entries[i];
             return Act::Close(e.hwnd, e.title.clone());
         }
@@ -812,8 +817,8 @@ unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             });
             LRESULT(0)
         }
-        WM_LBUTTONUP => {
-            on_click(lp);
+        WM_LBUTTONUP | WM_MBUTTONUP => {
+            on_click(lp, msg == WM_MBUTTONUP);
             LRESULT(0)
         }
         WM_TIMER if wp.0 == T_ANIM => {

@@ -6,6 +6,7 @@ mod app_resolver;
 mod audio;
 mod bar;
 mod context;
+mod drops;
 mod embedded;
 mod focus_back;
 mod fullscreen;

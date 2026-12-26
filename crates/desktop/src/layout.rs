@@ -121,9 +121,22 @@ pub fn view_flags(saved: Option<u32>, hide_icons: bool) -> u32 {
     f
 }
 
+/// Ctrl+Shift+N, a new folder.
+pub fn new_folder_keys(vk: u16, ctrl: bool, shift: bool, alt: bool) -> bool {
+    vk == b'N' as u16 && ctrl && shift && !alt
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ctrl_shift_n_makes_a_folder() {
+        assert!(new_folder_keys(0x4E, true, true, false));
+        assert!(!new_folder_keys(0x4E, true, false, false));
+        assert!(!new_folder_keys(0x4E, true, true, true), "AltGr+Shift+N types a character");
+        assert!(!new_folder_keys(0x4D, true, true, false));
+    }
 
     #[test]
     fn registry_styles() {

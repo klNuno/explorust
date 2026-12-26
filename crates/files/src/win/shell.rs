@@ -4,14 +4,16 @@
 
 use std::{collections::HashSet, ffi::c_void};
 use std::sync::{Arc, Mutex};
+use crate::panes::Right;
 use crate::start_folder::StartFolder;
 use windows::Win32::Foundation::{E_ABORT, E_INVALIDARG, HWND, LPARAM, POINTL};
 use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree, IDataObject};
+use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Ole::{DROPEFFECT_COPY, DROPEFFECT_MOVE, DROPEFFECT_NONE, IDropTarget};
-use windows::Win32::System::Registry::{HKEY_CURRENT_USER, REG_DWORD, RRF_RT_REG_DWORD, RegGetValueW};
-use windows::Win32::System::SystemServices::{MK_CONTROL, MK_SHIFT, SFGAO_BROWSABLE, SFGAO_FOLDER, SFGAO_LINK};
+use windows::Win32::System::Registry::{HKEY_CURRENT_USER, REG_BINARY, REG_DWORD, RRF_RT_REG_BINARY, RRF_RT_REG_DWORD, RegGetValueW};
+use windows::Win32::System::SystemServices::{MK_CONTROL, MK_SHIFT, SFGAO_BROWSABLE, SFGAO_FOLDER, SFGAO_LINK, SFGAO_STREAM};
 use windows::Win32::UI::Controls::SetWindowTheme;
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::*;
@@ -117,6 +119,13 @@ impl Pidl {
     }
 }
 
+impl Pidl {
+    /// The name a tab or a menu shows for this place.
+    pub fn title(&self) -> String {
+        self.item().map(|item| name(&item, SIGDN_NORMALDISPLAY)).unwrap_or_default()
+    }
+}
+
 /// Folder links have an item of their own. Browse the target to avoid launching the folder verb.
 pub fn folder_target(item: &IShellItem) -> Option<Pidl> {
     let flags = unsafe { item.GetAttributes(SFGAO_FOLDER | SFGAO_BROWSABLE | SFGAO_LINK).ok()? };
@@ -186,6 +195,31 @@ pub fn this_pc() -> Option<Pidl> {
     Pidl::parse("shell:MyComputerFolder")
 }
 
+pub fn is_recycle_bin(folder: Option<&Pidl>) -> bool {
+    thread_local! {
+        static BIN: Option<Pidl> = Pidl::parse("shell:RecycleBinFolder");
+    }
+    folder.is_some() && BIN.with(|bin| bin.as_ref() == folder)
+}
+
+/// The names of the selected files, a folder's empty. None past `most`.
+pub fn selected_names(view: &IShellView, most: usize) -> Option<Vec<String>> {
+    let Ok(items) = (unsafe { view.GetItemObject::<IShellItemArray>(SVGIO_SELECTION) }) else { return Some(Vec::new()) };
+    unsafe {
+        let count = items.GetCount().ok()?;
+        if count as usize > most {
+            return None;
+        }
+        (0..count).map(|i| {
+            let item = items.GetItemAt(i).ok()?;
+            // An archive is a file and a folder at once: only its file side counts.
+            let kind = item.GetAttributes(SFGAO_FOLDER | SFGAO_STREAM).unwrap_or(SFGAO_FOLDER);
+            let folder = kind.contains(SFGAO_FOLDER) && !kind.contains(SFGAO_STREAM);
+            Some(if folder { String::new() } else { name(&item, SIGDN_PARENTRELATIVEPARSING) })
+        }).collect()
+    }
+}
+
 /// `HKCU\...\Explorer\Advanced\LaunchTo`, Folder Options' "Open File Explorer to".
 fn launch_to() -> Option<u32> {
     let mut value = 0u32;
@@ -230,6 +264,28 @@ pub fn set_navigation_pane_visible(visible: bool) {
     unsafe {
         let _ = SHSetValueW(HKEY_CURRENT_USER, FILES_SETTINGS, NAVIGATION_PANE, REG_DWORD.0,
             Some((&value as *const u32).cast()), size_of::<u32>() as u32);
+    }
+}
+
+const RIGHT_PANE_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Modules\\GlobalSettings\\DetailsContainer");
+const RIGHT_PANE: PCWSTR = w!("DetailsContainer");
+
+/// The pane File Explorer keeps on the right of the items, ours and Windows' own alike.
+pub fn right_pane() -> Right {
+    let mut value = [0u8; 8];
+    let mut size = value.len() as u32;
+    let read = unsafe {
+        RegGetValueW(HKEY_CURRENT_USER, RIGHT_PANE_KEY, RIGHT_PANE, RRF_RT_REG_BINARY, None,
+            Some(value.as_mut_ptr().cast()), Some(&mut size))
+    };
+    if read.is_ok() { Right::from_bytes(&value[..size as usize]) } else { Right::None }
+}
+
+pub fn set_right_pane(right: Right) {
+    let value = right.bytes();
+    unsafe {
+        let _ = SHSetValueW(HKEY_CURRENT_USER, RIGHT_PANE_KEY, RIGHT_PANE, REG_BINARY.0,
+            Some(value.as_ptr().cast()), value.len() as u32);
     }
 }
 
@@ -323,6 +379,37 @@ pub fn open_item(owner: HWND, item: &Pidl) -> Result<()> {
         fMask: SEE_MASK_IDLIST,
         hwnd: owner,
         lpIDList: item.as_ptr().cast_mut().cast(),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    unsafe { ShellExecuteExW(&mut info) }
+}
+
+/// `text` with its `%VARIABLES%` replaced; the unknown ones stay as typed.
+pub fn expand_variables(text: &str) -> String {
+    if !text.contains('%') {
+        return text.to_owned();
+    }
+    let source = HSTRING::from(text);
+    let mut out = vec![0u16; 32_768];
+    let written = unsafe { ExpandEnvironmentStringsW(&source, Some(&mut out)) } as usize;
+    if written == 0 || written > out.len() {
+        return text.to_owned();
+    }
+    String::from_utf16_lossy(&out[..written - 1])
+}
+
+/// Runs a command typed in the address box, in the folder on screen. Windows says itself what it
+/// cannot find.
+pub fn run_command(owner: HWND, text: &str, folder: Option<&str>) -> Result<()> {
+    let (program, arguments) = crate::command_line::split(text, |path| std::path::Path::new(path).is_file());
+    let (program, arguments, folder) = (HSTRING::from(program), HSTRING::from(arguments), folder.map(HSTRING::from));
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        hwnd: owner,
+        lpFile: PCWSTR(program.as_ptr()),
+        lpParameters: PCWSTR(arguments.as_ptr()),
+        lpDirectory: folder.as_ref().map_or(PCWSTR::null(), |folder| PCWSTR(folder.as_ptr())),
         nShow: SW_SHOWNORMAL.0,
         ..Default::default()
     };

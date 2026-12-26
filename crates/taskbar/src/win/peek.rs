@@ -7,16 +7,26 @@ use windows_core::{BOOL, HRESULT, PCSTR, w};
 
 type ActivateLivePreview = unsafe extern "system" fn(BOOL, HWND, HWND, u32, usize) -> HRESULT;
 const ACTIVATE_LIVE_PREVIEW: PCSTR = PCSTR(113 as *const u8);
+const PEEK_DESKTOP: u32 = 1;
 const PEEK_WINDOW: u32 = 3;
 
+/// Win+comma: every window becomes an outline over the desktop, until `on` is false.
+pub(super) fn desktop(bar: HWND, on: bool) -> bool {
+    activate(on, HWND::default(), bar, PEEK_DESKTOP)
+}
+
 pub(super) fn set(popup: HWND, window: Option<HWND>) -> bool {
+    activate(window.is_some(), window.unwrap_or_default(), popup, PEEK_WINDOW)
+}
+
+fn activate(on: bool, window: HWND, over: HWND, trigger: u32) -> bool {
     // SAFETY: dwmapi is already loaded by the thumbnail renderer. Ordinal 113 is
     // DwmpActivateLivePreview on Windows 11; this interface is optional.
     unsafe {
         let Ok(dwm) = GetModuleHandleW(w!("dwmapi.dll")) else { return false };
         let Some(export) = GetProcAddress(dwm, ACTIVATE_LIVE_PREVIEW) else { return false };
         let preview: ActivateLivePreview = std::mem::transmute(export);
-        preview(window.is_some().into(), window.unwrap_or_default(), popup, PEEK_WINDOW, 0).is_ok()
+        preview(on.into(), window, over, trigger, 0).is_ok()
     }
 }
 

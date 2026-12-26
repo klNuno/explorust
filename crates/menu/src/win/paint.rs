@@ -159,31 +159,49 @@ pub fn draw(s: &Surface, f: &Fonts, v: &View, scale: f32) -> Result<()> {
                 ctx.DrawLine(Vector2 { X: 0.0, Y: ly }, Vector2 { X: l.width, Y: ly }, &line, 1.0, None);
                 continue;
             }
-            let hot = e.enabled && (v.hover == Some(Hit::Row(i)) || v.open == Some(i));
+            let on_pin = v.hover == Some(Hit::Pin(i));
+            let hot = e.enabled && (v.hover == Some(Hit::Row(i)) || on_pin || v.open == Some(i));
             if hot {
                 let r = rect(INSET, y + 2.0, l.width - 2.0 * INSET, h - 4.0);
                 ctx.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: RADIUS, radiusY: RADIUS }, &hover);
             }
             let hot_text = hot_text.as_ref().filter(|_| hot);
             let brush = hot_text.unwrap_or(if e.enabled { &white } else { &grey });
-            let icon = rect(ICON_X, y + (h - ICON) / 2.0, ICON, ICON);
+            let cols = l.columns;
+            let icon = rect(cols.icon, y + (h - ICON) / 2.0, ICON, ICON);
+            let mark = rect(cols.mark, y + (h - ICON) / 2.0, ICON, ICON);
             if e.checked {
                 let g = if e.radio { '\u{E915}' } else { '\u{E73E}' };
-                text(ctx, &g.to_string(), &f.glyph, icon, brush);
+                text(ctx, &g.to_string(), &f.glyph, mark, brush);
+            }
+            if e.checked && cols.mark == cols.icon {
+                // The mark is there instead.
             } else if let Some(Some(b)) = v.bitmaps.get(i) {
                 let op = if e.enabled { 1.0 } else { 0.4 };
                 ctx.DrawBitmap(b, Some(&icon), op, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None);
             } else if let Some(g) = icon_glyph(e) {
                 text(ctx, &g.to_string(), &f.glyph, icon, brush);
             }
-            let right = l.width - RIGHT - if e.kind == Kind::Submenu { CHEVRON_W } else { 0.0 };
-            let label = rect(TEXT_X, y, (right - TEXT_X).max(0.0), h - 1.0);
+            let right = l.width
+                - match (e.kind, e.pin) {
+                    (Kind::Submenu, _) => RIGHT + CHEVRON_W,
+                    (_, Some(_)) => INSET + PIN_W,
+                    _ => RIGHT,
+                };
+            if let Some(pinned) = e.pin.filter(|_| hot) {
+                let button = rect(l.width - INSET - PIN_W, y + 2.0, PIN_W, h - 4.0);
+                if on_pin {
+                    ctx.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: button, radiusX: RADIUS, radiusY: RADIUS }, &hover);
+                }
+                text(ctx, if pinned { "\u{E77A}" } else { "\u{E718}" }, &f.chevron, button, brush);
+            }
+            let label = rect(cols.text, y, (right - cols.text).max(0.0), h - 1.0);
             match e.mnemonic_at.filter(|_| v.cues) {
                 Some(at) => underlined(ctx, f, &e.label, at, label, brush),
                 None => text(ctx, &e.label, &f.label, label, brush),
             }
             if !e.shortcut.is_empty() {
-                text(ctx, &e.shortcut, &f.shortcut, rect(TEXT_X, y, right - TEXT_X, h - 1.0), hot_text.unwrap_or(&shortcut));
+                text(ctx, &e.shortcut, &f.shortcut, rect(cols.text, y, right - cols.text, h - 1.0), hot_text.unwrap_or(&shortcut));
             }
             if e.kind == Kind::Submenu {
                 text(ctx, "\u{E76C}", &f.chevron, rect(l.width - RIGHT - 16.0, y, 16.0, h), brush);
