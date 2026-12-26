@@ -3,8 +3,10 @@
 use super::{FIRST, LAST, classic, popup, read};
 use crate::model::{CommandItem, Entry, Kind};
 use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::System::Ole::IObjectWithSite;
 use windows::Win32::UI::Shell::{IContextMenu, IShellView, SVGIO_BACKGROUND};
 use windows::Win32::UI::WindowsAndMessaging::{CreatePopupMenu, DestroyMenu, HMENU};
+use windows_core::Interface;
 
 /// Runs the Folder item of New, for Ctrl+Shift+N. Returns false if the folder's shell provider
 /// has no such command.
@@ -45,6 +47,10 @@ fn templates(view: &IShellView, new_label: &str, act: impl FnOnce(&IContextMenu,
     unsafe {
         let Ok(owner) = view.GetWindow() else { return false };
         let Ok(context) = view.GetItemObject::<IContextMenu>(SVGIO_BACKGROUND) else { return false };
+        // Through its site New selects what it made and starts its renaming, as in Explorer.
+        if let Ok(site) = context.cast::<IObjectWithSite>() {
+            let _ = site.SetSite(view);
+        }
         let Ok(menu) = CreatePopupMenu() else { return false };
         let done = (|| {
             context.QueryContextMenu(menu, 0, FIRST, LAST, 0).ok().ok()?;
