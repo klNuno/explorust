@@ -15,7 +15,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 use windows::Win32::Foundation::{E_ABORT, E_INVALIDARG, E_NOINTERFACE, HWND, LPARAM, LRESULT, POINT, RECT, S_FALSE, WPARAM};
-use windows::Win32::Graphics::Gdi::ScreenToClient;
+use windows::Win32::Graphics::Gdi::{RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow, ScreenToClient};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IServiceProvider, IServiceProvider_Impl};
 use windows::Win32::System::Ole::IOleWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_CONTROL;
@@ -525,6 +525,10 @@ impl Tab {
         let current = self.host.shell_view().ok_or(E_PENDING)?;
         let place = shell::view_folder(&current).or_else(|| self.history.current().cloned()).ok_or(E_PENDING)?;
         let items = ItemState::capture(&current)?;
+        // The new view reads its mode, order and columns from what the folder's last view left.
+        if let Err(error) = unsafe { current.SaveViewState() } {
+            log::line(&format!("view of the folder not saved: {error}"));
+        }
         let host = Browser::new(self.hwnd, self.rect.get(), false, panes, true)?;
         host.show(false);
         unsafe { host.eb.BrowseToIDList(place.as_ptr(), SBSP_SAMEBROWSER | SBSP_ACTIVATE_NOFOCUS)?; }
@@ -541,6 +545,11 @@ impl Tab {
         self.host = host;
         self.panes = panes;
         self.show(active);
+        // Now: the first preview pane keeps this thread busy long enough to see an empty window.
+        if let Some(hwnd) = self.host.window().filter(|_| active) {
+            // SAFETY: paints a window of this thread and its children.
+            let _ = unsafe { RedrawWindow(Some(hwnd), None, None, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW) };
+        }
     }
 
     pub fn layout_results(&self) {

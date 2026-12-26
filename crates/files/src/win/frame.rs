@@ -417,7 +417,7 @@ pub fn create(place: &Pidl, x: i32, y: i32, reload_folder: Arc<Mutex<Option<Stri
             sharing: None,
             share_available: share::available(),
             details: None,
-            panes: Panes { navigation: shell::navigation_pane_visible(), preview: false },
+            panes: Panes { navigation: shell::navigation_pane_visible(), preview: shell::right_pane() == crate::panes::Right::Preview },
             full_screen: None,
             wheel_rest: 0,
             s,
