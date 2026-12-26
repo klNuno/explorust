@@ -61,6 +61,8 @@ pub(crate) fn app_key(key: &str) -> &str {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     Launch,
+    /// Another instance, as administrator.
+    LaunchElevated,
     Activate(Hwnd),
     Minimize(Hwnd),
     ChooseWindow,

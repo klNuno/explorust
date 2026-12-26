@@ -7,7 +7,7 @@ use windows::Win32::System::Threading::{
     AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId, OpenProcess, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess,
 };
-use windows::core::{PWSTR, w};
+use windows::core::{PCWSTR, PWSTR, w};
 use windows::Win32::UI::Shell::{
     SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW, SHGetIDListFromObject, ShellExecuteExW,
 };
@@ -27,6 +27,8 @@ pub enum Launch {
     Path(String),
     /// An exe path with its command line.
     Command(String, String),
+    /// Any of the others, as administrator (Ctrl+Shift+click, Win+Ctrl+Shift+number).
+    Elevated(Box<Launch>),
 }
 
 pub struct LaunchClick {
@@ -44,7 +46,7 @@ pub fn launch_with_click(what: Launch, click: Option<LaunchClick>) {
         // SAFETY: the shell calls and COM initialization are confined to this worker.
         let ok = unsafe {
             let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-            let ok = run_launch(&what);
+            let ok = run_launch(&what, false);
             if com.is_ok() {
                 CoUninitialize();
             }
@@ -62,38 +64,40 @@ pub fn launch_with_click(what: Launch, click: Option<LaunchClick>) {
     }
 }
 
-unsafe fn run_launch(what: &Launch) -> bool {
+unsafe fn run_launch(what: &Launch, admin: bool) -> bool {
     // SAFETY: the shell calls get pointers that live for the call.
     unsafe {
         match what {
-            Launch::Pidl(p) => exec_idlist(p.as_ptr() as _),
-            Launch::Aumid { id, exe } => match (exec_aumid(id), exe) {
+            Launch::Pidl(p) => exec_idlist(p.as_ptr() as _, admin),
+            Launch::Aumid { id, exe } => match (exec_aumid(id, admin), exe) {
                 (Some(ok), _) => ok,
-                (None, Some(path)) => winx::open_asking(path, None),
+                (None, Some(path)) => winx::open_asking(path, None, admin),
                 (None, None) => false,
             },
-            Launch::Path(path) => winx::open_asking(path, None),
-            Launch::Command(path, arg) => winx::open_asking(path, Some(arg)),
+            Launch::Path(path) => winx::open_asking(path, None, admin),
+            Launch::Command(path, arg) => winx::open_asking(path, Some(arg), admin),
+            Launch::Elevated(what) => run_launch(what, true),
         }
     }
 }
 
 /// None when the applications folder does not know the app: its exe is then opened instead.
-unsafe fn exec_aumid(id: &str) -> Option<bool> {
+unsafe fn exec_aumid(id: &str, admin: bool) -> Option<bool> {
     let item = shelldata::items::apps_folder_item(id)?;
     // SAFETY: the returned PIDL is valid until freed with the COM allocator.
     unsafe {
         let pidl = SHGetIDListFromObject(&item).ok()?;
-        let ok = exec_idlist(pidl as _);
+        let ok = exec_idlist(pidl as _, admin);
         CoTaskMemFree(Some(pidl as _));
         Some(ok)
     }
 }
 
-unsafe fn exec_idlist(pidl: *mut core::ffi::c_void) -> bool {
+unsafe fn exec_idlist(pidl: *mut core::ffi::c_void, admin: bool) -> bool {
     let mut sei = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
         fMask: SEE_MASK_INVOKEIDLIST,
+        lpVerb: if admin { w!("runas") } else { PCWSTR::null() },
         lpIDList: pidl,
         nShow: SW_SHOWNORMAL.0,
         ..Default::default()

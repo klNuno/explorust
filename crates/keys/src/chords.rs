@@ -54,7 +54,7 @@ pub fn win_chord(vk: u32, ctrl: bool, shift: bool, alt: bool) -> Option<(Command
             (false, false) => Command::TaskbarNth,
             (false, true) => Command::TaskbarNthNew,
             (true, false) => Command::TaskbarNthRecent,
-            (true, true) => return None,
+            (true, true) => Command::TaskbarNthAdmin,
         };
         return Some((command, slot));
     }
@@ -148,7 +148,7 @@ mod tests {
     fn modified_taskbar_numbers_address_the_same_slot() {
         assert_eq!(win_chord(0x35, false, true, false), Some((Command::TaskbarNthNew, 5)));
         assert_eq!(win_chord(0x35, true, false, false), Some((Command::TaskbarNthRecent, 5)));
-        assert_eq!(win_chord(0x35, true, true, false), None);
+        assert_eq!(win_chord(0x35, true, true, false), Some((Command::TaskbarNthAdmin, 5)));
         assert_eq!(win_chord(0x35, false, true, true), None);
         assert_eq!(win_chord(0x30, true, false, false), Some((Command::TaskbarNthRecent, 10)));
         assert_eq!(win_chord(0x32, false, false, true), Some((Command::TaskbarNthMenu, 2)));

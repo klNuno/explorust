@@ -106,8 +106,8 @@ fn run(act: Act) {
 
 /// Opens what the user clicked: the shell may ask first (SmartScreen, a security warning) or tell
 /// why it cannot.
-pub(super) fn open_asking(file: &str, args: Option<&str>) -> bool {
-    execute(file, None, args, 0)
+pub(super) fn open_asking(file: &str, args: Option<&str>, admin: bool) -> bool {
+    execute(file, admin.then_some("runas"), args, 0)
 }
 
 /// Opens without a word when it fails, for a target that has a second choice.

@@ -1436,14 +1436,14 @@ impl Bar {
             return None;
         }
         let action = action(&self.model, &g)?;
-        if action != Action::Launch {
+        if !matches!(action, Action::Launch | Action::LaunchElevated) {
             log::line(&format!("click {i} {}: {action:?}", g.app_key()));
         }
         match action {
             Action::Activate(h) => self.push(Effect::Activate(HWND(h as _))),
             Action::Minimize(h) => self.push(Effect::Minimize(HWND(h as _))),
             Action::ChooseWindow => self.open_thumbs(i),
-            Action::Launch => {
+            Action::Launch | Action::LaunchElevated => {
                 let explorer = g.key == crate::task_windows::EXPLORER_KEY || g.key.ends_with("\\explorer.exe")
                     || pin.is_some_and(|pin| pin.file_explorer);
                 if explorer {
@@ -1461,6 +1461,7 @@ impl Bar {
                     } else {
                         Launch::Path(g.wins.first().and_then(|h| self.exes.get(h))?.clone())
                     };
+                    let launch = if action == Action::LaunchElevated { Launch::Elevated(Box::new(launch)) } else { launch };
                     let click = LaunchClick { slot: i, key: g.app_key().to_owned() };
                     self.push(Effect::Launch(launch, Some(click)));
                 }
@@ -1725,6 +1726,9 @@ impl Bar {
                     Some(model.shortcut(group, cmd == bus::Command::TaskbarNthNew))
                 });
             }
+            bus::Command::TaskbarNthAdmin if arg > 0 => {
+                self.use_slot(arg as usize, |_, _| Some(Action::LaunchElevated));
+            }
             bus::Command::TaskbarNthRecent if arg > 0 => {
                 self.use_slot(arg as usize, Model::last_active);
             }
@@ -1765,6 +1769,7 @@ impl Bar {
                 let n = self.row().buttons;
                 self.focus = Some(pins::Focus::at(usize::from(n > 1), &self.groups, &self.pins));
                 self.push(Effect::FocusBar);
+                self.focus_thumbs();
                 self.paint();
             }
         }
@@ -1803,6 +1808,7 @@ impl Bar {
         }
         if self.focus.is_some() && vk == VK_ESCAPE.0 {
             self.focus = None;
+            self.focus_thumbs();
             if let Some(a) = self.model.active {
                 self.push(Effect::Activate(HWND(a as _)));
             }
@@ -1835,6 +1841,7 @@ impl Bar {
             }
             _ => return false,
         }
+        self.focus_thumbs();
         self.paint();
         true
     }
@@ -2218,8 +2225,10 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                 b.side().mute(crate::right::tip(None, slot, closed));
                 // SAFETY: reads the key state of this thread's input.
                 let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
-                if ctrl && !shift && i > 0 {
-                    let action = b.use_slot(i, |model, group| Some(model.shortcut(group, false)));
+                if ctrl && i > 0 {
+                    let action = b.use_slot(i, |model, group| {
+                        Some(if shift { Action::LaunchElevated } else { model.shortcut(group, false) })
+                    });
                     b.thumb_gate.clicked(i, action);
                 } else {
                     b.click_slot(i, shift);
@@ -2237,6 +2246,7 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             if (wp.0 & 0xffff) as u32 == WA_INACTIVE {
                 with_view(hwnd, |b| {
                     if b.focus.take().is_some() | b.tray_focus.take().is_some() {
+                        b.focus_thumbs();
                         b.paint();
                     }
                 });
@@ -2284,7 +2294,8 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                     // SAFETY: our own timer.
                     let _ = unsafe { KillTimer(Some(hwnd), TIMER_THUMB_OPEN) };
                     let want = b.thumb_want.take();
-                    if let Some(i) = b.thumb_gate.due(want, b.hover, b.menu_up) {
+                    let focused = want.filter(|_| want == b.focus_slot() && !b.menu_up);
+                    if let Some(i) = focused.or_else(|| b.thumb_gate.due(want, b.hover, b.menu_up)) {
                         b.open_thumbs(i);
                     }
                 }
