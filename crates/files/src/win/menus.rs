@@ -1,6 +1,7 @@
 //! The command bar's drop-down menus (sort, view, see more), Win32 popup menus in the dark theme
 //! the process asked for, and the clipboard text the edit boxes paste.
 
+use crate::panes::Panes;
 use crate::text::Strings;
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND, POINT};
 use windows::Win32::Storage::EnhancedStorage::{PKEY_DateModified, PKEY_ItemNameDisplay, PKEY_ItemTypeText, PKEY_Size};
@@ -76,9 +77,10 @@ pub enum ViewAction {
     None,
     NavigationPane,
     DetailsPane,
+    PreviewPane,
 }
 
-pub fn view(hwnd: HWND, v: &IFolderView2, s: &Strings, at: POINT, navigation: bool, details: bool) -> windows_core::Result<ViewAction> {
+pub fn view(hwnd: HWND, v: &IFolderView2, s: &Strings, at: POINT, panes: Panes, details: bool) -> windows_core::Result<ViewAction> {
     let (mut mode, mut size) = (FVM_AUTO, 0);
     let _ = unsafe { v.GetViewModeAndIconSize(&mut mode, &mut size) };
     let current = VIEWS.iter().position(|&(m, sz)| m == mode && (m != FVM_ICON || sz == size));
@@ -86,11 +88,16 @@ pub fn view(hwnd: HWND, v: &IFolderView2, s: &Strings, at: POINT, navigation: bo
         (0..VIEWS.len()).map(|i| (i as u32 + 1, s.views[i], current == Some(i))).collect();
     const NAVIGATION: u32 = 20;
     const DETAILS: u32 = 21;
+    const PREVIEW: u32 = 22;
     let pick = unsafe {
         let menu = CreatePopupMenu()?;
         append_items(menu, &items);
         if let Ok(show) = CreatePopupMenu() {
-            append_items(show, &[(NAVIGATION, s.navigation_pane, navigation), (DETAILS, s.details_pane, details)]);
+            append_items(show, &[
+                (NAVIGATION, s.navigation_pane, panes.navigation),
+                (DETAILS, s.details_pane, details),
+                (PREVIEW, s.preview_pane, panes.preview),
+            ]);
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             let label = shelldata::wide(s.show);
             if AppendMenuW(menu, MF_POPUP, show.0 as usize, PCWSTR(label.as_ptr())).is_err() {
@@ -104,6 +111,7 @@ pub fn view(hwnd: HWND, v: &IFolderView2, s: &Strings, at: POINT, navigation: bo
     match pick {
         NAVIGATION => Ok(ViewAction::NavigationPane),
         DETAILS => Ok(ViewAction::DetailsPane),
+        PREVIEW => Ok(ViewAction::PreviewPane),
         _ => {
             if let Some(&(mode, size)) = (pick as usize).checked_sub(1).and_then(|i| VIEWS.get(i)) {
                 unsafe { v.SetViewModeAndIconSize(mode, size)? };

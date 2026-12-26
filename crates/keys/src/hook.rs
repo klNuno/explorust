@@ -25,9 +25,11 @@ static SHIFT: AtomicBool = AtomicBool::new(false);
 static CTRL: AtomicBool = AtomicBool::new(false);
 /// Alt as the hook saw it: LLKHF_ALTDOWN is not set on a key pressed with Ctrl and Alt both held.
 static ALT: AtomicBool = AtomicBool::new(false);
+/// Win+comma shows the desktop until Win goes up.
+static PEEKING: AtomicBool = AtomicBool::new(false);
 /// The hook owns switcher navigation until Alt is released.
 static SWITCHING: AtomicBool = AtomicBool::new(false);
-/// Alt+Tab took a Tab since Alt went down: the app in front saw Alt down alone, so its Alt up is
+/// Alt+Tab took a Tab, or a Win+Alt chord its key, since Alt went down: the app in front saw Alt down alone, so its Alt up is
 /// masked or the app would show its menu or its key tips (Windows' own Alt+Tab leaves none).
 static ALT_MASK: AtomicBool = AtomicBool::new(false);
 /// A line `altmask` in `%LOCALAPPDATA%\explorust\parts-off.txt` leaves Alt up unmasked after
@@ -200,6 +202,9 @@ fn key(vk: u32, down: bool, alt: bool) -> Option<LRESULT> {
                 }
             } else {
                 WIN.store(false, Relaxed);
+                if PEEKING.swap(false, Relaxed) {
+                    post(Command::DesktopPeek, 0);
+                }
                 let answered = if WIN_USED.swap(true, Relaxed) {
                     WIN_ANSWERED.swap(false, Relaxed)
                 } else {
@@ -236,12 +241,22 @@ fn key(vk: u32, down: bool, alt: bool) -> Option<LRESULT> {
     if is_escape(vk, CTRL.load(Relaxed), alt || ALT.load(Relaxed), SHIFT.load(Relaxed)) && escape() {
         return Some(swallow(vk));
     }
+    let (ctrl, shift, alt_down) = (CTRL.load(Relaxed), SHIFT.load(Relaxed), alt || ALT.load(Relaxed));
+    if !WIN.load(Relaxed) && opens_start(vk, ctrl, shift, alt_down) && post(Command::StartToggle, 0) {
+        return Some(swallow(vk));
+    }
     if WIN.load(Relaxed) {
         WIN_USED.store(true, Relaxed);
-        let (cmd, arg) = win_chord(vk, CTRL.load(Relaxed), SHIFT.load(Relaxed), alt || ALT.load(Relaxed))?;
+        let (cmd, arg) = win_chord(vk, ctrl, shift, alt_down)?;
         let handled = post(cmd, arg);
         if handled {
             WIN_ANSWERED.store(true, Relaxed);
+            if cmd == Command::DesktopPeek {
+                PEEKING.store(true, Relaxed);
+            }
+            if alt_down {
+                ALT_MASK.store(!ALT_MASK_OFF.load(Relaxed), Relaxed);
+            }
         } else {
             log(&format!("{cmd:?} has no owner, Win+{vk:#x} passed through"));
         }

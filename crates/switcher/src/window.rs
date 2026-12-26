@@ -454,6 +454,10 @@ fn on_next(back: bool, persistent: bool) {
         s.orig = unsafe { GetForegroundWindow() };
         s.entries = wl::snapshot(s.panel);
         s.keep_icons();
+        if s.entries.is_empty() {
+            log::line("next: no window to switch to");
+            return None;
+        }
         s.sel = model::first(s.entries.len(), back);
         s.phase = Phase::Pending;
         // SAFETY: timers on our own command window.

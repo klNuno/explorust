@@ -6,6 +6,8 @@ use crate::address::TypedAddress;
 use crate::edit::LineEdit;
 use crate::history::Move;
 use crate::layout::{self as L, Cmd, Hit};
+use crate::panes::Panes;
+use crate::shortcuts::{Shortcut, shortcut};
 use crate::text::Strings;
 use crate::win::chrome::{self, TabView};
 use crate::win::details::Pane;
@@ -36,12 +38,16 @@ use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::System::Com::IServiceProvider;
 use windows::Win32::UI::Shell::{
-    IShellView, SIGDN_DESKTOPABSOLUTEEDITING, SVGIO_SELECTION,
+    FOLDERVIEWMODE, FVM_AUTO, IShellView, SIGDN_DESKTOPABSOLUTEEDITING, SVGIO_SELECTION,
     SVSI_DESELECTOTHERS, SVSI_ENSUREVISIBLE, SVSI_FOCUSED, SVSI_SELECT, SVUIA_ACTIVATE_FOCUS,
 };
 use windows_core::Interface;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_core::{PCWSTR, w};
+
+mod context_menus;
+mod full_screen;
+mod panes;
 
 const CLASS: PCWSTR = w!("explorust.FilesWindow");
 pub const MSG_RELAYOUT: u32 = 0x8000 + 0x123;
@@ -54,6 +60,10 @@ const MSG_HISTORY: u32 = 0x8000 + 0x12D;
 const MSG_RESTYLE: u32 = 0x8000 + 0x131;
 /// A new tab's folder resolved off this window's STA waits in its frame's `new_tabs`.
 const MSG_NEW_TAB: u32 = 0x8000 + 0x132;
+/// `WM_POPUPSYSTEMMENU`: the taskbar asks a window for its menu (lParam: a screen point).
+const MSG_SYSTEM_MENU: u32 = 0x0313;
+/// How far a second window on the same folder sits from the first, in DIPs.
+const NEW_WINDOW_OFFSET: f32 = 26.0;
 
 /// Resolves `folder` on its own STA and queues it on the frame's `new_tabs` with a payload-free
 /// wake to `hwnd`, so a slow redirected folder never freezes a live window. The frame owns the
@@ -110,7 +120,10 @@ pub struct Frame {
     sharing: Option<share::Registration>,
     share_available: bool,
     details: Option<Pane>,
-    navigation_pane: bool,
+    panes: Panes,
+    full_screen: Option<full_screen::Before>,
+    /// Wheel movement too small for a zoom notch yet.
+    wheel_rest: i32,
     s: &'static Strings,
     icons: HashMap<usize, ID2D1Bitmap1>,
     window_active: bool,
@@ -341,7 +354,9 @@ pub fn create(place: &Pidl, x: i32, y: i32, reload_folder: Arc<Mutex<Option<Stri
             sharing: None,
             share_available: share::available(),
             details: None,
-            navigation_pane: shell::navigation_pane_visible(),
+            panes: Panes { navigation: shell::navigation_pane_visible(), preview: false },
+            full_screen: None,
+            wheel_rest: 0,
             s,
             icons: HashMap::new(),
             window_active: false,
@@ -553,6 +568,17 @@ fn post_history(hwnd: HWND, action: BrowserInput) {
     }
 }
 
+/// Ctrl+wheel over the items: the next view, as in Explorer (`zoom`). The view itself ignores it.
+pub fn wheel_zoom(msg: &MSG) -> bool {
+    if msg.message != WM_MOUSEWHEEL || !key_down(VK_CONTROL) {
+        return false;
+    }
+    let root = unsafe { GetAncestor(msg.hwnd, GA_ROOT) };
+    let (x, y) = point(msg.lParam);
+    let delta = (msg.wParam.0 >> 16) as u16 as i16;
+    with(root, |f| f.zoom(POINT { x, y }, i32::from(delta))).unwrap_or(false)
+}
+
 /// Keys of the message loop: Explorer's shortcuts, then the view's own accelerators (F2,
 /// Delete, Ctrl+C...). True when the message was used.
 pub fn accelerator(msg: &MSG) -> bool {
@@ -562,6 +588,11 @@ pub fn accelerator(msg: &MSG) -> bool {
     let root = unsafe { GetAncestor(msg.hwnd, GA_ROOT) };
     match with(root, |f| f.accelerator(msg)) {
         Some(Accelerator::Handled) => true,
+        // Both pump messages or create a window: the frame is free by then.
+        Some(Accelerator::SystemMenu) => {
+            context_menus::system_at_corner(root);
+            true
+        }
         // The view can synchronously open a context menu. Release the frame borrow first.
         Some(Accelerator::Shell(view)) => (unsafe { view.TranslateAccelerator(msg) }) == S_OK,
         _ => false,
@@ -571,10 +602,11 @@ pub fn accelerator(msg: &MSG) -> bool {
 enum Accelerator {
     Ignored,
     Handled,
+    SystemMenu,
     Shell(IShellView),
 }
 
-fn key_down(vk: VIRTUAL_KEY) -> bool {
+pub fn key_down(vk: VIRTUAL_KEY) -> bool {
     unsafe { GetKeyState(vk.0 as i32) < 0 }
 }
 
@@ -589,7 +621,11 @@ impl Frame {
         scale(self.hwnd)
     }
 
+    /// Height of the chrome, none in full screen.
     fn chrome_px(&self) -> i32 {
+        if self.full_screen.is_some() {
+            return 0;
+        }
         (L::CHROME_H * self.scale()).ceil() as i32
     }
 
@@ -618,36 +654,6 @@ impl Frame {
         bounds
     }
 
-    fn toggle_details(&mut self) -> windows_core::Result<()> {
-        if let Some(pane) = self.details.as_ref() {
-            self.canvas.remove_layer(&pane.canvas)?;
-            self.details = None;
-        } else {
-            self.details = Some(Pane::new(&self.canvas, self.detail_rect(), self.scale())?);
-        }
-        if let Some(tab) = self.tab() {
-            tab.set_rect(self.view_rect());
-        }
-        Ok(())
-    }
-
-    fn toggle_navigation_pane(&mut self) -> windows_core::Result<()> {
-        self.drain_navigation();
-        let visible = !self.navigation_pane;
-        let focused = unsafe { GetFocus() };
-        let focused_view = self.tab().is_some_and(|tab| tab.focused_items(focused).is_some());
-        let hosts = self.tabs.iter().map(|tab| tab.navigation_browser(visible)).collect::<windows_core::Result<Vec<_>>>()?;
-        for (index, (tab, host)) in self.tabs.iter_mut().zip(hosts).enumerate() {
-            tab.replace_navigation_browser(host, index == self.active);
-        }
-        if focused_view {
-            self.focus_view();
-        }
-        self.navigation_pane = visible;
-        shell::set_navigation_pane_visible(visible);
-        Ok(())
-    }
-
     fn tab(&self) -> Option<&Tab> {
         self.tabs.get(self.active)
     }
@@ -659,7 +665,7 @@ impl Frame {
     fn add_tab(&mut self, place: &Pidl) -> windows_core::Result<()> {
         let id = self.next_id;
         self.next_id += 1;
-        let t = Tab::new(self.hwnd, id, self.view_rect(), self.navigation_pane)?;
+        let t = Tab::new(self.hwnd, id, self.view_rect(), self.panes)?;
         t.browse(place)?;
         self.suspend_search();
         if let Some(old) = self.tab() {
@@ -674,7 +680,7 @@ impl Frame {
     fn add_background_tab(&mut self, place: &Pidl) -> windows_core::Result<()> {
         let id = self.next_id;
         self.next_id += 1;
-        let t = Tab::new(self.hwnd, id, self.view_rect(), self.navigation_pane)?;
+        let t = Tab::new(self.hwnd, id, self.view_rect(), self.panes)?;
         t.show(false);
         t.browse(place)?;
         self.tabs.insert(self.active + 1, t);
@@ -770,6 +776,7 @@ impl Frame {
         }
         let k = self.scale();
         let w = client(self.hwnd).right as f32 / k;
+        let full_screen = self.full_screen.is_some();
         let tabs: Vec<TabView> =
             self.tabs.iter().map(|t| TabView { title: &t.title, icon: self.icons.get(&t.id) }).collect();
         let t = self.tabs.get(self.active);
@@ -810,7 +817,8 @@ impl Frame {
             s: self.s,
         };
         self.canvas.begin();
-        let spans = chrome::draw(&self.canvas, &view);
+        // The canvas lies over the items: in full screen it stays, transparent.
+        let spans = if full_screen { Vec::new() } else { chrome::draw(&self.canvas, &view) };
         if let Err(e) = self.canvas.end() {
             log::line(&format!("draw failed: {e}"));
         }
@@ -888,6 +896,7 @@ impl Frame {
     }
 
     fn edit_address(&mut self) {
+        self.show_chrome();
         self.addresses.close();
         self.release_address_pointer();
         self.address_scroll = None;
@@ -960,6 +969,7 @@ impl Frame {
     }
 
     fn edit_search(&mut self) {
+        self.show_chrome();
         self.addresses.close();
         self.release_address_pointer();
         self.address = None;
@@ -1176,9 +1186,10 @@ impl Frame {
             Cmd::View => {
                 if let Some(v) = &fv {
                     let (cmd, _, x, _, _, l, r) = L::CMD_LABELLED[2];
-                    match menus::view(self.hwnd, v, self.s, below(L::label_bounds(w, cmd, x, l, r).1), self.navigation_pane, self.details.is_some()) {
+                    match menus::view(self.hwnd, v, self.s, below(L::label_bounds(w, cmd, x, l, r).1), self.panes, self.details.is_some()) {
                         Ok(menus::ViewAction::NavigationPane) => self.toggle_navigation_pane(),
                         Ok(menus::ViewAction::DetailsPane) => self.toggle_details(),
+                        Ok(menus::ViewAction::PreviewPane) => self.toggle_preview(),
                         Ok(menus::ViewAction::None) => Ok(()),
                         Err(error) => Err(error),
                     }
@@ -1261,9 +1272,6 @@ impl Frame {
             VK_F4 if alt => Some(Hit::Close),
             VK_L if ctrl => Some(Hit::Address),
             VK_D if alt => Some(Hit::Address),
-            VK_E | VK_F if ctrl => Some(Hit::Search),
-            VK_F3 => Some(Hit::Search),
-            VK_T if ctrl => Some(Hit::NewTab),
             VK_W if ctrl => Some(Hit::TabClose(self.active)),
             _ => None,
         };
@@ -1271,20 +1279,15 @@ impl Frame {
             self.act(h);
             return Accelerator::Handled;
         }
+        if let Some(chord) = shortcut(vk.0, ctrl, shift, alt) {
+            return self.shortcut(chord);
+        }
         if vk == VK_TAB && ctrl {
             let n = self.tabs.len();
             if n > 1 {
                 let next = if key_down(VK_SHIFT) { (self.active + n - 1) % n } else { (self.active + 1) % n };
                 self.switch(next);
                 self.draw();
-            }
-            return Accelerator::Handled;
-        }
-        if vk == VK_N && ctrl && !key_down(VK_SHIFT) {
-            if let Some(cmd) = NEW_WINDOW.with(|c| c.get()) {
-                unsafe {
-                    let _ = PostMessageW(Some(cmd), bus::MSG_COMMAND, WPARAM(bus::Command::FilesOpen as usize), LPARAM(0));
-                }
             }
             return Accelerator::Handled;
         }
@@ -1304,6 +1307,69 @@ impl Frame {
             }
         }
         Accelerator::Shell(view)
+    }
+
+    fn shortcut(&mut self, chord: Shortcut) -> Accelerator {
+        let pane = match chord {
+            Shortcut::Search => return self.press(Hit::Search),
+            Shortcut::NewTab => return self.press(Hit::NewTab),
+            Shortcut::Tab(index) => return self.press(Hit::Tab(index)),
+            Shortcut::LastTab => return self.press(Hit::Tab(self.tabs.len().saturating_sub(1))),
+            Shortcut::SystemMenu => return Accelerator::SystemMenu,
+            Shortcut::NewWindow => {
+                self.new_window();
+                return Accelerator::Handled;
+            }
+            Shortcut::FullScreen => {
+                self.toggle_full_screen();
+                return Accelerator::Handled;
+            }
+            Shortcut::RevealInTree => {
+                self.reveal_in_tree();
+                return Accelerator::Handled;
+            }
+            Shortcut::PreviewPane => self.toggle_preview(),
+            Shortcut::DetailsPane => self.toggle_details(),
+        };
+        log::line(&format!("{chord:?}: {pane:?}"));
+        self.draw();
+        Accelerator::Handled
+    }
+
+    fn press(&mut self, hit: Hit) -> Accelerator {
+        self.act(hit);
+        Accelerator::Handled
+    }
+
+    /// Another window on the current folder, a step below and to the right of this one.
+    fn new_window(&self) {
+        let Some(place) = self.tab().and_then(|t| t.history.current().cloned()) else { return };
+        let mut now = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+        let step = (NEW_WINDOW_OFFSET * self.scale()).round() as i32;
+        let mut at = RECT::default();
+        let placed = unsafe { GetWindowPlacement(self.hwnd, &mut now).is_ok() && GetWindowRect(self.hwnd, &mut at).is_ok() };
+        // A maximized or full screen window gives no corner to step from.
+        let beside = placed && now.showCmd == SW_SHOWNORMAL.0 as u32 && self.full_screen.is_none();
+        super::views::open_folder(place, beside.then_some((at.left + step, at.top + step)));
+    }
+
+    /// A Ctrl+wheel movement at screen point `at`. False leaves it to the window under it.
+    fn zoom(&mut self, at: POINT, delta: i32) -> bool {
+        let under = unsafe { WindowFromPoint(at) };
+        let Some(tab) = self.tab().filter(|t| t.focused_items(under).is_some()) else { return false };
+        let Some(view) = tab.folder_view() else { return false };
+        let notches = crate::zoom::notches(&mut self.wheel_rest, delta);
+        let (mut mode, mut size) = (FVM_AUTO, 0);
+        if unsafe { view.GetViewModeAndIconSize(&mut mode, &mut size) }.is_err() {
+            return false;
+        }
+        let now = crate::view_mode::Mode { view: mode.0, icon_size: size };
+        let next = (0..notches.abs()).fold(now, |mode, _| crate::zoom::step(mode, notches > 0));
+        if next != now {
+            let set = unsafe { view.SetViewModeAndIconSize(FOLDERVIEWMODE(next.view), next.icon_size) };
+            log::line(&format!("wheel zoom {now:?} -> {next:?}: {set:?}"));
+        }
+        true
     }
 
     /// Keys while the address or search box has the focus.
@@ -1386,7 +1452,8 @@ impl Frame {
         let Some(tab) = self.tabs.get_mut(self.active) else { return };
         let request = tab.invalidate_address();
         let id = tab.id;
-        self.submit_operation(id, operations::Action::Address { text: text.trim().trim_matches('"').to_owned(), request });
+        let folder = tab.path.clone();
+        self.submit_operation(id, operations::Action::Address { text: text.trim().to_owned(), folder, request });
     }
 
     fn submit_operation(&mut self, tab: usize, action: operations::Action) {
@@ -1901,6 +1968,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         f.draw();
                     }
                 });
+                LRESULT(0)
+            }
+            WM_RBUTTONUP => {
+                let (x, y) = point(lp);
+                context_menus::show(hwnd, x, y);
+                LRESULT(0)
+            }
+            // The default handling of the button down waits for the up and eats it.
+            WM_NCRBUTTONDOWN if wp.0 as u32 == HTCAPTION => LRESULT(0),
+            WM_NCRBUTTONUP if wp.0 as u32 == HTCAPTION => {
+                let (x, y) = point(lp);
+                context_menus::system(hwnd, POINT { x, y });
+                LRESULT(0)
+            }
+            MSG_SYSTEM_MENU => {
+                let (x, y) = point(lp);
+                context_menus::system(hwnd, POINT { x, y });
                 LRESULT(0)
             }
             WM_KEYDOWN => {

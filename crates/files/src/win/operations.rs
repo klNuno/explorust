@@ -13,7 +13,8 @@ use windows_core::{Result, w};
 pub const MSG_OPERATION: u32 = WM_APP + 0x12B;
 
 pub enum Action {
-    Address { text: String, request: usize },
+    /// `text` as typed; `folder` is the one on screen, where a command runs.
+    Address { text: String, folder: Option<String>, request: usize },
     RecordAddress(String),
     Delete { items: Vec<Pidl>, results: Option<usize> },
     Paste(PasteTarget, clipboard::Pending),
@@ -266,17 +267,35 @@ fn with_dialog_owner<T>(owner: HWND, operation: impl FnOnce() -> T) -> T {
     result
 }
 
+/// What the address box names: an absolute place, or one inside the folder on screen.
+fn address_item(text: &str, folder: Option<&str>) -> Result<Pidl> {
+    Pidl::parse_result(text).or_else(|error| {
+        let inside = folder.map(|folder| std::path::Path::new(folder).join(text)).filter(|path| !text.is_empty() && path.exists());
+        inside.map_or(Err(error), |path| Pidl::parse_result(&path.to_string_lossy()))
+    })
+}
+
 fn perform(owner: HWND, job: Job) -> Option<Response> {
     let Job { tab, action, mutation: _mutation } = job;
     let (verb, result, refresh) = match action {
-        Action::Address { text, request } => {
-            let destination = Pidl::parse_result(&text).and_then(|item| {
-                if let Some(folder) = shell::folder_target(&item.item()?) {
-                    Ok(Some(folder))
-                } else {
-                    shell::open_item(owner, &item).map(|()| None)
+        Action::Address { text: typed, folder, request } => {
+            let typed = shell::expand_variables(&typed);
+            let text = typed.trim_matches('"').to_owned();
+            let destination = match address_item(&text, folder.as_deref()) {
+                Ok(item) => item.item().and_then(|target| match shell::folder_target(&target) {
+                    Some(folder) => Ok(Some(folder)),
+                    None => shell::open_item(owner, &item).map(|()| None),
+                }),
+                Err(_) => {
+                    // Windows tells the user itself what it could not find or start.
+                    let run = shell::run_command(owner, &typed, folder.as_deref());
+                    log::line(&format!("address: {typed:?} run as a command: {run:?}"));
+                    if run.is_err() {
+                        return None;
+                    }
+                    Ok(None)
                 }
-            });
+            };
             match destination {
                 Ok(None) => {
                     super::typed_paths::record(text);

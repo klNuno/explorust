@@ -9,7 +9,7 @@ use windows::Win32::System::Threading::{
 };
 use windows::core::{PWSTR, w};
 use windows::Win32::UI::Shell::{
-    SEE_MASK_FLAG_NO_UI, SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW, SHGetIDListFromObject, ShellExecuteExW,
+    SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW, SHGetIDListFromObject, ShellExecuteExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, FindWindowExW, GetClassNameW, GetForegroundWindow, GetWindowThreadProcessId, IsIconic, PostMessageW, SC_CLOSE, SC_MINIMIZE, SC_RESTORE,
@@ -67,35 +67,52 @@ unsafe fn run_launch(what: &Launch) -> bool {
     unsafe {
         match what {
             Launch::Pidl(p) => exec_idlist(p.as_ptr() as _),
-            Launch::Aumid { id, exe } => exec_aumid(id)
-                || exe.as_deref().is_some_and(|path| winx::open(path, None, None)),
-            Launch::Path(path) => winx::open(path, None, None),
-            Launch::Command(path, arg) => winx::open(path, None, Some(arg)),
+            Launch::Aumid { id, exe } => match (exec_aumid(id), exe) {
+                (Some(ok), _) => ok,
+                (None, Some(path)) => winx::open_asking(path, None),
+                (None, None) => false,
+            },
+            Launch::Path(path) => winx::open_asking(path, None),
+            Launch::Command(path, arg) => winx::open_asking(path, Some(arg)),
         }
     }
 }
 
-unsafe fn exec_aumid(id: &str) -> bool {
-    let Some(item) = shelldata::items::apps_folder_item(id) else { return false };
+/// None when the applications folder does not know the app: its exe is then opened instead.
+unsafe fn exec_aumid(id: &str) -> Option<bool> {
+    let item = shelldata::items::apps_folder_item(id)?;
     // SAFETY: the returned PIDL is valid until freed with the COM allocator.
     unsafe {
-        let Ok(pidl) = SHGetIDListFromObject(&item) else { return false };
+        let pidl = SHGetIDListFromObject(&item).ok()?;
         let ok = exec_idlist(pidl as _);
         CoTaskMemFree(Some(pidl as _));
-        ok
+        Some(ok)
     }
 }
 
 unsafe fn exec_idlist(pidl: *mut core::ffi::c_void) -> bool {
     let mut sei = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
-        fMask: SEE_MASK_INVOKEIDLIST | SEE_MASK_FLAG_NO_UI,
+        fMask: SEE_MASK_INVOKEIDLIST,
         lpIDList: pidl,
         nShow: SW_SHOWNORMAL.0,
         ..Default::default()
     };
     // SAFETY: `pidl` is a valid ITEMIDLIST for the call.
     unsafe { ShellExecuteExW(&mut sei).is_ok() }
+}
+
+/// WM_POPUPSYSTEMMENU: a window shows its system menu at the point of the screen in lParam.
+const WM_POPUPSYSTEMMENU: u32 = 0x0313;
+
+/// Opens the window's own system menu, as Shift+right click on its button does in Windows.
+pub fn system_menu(window: HWND, at: LPARAM) {
+    // SAFETY: window calls on a handle; a stale one only fails. The menu closes on a click
+    // elsewhere only when its window is the foreground one.
+    unsafe {
+        let _ = SetForegroundWindow(window);
+        let _ = PostMessageW(Some(window), WM_POPUPSYSTEMMENU, WPARAM(0), at);
+    }
 }
 
 /// Restores the window when minimized and brings it to the foreground. True when it is in front.

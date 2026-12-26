@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
 use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData};
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock};
-use windows::Win32::UI::Shell::{SEE_MASK_FLAG_NO_UI, SHELLEXECUTEINFOW, SHLoadIndirectString, ShellExecuteExW};
+use windows::Win32::UI::Shell::{SHELLEXECUTEINFOW, SHLoadIndirectString, ShellExecuteExW};
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows_core::{HSTRING, PCWSTR};
 
@@ -125,7 +125,6 @@ pub fn shell_execute(file: &str, verb: Option<&str>, params: Option<&str>) -> Re
     let p = params.map(HSTRING::from);
     let mut sei = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
-        fMask: SEE_MASK_FLAG_NO_UI,
         hwnd: HWND::default(),
         lpVerb: v.as_ref().map_or(PCWSTR::null(), |v| PCWSTR(v.as_ptr())),
         lpFile: PCWSTR(f.as_ptr()),

@@ -60,6 +60,8 @@ mod prefetch;
 mod problem;
 #[cfg(target_os = "windows")]
 mod run;
+#[cfg(windows)]
+mod run_dialog;
 #[cfg(any(target_os = "windows", test))]
 mod reopen;
 #[cfg(target_os = "windows")]

@@ -11,7 +11,6 @@ use windows::Win32::Security::{
     TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
 };
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Power::SetSuspendState;
 use windows::Win32::System::Shutdown::{
     EWX_LOGOFF, EWX_POWEROFF, EWX_REBOOT, EWX_SHUTDOWN, EXIT_WINDOWS_FLAGS, ExitWindowsEx, SHTDN_REASON_FLAG_PLANNED,
@@ -20,7 +19,7 @@ use windows::Win32::System::Shutdown::{
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::Win32::UI::Shell::{SEE_MASK_FLAG_NO_UI, SHELLEXECUTEINFOW, ShellExecuteExW};
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-use windows_core::{HSTRING, PCSTR, PCWSTR, w};
+use windows_core::{HSTRING, PCWSTR, w};
 
 static DRY_POWER: AtomicBool = AtomicBool::new(false);
 
@@ -84,7 +83,7 @@ fn node(item: &X::Item, french: bool) -> Node {
 }
 
 fn run(act: Act) {
-    // SAFETY: COM for this short-lived thread, needed by ShellExecute and the Run dialog.
+    // SAFETY: COM for this short-lived thread, needed by ShellExecute.
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
@@ -95,7 +94,7 @@ fn run(act: Act) {
             open(r"shell:AppsFolder\Microsoft.WindowsTerminal_8wekyb3d8bbwe!App", verb, None)
                 || open("powershell.exe", verb, None)
         }
-        Act::Run => run_dialog(),
+        Act::Run => bus::post(bus::Command::ShellAction, bus::ShellAction::RunDialog as isize),
         Act::TaskManager => task_manager(),
         Act::SignOut | Act::Sleep | Act::ShutDown | Act::Restart => power(act),
         Act::Search | Act::Files | Act::Desktop => false,
@@ -105,13 +104,24 @@ fn run(act: Act) {
     unsafe { CoUninitialize() };
 }
 
-pub(super) fn open(file: &str, verb: Option<&str>, args: Option<&str>) -> bool {
+/// Opens what the user clicked: the shell may ask first (SmartScreen, a security warning) or tell
+/// why it cannot.
+pub(super) fn open_asking(file: &str, args: Option<&str>) -> bool {
+    execute(file, None, args, 0)
+}
+
+/// Opens without a word when it fails, for a target that has a second choice.
+fn open(file: &str, verb: Option<&str>, args: Option<&str>) -> bool {
+    execute(file, verb, args, SEE_MASK_FLAG_NO_UI)
+}
+
+fn execute(file: &str, verb: Option<&str>, args: Option<&str>, mask: u32) -> bool {
     let f = HSTRING::from(file);
     let v = verb.map(HSTRING::from);
     let a = args.map(HSTRING::from);
     let mut sei = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
-        fMask: SEE_MASK_FLAG_NO_UI,
+        fMask: mask,
         lpVerb: v.as_ref().map_or(w!("open"), |v| PCWSTR(v.as_ptr())),
         lpFile: PCWSTR(f.as_ptr()),
         lpParameters: a.as_ref().map_or(PCWSTR::null(), |a| PCWSTR(a.as_ptr())),
@@ -134,20 +144,6 @@ fn task_manager() -> bool {
         }
     }
     open("taskmgr.exe", None, None)
-}
-
-type RunFileDlg = unsafe extern "system" fn(isize, isize, isize, isize, isize, u32) -> i32;
-
-/// shell32's RunFileDlg (ordinal 61), the Run dialog of Win+R.
-fn run_dialog() -> bool {
-    // SAFETY: shell32 exports RunFileDlg as ordinal 61; modal on this thread.
-    unsafe {
-        let Ok(shell32) = LoadLibraryW(w!("shell32.dll")) else { return false };
-        let Some(f) = GetProcAddress(shell32, PCSTR(61 as *const u8)) else { return false };
-        let f: RunFileDlg = std::mem::transmute(f);
-        f(0, 0, 0, 0, 0, 0);
-    }
-    true
 }
 
 fn power(act: Act) -> bool {

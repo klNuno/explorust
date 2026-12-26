@@ -1,4 +1,12 @@
-//! Which browser owns the navigation pane when folder search overlays the items view.
+//! The native panes around the items, and which browser owns them when folder search overlays
+//! the items view.
+
+/// The panes `ExplorerBrowser` draws, chosen when it builds its frames.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Panes {
+    pub navigation: bool,
+    pub preview: bool,
+}
 
 pub fn show_navigation(enabled: bool, results_browser: bool) -> bool {
     enabled && !results_browser

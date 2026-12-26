@@ -24,6 +24,7 @@ pub const VK_RCTRL: u32 = 0xA3;
 pub const VK_LALT: u32 = 0xA4;
 pub const VK_RALT: u32 = 0xA5;
 pub const VK_A: u32 = 0x41;
+pub const VK_COMMA: u32 = 0xBC;
 
 /// dwExtraInfo of the keys the hook injects (masked key ups, the shell's Win+A), so it lets them
 /// pass without counting them as typed.
@@ -36,22 +37,26 @@ pub const WIN_A: [(u32, bool); 4] = [(VK_LWIN, false), (VK_A, false), (VK_A, tru
 
 /// The command a key sends while Win is held, with its argument. Shell actions (Win+R, Win+I and
 /// the like) go to explorust's own window as `Command::ShellAction`. Win+Alt chords are Windows'
-/// own (Game Bar, HDR, mic mute) except Win+Alt+D, the clock's flyout, which is the notification
-/// center with its calendar on Windows 11.
+/// own (Game Bar, HDR, mic mute) except Win+Alt+number, a button's jump list, and Win+Alt+D, the
+/// clock's flyout, which is the notification center with its calendar on Windows 11.
 pub fn win_chord(vk: u32, ctrl: bool, shift: bool, alt: bool) -> Option<(Command, isize)> {
     let action = |a: ShellAction| (Command::ShellAction, a as isize);
+    let slot = (0x30..=0x39).contains(&vk).then(|| if vk == 0x30 { 10 } else { (vk - 0x30) as isize });
     if alt {
-        return (vk == 0x44 && !ctrl && !shift).then_some((Command::NotificationCenter, 0));
+        return match slot {
+            _ if ctrl || shift => None,
+            Some(slot) => Some((Command::TaskbarNthMenu, slot)),
+            None => (vk == 0x44).then_some((Command::NotificationCenter, 0)),
+        };
     }
-    if (0x30..=0x39).contains(&vk) {
+    if let Some(slot) = slot {
         let command = match (ctrl, shift) {
             (false, false) => Command::TaskbarNth,
             (false, true) => Command::TaskbarNthNew,
             (true, false) => Command::TaskbarNthRecent,
             (true, true) => return None,
         };
-        let slot = if vk == 0x30 { 10 } else { vk - 0x30 };
-        return Some((command, slot as isize));
+        return Some((command, slot));
     }
     if ctrl {
         return Some(match vk {
@@ -70,7 +75,8 @@ pub fn win_chord(vk: u32, ctrl: bool, shift: bool, alt: bool) -> Option<(Command
         };
     }
     Some(match vk {
-        0x53 => (Command::Search, 0),             // S
+        0x53 | 0x51 => (Command::Search, 0),      // S and Q
+        VK_COMMA => (Command::DesktopPeek, 1),
         VK_TAB => (Command::TaskView, 0),         // Tab
         0x4E => (Command::NotificationCenter, 0), // N
         // Win+A stays with Windows' own quick settings host until the notify part answers it.
@@ -117,6 +123,11 @@ pub(crate) fn switcher_tab(vk: u32, alt_flag: bool, alt_tracked: bool, ctrl: boo
     Some(direction | mode)
 }
 
+/// Ctrl+Esc, the Start key of a keyboard without a Windows key.
+pub fn opens_start(vk: u32, ctrl: bool, shift: bool, alt: bool) -> bool {
+    vk == VK_ESC && ctrl && !shift && !alt
+}
+
 /// Ctrl+Alt+Shift+F12: the guard's escape to plain explorer.
 pub fn is_escape(vk: u32, ctrl: bool, alt: bool, shift: bool) -> bool {
     vk == VK_F12 && ctrl && alt && shift
@@ -140,6 +151,18 @@ mod tests {
         assert_eq!(win_chord(0x35, true, true, false), None);
         assert_eq!(win_chord(0x35, false, true, true), None);
         assert_eq!(win_chord(0x30, true, false, false), Some((Command::TaskbarNthRecent, 10)));
+        assert_eq!(win_chord(0x32, false, false, true), Some((Command::TaskbarNthMenu, 2)));
+        assert_eq!(win_chord(0x30, false, false, true), Some((Command::TaskbarNthMenu, 10)));
+        assert_eq!(win_chord(0x32, true, false, true), None);
+    }
+
+    #[test]
+    fn ctrl_esc_alone_opens_start() {
+        assert!(opens_start(VK_ESC, true, false, false));
+        assert!(!opens_start(VK_ESC, false, false, false));
+        assert!(!opens_start(VK_ESC, true, true, false), "Ctrl+Shift+Esc is the Task Manager");
+        assert!(!opens_start(VK_ESC, true, false, true));
+        assert!(!opens_start(VK_TAB, true, false, false));
     }
 
     #[test]
@@ -166,6 +189,8 @@ mod tests {
     #[test]
     fn chords() {
         assert_eq!(win_chord(0x53, false, false, false), Some((Command::Search, 0)));
+        assert_eq!(win_chord(0x51, false, false, false), Some((Command::Search, 0)));
+        assert_eq!(win_chord(VK_COMMA, false, false, false), Some((Command::DesktopPeek, 1)));
         assert_eq!(win_chord(0x45, false, false, false), Some((Command::FilesOpen, 0)));
         assert_eq!(win_chord(0x35, false, false, false), Some((Command::TaskbarNth, 5)));
         assert_eq!(win_chord(VK_LEFT, true, false, false), Some((Command::DesktopSwitch, -1)));

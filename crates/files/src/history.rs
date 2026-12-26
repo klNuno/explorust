@@ -33,7 +33,8 @@ pub struct History<T> {
     back: Vec<T>,
     current: Option<T>,
     forward: Vec<T>,
-    pending: Option<(Move, T)>,
+    /// The move asked for: its direction, where it lands and how many places it crosses.
+    pending: Option<(Move, T, usize)>,
 }
 
 impl<T: Clone + PartialEq> History<T> {
@@ -55,13 +56,22 @@ impl<T: Clone + PartialEq> History<T> {
 
     /// The place a back (or forward) move goes to; the move is applied when `navigated` sees it.
     pub fn begin(&mut self, m: Move) -> Option<T> {
-        let target = match m {
-            Move::Back => self.back.last(),
-            Move::Forward => self.forward.last(),
-        }?
-        .clone();
-        self.pending = Some((m, target.clone()));
+        self.begin_at(m, 0)
+    }
+
+    /// `begin`, for the place `index` further in `places`.
+    pub fn begin_at(&mut self, m: Move, index: usize) -> Option<T> {
+        let target = self.places(m).nth(index)?.clone();
+        self.pending = Some((m, target.clone(), index + 1));
         Some(target)
+    }
+
+    /// The places behind (or ahead), nearest first.
+    pub fn places(&self, m: Move) -> impl Iterator<Item = &T> {
+        match m {
+            Move::Back => self.back.iter().rev(),
+            Move::Forward => self.forward.iter().rev(),
+        }
     }
 
     /// A navigation completed on `place`.
@@ -71,16 +81,14 @@ impl<T: Clone + PartialEq> History<T> {
             return;
         }
         match pending {
-            Some((Move::Back, t)) if t == place => {
-                self.back.pop();
-                if let Some(c) = self.current.take() {
-                    self.forward.push(c);
-                }
-            }
-            Some((Move::Forward, t)) if t == place => {
-                self.forward.pop();
-                if let Some(c) = self.current.take() {
-                    self.back.push(c);
+            Some((m, t, steps)) if t == place => {
+                let (from, to) = match m {
+                    Move::Back => (&mut self.back, &mut self.forward),
+                    Move::Forward => (&mut self.forward, &mut self.back),
+                };
+                for _ in 0..steps {
+                    let next = from.pop();
+                    to.extend(std::mem::replace(&mut self.current, next));
                 }
             }
             _ => {
@@ -122,6 +130,24 @@ mod tests {
         h.navigated("c");
         assert_eq!(h.current(), Some(&"c"));
         assert!(!h.can_forward());
+    }
+
+    #[test]
+    fn a_place_picked_in_the_history_moves_all_the_way() {
+        let mut h = History::new();
+        for place in ["a", "b", "c", "d"] {
+            h.navigated(place);
+        }
+        assert_eq!(h.places(Move::Back).collect::<Vec<_>>(), [&"c", &"b", &"a"]);
+        assert_eq!(h.begin_at(Move::Back, 1), Some("b"));
+        h.navigated("b");
+        assert_eq!(h.places(Move::Back).collect::<Vec<_>>(), [&"a"]);
+        assert_eq!(h.places(Move::Forward).collect::<Vec<_>>(), [&"c", &"d"]);
+        assert_eq!(h.begin_at(Move::Forward, 1), Some("d"));
+        h.navigated("d");
+        assert_eq!(h.places(Move::Back).collect::<Vec<_>>(), [&"c", &"b", &"a"]);
+        assert!(!h.can_forward());
+        assert_eq!(h.begin_at(Move::Back, 3), None);
     }
 
     #[test]

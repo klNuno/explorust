@@ -20,6 +20,8 @@ mod address;
 #[cfg(any(test, target_os = "windows"))]
 mod chrome_look;
 #[cfg(any(test, target_os = "windows"))]
+mod command_line;
+#[cfg(any(test, target_os = "windows"))]
 mod completions;
 #[cfg(any(test, target_os = "windows"))]
 mod cut;
@@ -41,11 +43,17 @@ mod scope;
 #[cfg(any(test, target_os = "windows"))]
 mod search_delivery;
 #[cfg(any(test, target_os = "windows"))]
+mod shortcuts;
+#[cfg(any(test, target_os = "windows"))]
 mod start_folder;
+#[cfg(any(test, target_os = "windows"))]
+mod tab_menu;
 pub mod text;
 pub mod uri;
 #[cfg(any(test, target_os = "windows"))]
 mod view_mode;
+#[cfg(any(test, target_os = "windows"))]
+mod zoom;
 
 #[cfg(target_os = "windows")]
 mod win;

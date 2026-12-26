@@ -7,13 +7,13 @@ use crate::log;
 use bus::{Command, ShellAction};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
-use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, HWND_MESSAGE, MSG, RegisterClassW, SW_SHOWNORMAL,
     TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WNDCLASSW,
 };
-use windows::core::{HSTRING, PCSTR, PCWSTR, w};
+use windows::core::{HSTRING, PCWSTR, w};
 
 /// Creates the command window on its own thread and returns once it exists, so the hook started
 /// next finds it.
@@ -82,22 +82,6 @@ fn run(a: ShellAction) {
         Some(uri) => unsafe {
             ShellExecuteW(None, w!("open"), &HSTRING::from(uri), None, None, SW_SHOWNORMAL);
         },
-        None => run_dialog(),
-    }
-}
-
-type RunFileDlg = unsafe extern "system" fn(isize, isize, isize, isize, isize, u32) -> i32;
-
-fn run_dialog() {
-    // SAFETY: shell32 exports RunFileDlg as ordinal 61 since Windows 95; called with no owner,
-    // default icon, directory, title and prompt. It is modal and pumps this thread's messages.
-    unsafe {
-        let Ok(shell32) = LoadLibraryW(w!("shell32.dll")) else { return };
-        let Some(f) = GetProcAddress(shell32, PCSTR(61 as *const u8)) else {
-            log::line("RunFileDlg not found");
-            return;
-        };
-        let f: RunFileDlg = std::mem::transmute(f);
-        f(0, 0, 0, 0, 0, 0);
+        None => crate::run_dialog::show(),
     }
 }

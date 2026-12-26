@@ -8,6 +8,7 @@ use crate::start_folder::StartFolder;
 use windows::Win32::Foundation::{E_ABORT, E_INVALIDARG, HWND, LPARAM, POINTL};
 use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree, IDataObject};
+use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Ole::{DROPEFFECT_COPY, DROPEFFECT_MOVE, DROPEFFECT_NONE, IDropTarget};
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, REG_DWORD, RRF_RT_REG_DWORD, RegGetValueW};
@@ -114,6 +115,13 @@ impl Pidl {
         let mut p = std::ptr::null_mut();
         unsafe { SHParseDisplayName(PCWSTR(w.as_ptr()), None, &mut p, 0, None)? };
         Pidl::take(p).ok_or_else(windows_core::Error::empty)
+    }
+}
+
+impl Pidl {
+    /// The name a tab or a menu shows for this place.
+    pub fn title(&self) -> String {
+        self.item().map(|item| name(&item, SIGDN_NORMALDISPLAY)).unwrap_or_default()
     }
 }
 
@@ -323,6 +331,37 @@ pub fn open_item(owner: HWND, item: &Pidl) -> Result<()> {
         fMask: SEE_MASK_IDLIST,
         hwnd: owner,
         lpIDList: item.as_ptr().cast_mut().cast(),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    unsafe { ShellExecuteExW(&mut info) }
+}
+
+/// `text` with its `%VARIABLES%` replaced; the unknown ones stay as typed.
+pub fn expand_variables(text: &str) -> String {
+    if !text.contains('%') {
+        return text.to_owned();
+    }
+    let source = HSTRING::from(text);
+    let mut out = vec![0u16; 32_768];
+    let written = unsafe { ExpandEnvironmentStringsW(&source, Some(&mut out)) } as usize;
+    if written == 0 || written > out.len() {
+        return text.to_owned();
+    }
+    String::from_utf16_lossy(&out[..written - 1])
+}
+
+/// Runs a command typed in the address box, in the folder on screen. Windows says itself what it
+/// cannot find.
+pub fn run_command(owner: HWND, text: &str, folder: Option<&str>) -> Result<()> {
+    let (program, arguments) = crate::command_line::split(text);
+    let (program, arguments, folder) = (HSTRING::from(program), HSTRING::from(arguments), folder.map(HSTRING::from));
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        hwnd: owner,
+        lpFile: PCWSTR(program.as_ptr()),
+        lpParameters: PCWSTR(arguments.as_ptr()),
+        lpDirectory: folder.as_ref().map_or(PCWSTR::null(), |folder| PCWSTR(folder.as_ptr())),
         nShow: SW_SHOWNORMAL.0,
         ..Default::default()
     };

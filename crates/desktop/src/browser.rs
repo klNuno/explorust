@@ -11,7 +11,7 @@ use windows::Win32::System::Ole::{IOleWindow_Impl, OLEMENUGROUPWIDTHS};
 use windows::Win32::UI::Controls::TBBUTTON;
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
-    IShellBrowser, IShellBrowser_Impl, IShellView, SEE_MASK_FLAG_NO_UI, SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW,
+    IShellBrowser, IShellBrowser_Impl, IShellView, SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW,
     SID_STopLevelBrowser, ShellExecuteExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{HMENU, MSG, SW_SHOWNORMAL};
@@ -79,7 +79,7 @@ impl IShellBrowser_Impl for Browser_Impl {
         // The desktop's own pidl is empty, so a relative pidl is absolute here.
         let mut sei = SHELLEXECUTEINFOW {
             cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
-            fMask: SEE_MASK_INVOKEIDLIST | SEE_MASK_FLAG_NO_UI,
+            fMask: SEE_MASK_INVOKEIDLIST,
             hwnd: self.hwnd,
             lpIDList: pidl as *mut c_void,
             nShow: SW_SHOWNORMAL.0,

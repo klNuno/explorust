@@ -177,7 +177,7 @@ impl Model {
         self.shortcut(g, new_instance)
     }
 
-    /// Keyboard shortcuts keep direct activation and cycling.
+    /// Keyboard shortcuts and Ctrl+click keep direct activation and cycling.
     pub(crate) fn shortcut(&self, g: &Group, new_instance: bool) -> Action {
         if new_instance || g.wins.is_empty() {
             return Action::Launch;

@@ -1,0 +1,60 @@
+//! The panes around the items: navigation and preview are the browser's own, details is ours.
+
+use super::*;
+use crate::panes::Panes;
+
+impl Frame {
+    pub(super) fn toggle_details(&mut self) -> windows_core::Result<()> {
+        if let Some(pane) = self.details.as_ref() {
+            self.canvas.remove_layer(&pane.canvas)?;
+            self.details = None;
+        } else {
+            // One pane at a time on the right, as in File Explorer.
+            if self.panes.preview {
+                self.set_panes(Panes { preview: false, ..self.panes })?;
+            }
+            self.details = Some(Pane::new(&self.canvas, self.detail_rect(), self.scale())?);
+        }
+        if let Some(tab) = self.tab() {
+            tab.set_rect(self.view_rect());
+        }
+        Ok(())
+    }
+
+    pub(super) fn toggle_preview(&mut self) -> windows_core::Result<()> {
+        if self.details.is_some() {
+            self.toggle_details()?;
+        }
+        self.set_panes(Panes { preview: !self.panes.preview, ..self.panes })
+    }
+
+    pub(super) fn toggle_navigation_pane(&mut self) -> windows_core::Result<()> {
+        self.set_panes(Panes { navigation: !self.panes.navigation, ..self.panes })?;
+        shell::set_navigation_pane_visible(self.panes.navigation);
+        Ok(())
+    }
+
+    /// Every tab gets a browser with these panes: it chooses them when it builds its frames.
+    fn set_panes(&mut self, panes: Panes) -> windows_core::Result<()> {
+        self.drain_navigation();
+        let focused = unsafe { GetFocus() };
+        let focused_view = self.tab().is_some_and(|tab| tab.focused_items(focused).is_some());
+        let hosts = self.tabs.iter().map(|tab| tab.browser_with(panes)).collect::<windows_core::Result<Vec<_>>>()?;
+        for (index, (tab, host)) in self.tabs.iter_mut().zip(hosts).enumerate() {
+            tab.replace_browser(host, panes, index == self.active);
+        }
+        if focused_view {
+            self.focus_view();
+        }
+        self.panes = panes;
+        Ok(())
+    }
+
+    /// Opens the navigation tree down to the current folder.
+    pub(super) fn reveal_in_tree(&self) {
+        let Some(tab) = self.tab() else { return };
+        if let Some(item) = &tab.item && let Err(error) = tab.reveal_in_tree(item) {
+            log::line(&format!("navigation pane: cannot show the current folder: {error}"));
+        }
+    }
+}

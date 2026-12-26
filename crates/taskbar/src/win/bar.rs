@@ -50,7 +50,7 @@ use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWi
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE, VK_LEFT, VK_RETURN,
-    VK_APPS, VK_RIGHT, VK_SHIFT, VK_SPACE,
+    VK_APPS, VK_CONTROL, VK_RIGHT, VK_SHIFT, VK_SPACE,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_core::{HSTRING, PCWSTR, w};
@@ -173,8 +173,10 @@ enum Effect {
     WinX { keyboard: bool },
     /// Start, opened from the Start button of the bar on this monitor.
     Start(isize),
-    /// The jump list of slot n.
-    JumpList(usize),
+    /// The jump list of slot n; `keyboard`: Win+Alt+n or the menu key asked for it.
+    JumpList { slot: usize, keyboard: bool },
+    /// Shift+right click on a button: its window's own system menu, at this point of the screen.
+    SystemMenu(HWND, LPARAM),
     Context(context::Kind, i32, i32),
 }
 
@@ -766,10 +768,12 @@ fn run_effect(hwnd: HWND, e: Effect) {
                 }
             }
         }
-        Effect::JumpList(i) => {
+        Effect::SystemMenu(window, at) => actions::system_menu(window, at),
+        Effect::JumpList { slot: i, keyboard } => {
             let Some(jump) = with_view(hwnd, |b| b.jump_list(i)).flatten() else { return };
             let _ = with_view(hwnd, |b| b.set_menu_up(true));
-            let id = menu::track(jump.owner, jump.x, jump.y, &jump.nodes, true);
+            let show = if keyboard { menu::track_from_keyboard } else { menu::track };
+            let id = show(jump.owner, jump.x, jump.y, &jump.nodes, true);
             let _ = with_view(hwnd, |b| b.set_menu_up(false));
             log::line(&format!("jump list {i}: picked {id}"));
             if let Some(p) = jump::pick(id) {
@@ -1467,6 +1471,14 @@ impl Bar {
         Some(action)
     }
 
+    /// The window of slot `i` used last.
+    fn last_window(&self, i: usize) -> Option<HWND> {
+        match self.model.last_active(self.groups.get(i.checked_sub(1)?)?)? {
+            Action::Activate(h) => Some(HWND(h as _)),
+            _ => None,
+        }
+    }
+
     fn slot_at(&self, lp: LPARAM) -> (Option<usize>, bool) {
         let x = (lp.0 & 0xffff) as i16 as f32 / self.scale();
         let row = self.row();
@@ -1716,6 +1728,14 @@ impl Bar {
             bus::Command::TaskbarNthRecent if arg > 0 => {
                 self.use_slot(arg as usize, Model::last_active);
             }
+            bus::Command::TaskbarNthMenu if (1..=self.groups.len() as isize).contains(&arg) => {
+                self.slide_to(true);
+                self.push(Effect::JumpList { slot: arg as usize, keyboard: true });
+            }
+            bus::Command::DesktopPeek => {
+                let shown = super::peek::desktop(self.hwnd, arg != 0);
+                log::line(&format!("desktop peek {}: {shown}", arg != 0));
+            }
             bus::Command::WinX => self.push(Effect::WinX { keyboard: true }),
             bus::Command::TrayFocus | bus::Command::TaskbarFocus => {
                 self.slide_to(true);
@@ -1794,7 +1814,7 @@ impl Bar {
         let slot = self.focus_slot().filter(|&f| f < n);
         match (vk, slot) {
             (v, Some(f)) if v == VK_APPS.0 => {
-                self.push(if f == 0 { Effect::WinX { keyboard: true } } else { Effect::JumpList(f) });
+                self.push(if f == 0 { Effect::WinX { keyboard: true } } else { Effect::JumpList { slot: f, keyboard: true } });
                 return true;
             }
             (v, f) if v == VK_LEFT.0 && n > 0 && self.focus.is_some() => {
@@ -1996,7 +2016,19 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                 if let (Some(i), _) = b.slot_at(lp) {
                     log::line(&format!("right click on button {i}"));
                     b.thumb_gate.menu(i);
-                    b.push(if i == 0 { Effect::WinX { keyboard: false } } else { Effect::JumpList(i) });
+                    // SAFETY: reads the key state of this thread's input.
+                    let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+                    let window = shift.then(|| b.last_window(i)).flatten();
+                    b.push(match window {
+                        _ if i == 0 => Effect::WinX { keyboard: false },
+                        Some(window) => {
+                            let wr = b.window_rect();
+                            let x = wr.left + (lp.0 & 0xffff) as i16 as i32;
+                            let y = wr.top + (lp.0 >> 16) as i16 as i32;
+                            Effect::SystemMenu(window, LPARAM(((y & 0xffff) << 16 | (x & 0xffff)) as isize))
+                        }
+                        None => Effect::JumpList { slot: i, keyboard: false },
+                    });
                     return LRESULT(0);
                 }
                 let wr = b.window_rect();
@@ -2184,7 +2216,14 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             } else if let Some(i) = slot.filter(|_| slot == pressed) {
                 let closed = b.closed_pin_name(i).is_some();
                 b.side().mute(crate::right::tip(None, slot, closed));
-                b.click_slot(i, shift);
+                // SAFETY: reads the key state of this thread's input.
+                let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+                if ctrl && !shift && i > 0 {
+                    let action = b.use_slot(i, |model, group| Some(model.shortcut(group, false)));
+                    b.thumb_gate.clicked(i, action);
+                } else {
+                    b.click_slot(i, shift);
+                }
             } else if pressed.is_some() && slot.is_none() && clock {
                 b.push(Effect::Post(bus::Command::NotificationCenter));
             }

@@ -7,25 +7,26 @@ use crate::view::{self, Desk};
 use crate::wallpaper::{self, Frame, Surface, WM_WALLPAPER};
 use crate::{bottom, command, log, screen, workerw};
 use std::cell::RefCell;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_EXCLUDED_FROM_PEEK, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, GetSysColorBrush, COLOR_BACKGROUND, HDC, PAINTSTRUCT, RDW_ALLCHILDREN, RDW_ERASE,
     RDW_INVALIDATE, RedrawWindow,
 };
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
-use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, SetFocus, VIRTUAL_KEY, VK_CONTROL, VK_MENU, VK_SHIFT};
+use windows::Win32::UI::Shell::IShellView;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetMessageW, GetShellWindow,
+    CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW, GetParent, GetShellWindow,
     HWND_BOTTOM, IDC_ARROW, IsWindow, LoadCursorW, MSG, MoveWindow, PostQuitMessage, RegisterClassExW, SPI_SETDESKWALLPAPER,
     SPI_SETWORKAREA, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetWindowPos,
     ShowWindow, TranslateMessage, UnregisterClassW, WA_INACTIVE, WINDOWPOS, WM_ACTIVATE, WM_CLOSE, WM_DESTROY,
-    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYFIRST, WM_KEYLAST, WM_MOUSEACTIVATE, WM_PAINT, WM_PRINTCLIENT, WM_SETFOCUS, WM_SETTINGCHANGE,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYFIRST, WM_KEYLAST, WM_MOUSEACTIVATE, WM_PAINT, WM_PRINTCLIENT, WM_SETFOCUS, WM_SETTINGCHANGE,
     WM_SIZE, WM_SYSCOLORCHANGE, WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_NOREDIRECTIONBITMAP,
     WS_EX_TOOLWINDOW, WS_POPUP,
 };
-use windows_core::{BOOL, PCWSTR, w};
+use windows_core::{BOOL, PCSTR, PCWSTR, w};
 
 const CLASS: PCWSTR = w!("Progman");
 
@@ -178,6 +179,9 @@ unsafe fn pump() {
             if (WM_KEYFIRST..=WM_KEYLAST).contains(&msg.message) {
                 let v = with(|s| s.desk.as_ref().map(|d| d.view.clone())).flatten();
                 if let Some(v) = v {
+                    if new_folder(&v, &msg) {
+                        continue;
+                    }
                     if v.TranslateAccelerator(&msg).0 == 0 {
                         continue;
                     }
@@ -185,6 +189,40 @@ unsafe fn pump() {
             }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
+        }
+    }
+}
+
+/// Ctrl+Shift+N makes a folder on the desktop. Explorer's own window does it: the view does not
+/// know the keys. True when `msg` was them.
+fn new_folder(view: &IShellView, msg: &MSG) -> bool {
+    // SAFETY: key and cursor reads of this thread's input.
+    let down = |vk: VIRTUAL_KEY| unsafe { GetKeyState(vk.0 as i32) } < 0;
+    if msg.message != WM_KEYDOWN || !crate::layout::new_folder_keys(msg.wParam.0 as u16, down(VK_CONTROL), down(VK_SHIFT), down(VK_MENU)) {
+        return false;
+    }
+    // A name being typed (rename) keeps its keys.
+    if defview().is_some_and(|dv| msg.hwnd != dv && unsafe { GetParent(msg.hwnd) }.ok() != Some(dv)) {
+        return false;
+    }
+    let mut at = POINT::default();
+    let _ = unsafe { GetCursorPos(&mut at) };
+    // The verb finds the item in any language; the labels are for a menu that does not give it.
+    let made = [("New", "Folder"), ("Nouveau", "Dossier")].iter().any(|(new, folder)| menu::new_item(view, at, new, Some(folder)));
+    log::line(&format!("Ctrl+Shift+N: {}", if made { "new folder" } else { "no New menu" }));
+    true
+}
+
+/// Windows' own Shut Down Windows dialog, the one of Explorer's desktop. It runs on a thread of
+/// its own.
+fn shut_down_dialog(owner: HWND) {
+    type ExitWindowsDialog = unsafe extern "system" fn(HWND);
+    // SAFETY: shell32 exports it as ordinal 60 since Windows 95.
+    unsafe {
+        let dialog = LoadLibraryW(w!("shell32.dll")).ok().and_then(|shell32| GetProcAddress(shell32, PCSTR(60 as *const u8)));
+        log::line(&format!("Progman: WM_CLOSE, shut down dialog {}", if dialog.is_some() { "asked" } else { "not found" }));
+        if let Some(dialog) = dialog {
+            std::mem::transmute::<_, ExitWindowsDialog>(dialog)(owner);
         }
     }
 }
@@ -371,8 +409,8 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             Some(LRESULT(0))
         }
         WM_CLOSE => {
-            // Alt+F4 on the desktop: explorer shows the shut down dialog; not ours yet.
-            log::line("Progman: WM_CLOSE ignored");
+            // Alt+F4 on the desktop.
+            shut_down_dialog(hwnd);
             Some(LRESULT(0))
         }
         WM_DESTROY => {

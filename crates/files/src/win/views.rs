@@ -252,7 +252,7 @@ fn run(owner: Weak<Windows>, cmd: isize, window: Window, request: Option<Open>, 
         if unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 <= 0 {
             break;
         }
-        if !frame::browser_history(&msg) && !frame::middle_click(&msg) && !frame::accelerator(&msg) {
+        if !frame::browser_history(&msg) && !frame::middle_click(&msg) && !frame::wheel_zoom(&msg) && !frame::accelerator(&msg) {
             unsafe {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);

@@ -11,6 +11,7 @@ pub struct Strings {
     pub show: &'static str,
     pub navigation_pane: &'static str,
     pub details_pane: &'static str,
+    pub preview_pane: &'static str,
     pub detail_labels: [&'static str; 3],
     pub items_selected: &'static str,
     pub search_in: &'static str,
@@ -23,6 +24,10 @@ pub struct Strings {
     pub select_none: &'static str,
     pub properties: &'static str,
     pub clipboard_timeout: &'static str,
+    pub close_tab: &'static str,
+    pub close_other_tabs: &'static str,
+    pub close_tabs_right: &'static str,
+    pub duplicate_tab: &'static str,
 }
 
 pub const EN: Strings = Strings {
@@ -35,6 +40,7 @@ pub const EN: Strings = Strings {
     show: "Show",
     navigation_pane: "Navigation pane",
     details_pane: "Details pane",
+    preview_pane: "Preview pane",
     detail_labels: ["Type", "Size", "Date modified"],
     items_selected: "items selected",
     search_in: "Search",
@@ -47,6 +53,10 @@ pub const EN: Strings = Strings {
     select_none: "Select none",
     properties: "Properties",
     clipboard_timeout: "The clipboard did not respond. Try pasting again.",
+    close_tab: "Close tab",
+    close_other_tabs: "Close other tabs",
+    close_tabs_right: "Close tabs to the right",
+    duplicate_tab: "Duplicate tab",
 };
 
 pub const FR: Strings = Strings {
@@ -59,6 +69,7 @@ pub const FR: Strings = Strings {
     show: "Afficher",
     navigation_pane: "Volet de navigation",
     details_pane: "Volet des détails",
+    preview_pane: "Volet de visualisation",
     detail_labels: ["Type", "Taille", "Modifi\u{e9} le"],
     items_selected: "\u{e9}l\u{e9}ments s\u{e9}lectionn\u{e9}s",
     search_in: "Rechercher dans :",
@@ -80,6 +91,10 @@ pub const FR: Strings = Strings {
     select_none: "Ne rien s\u{e9}lectionner",
     properties: "Propri\u{e9}t\u{e9}s",
     clipboard_timeout: "Le presse-papiers ne répond pas. Réessayez de coller.",
+    close_tab: "Fermer l'onglet",
+    close_other_tabs: "Fermer les autres onglets",
+    close_tabs_right: "Fermer les onglets à droite",
+    duplicate_tab: "Dupliquer l'onglet",
 };
 
 /// Strings for a UI language tag such as `fr-FR`; English for anything else.

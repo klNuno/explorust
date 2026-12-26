@@ -17,7 +17,7 @@ use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::PropertiesSystem::{GPS_DEFAULT, PSGetNameFromPropertyKey, PSGetPropertyKeyFromName};
 use windows::Win32::UI::Shell::{
     AO_NONE, ApplicationActivationManager, BHID_EnumItems, IApplicationActivationManager, IEnumShellItems,
-    IShellItem, IShellItem2, IShellItemImageFactory, SEE_MASK_FLAG_NO_UI, SEE_MASK_INVOKEIDLIST,
+    IShellItem, IShellItem2, IShellItemImageFactory, SEE_MASK_INVOKEIDLIST,
     SEE_MASK_NOCLOSEPROCESS, SHCreateItemFromParsingName, SHELLEXECUTEINFOW, SHParseDisplayName, SIGDN,
     SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY, ShellExecuteExW,
 };
@@ -221,10 +221,12 @@ pub fn open_path(path: &str) -> Result<u32, String> {
     unsafe { execute(PCWSTR(w.as_ptr()), std::ptr::null_mut()) }
 }
 
+/// Without `SEE_MASK_FLAG_NO_UI`: with it the shell skips SmartScreen and shows the security warning
+/// of old instead for a downloaded program.
 unsafe fn execute(file: PCWSTR, pidl: *mut core::ffi::c_void) -> Result<u32, String> {
     let mut sei = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
-        fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI | if pidl.is_null() { 0 } else { SEE_MASK_INVOKEIDLIST },
+        fMask: SEE_MASK_NOCLOSEPROCESS | if pidl.is_null() { 0 } else { SEE_MASK_INVOKEIDLIST },
         hwnd: HWND::default(),
         lpFile: file,
         lpIDList: pidl,
