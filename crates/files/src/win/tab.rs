@@ -464,11 +464,16 @@ impl Tab {
         }
     }
 
+    /// The browser's navigation tree, while its pane is shown.
+    pub fn tree(&self) -> Result<INameSpaceTreeControl> {
+        let services: IServiceProvider = self.host.eb.cast()?;
+        unsafe { services.QueryService(&INameSpaceTreeControl::IID) }
+    }
+
     /// Opens the browser's navigation tree down to `item`.
     pub fn reveal_in_tree(&self, item: &IShellItem) -> Result<()> {
-        let services: IServiceProvider = self.host.eb.cast()?;
+        let tree = self.tree()?;
         unsafe {
-            let tree: INameSpaceTreeControl = services.QueryService(&INameSpaceTreeControl::IID)?;
             tree.EnsureItemVisible(item)?;
             let shown = (NSTCIS_SELECTED.0 | NSTCIS_EXPANDED.0) as u32;
             tree.SetItemState(item, shown, shown)

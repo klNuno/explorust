@@ -13,7 +13,7 @@ mod worker;
 pub use new_item::new_item;
 pub use tip::Tip as TrackingTip;
 
-use crate::{ClipboardVerb, model};
+use crate::{OwnerVerb, model};
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -41,16 +41,16 @@ const SUBCLASS_ID: usize = 0x6D65_6E75;
 
 /// A view owner can capture its selection and destination on the UI thread. The resulting
 /// route may also be invoked by the worker that tracks Show more options.
-pub type ClipboardRoute = Arc<dyn Fn(ClipboardVerb) -> bool + Send + Sync>;
-type ClipboardHandler = fn(HWND, &IShellView, bool) -> Option<ClipboardRoute>;
+pub type OwnerRoute = Arc<dyn Fn(OwnerVerb) -> bool + Send + Sync>;
+type OwnerHandler = fn(HWND, &IShellView, bool) -> Option<OwnerRoute>;
 
-fn route_clipboard(route: Option<&ClipboardRoute>, verb: &str) -> bool {
-    route.zip(ClipboardVerb::from_canonical(verb)).is_some_and(|(handle, command)| handle(command))
+fn route_to_owner(route: Option<&OwnerRoute>, verb: &str) -> bool {
+    route.zip(OwnerVerb::from_canonical(verb)).is_some_and(|(handle, command)| handle(command))
 }
 
 thread_local! {
     /// The hooked views of this thread: SHELLDLL_DefView and its IShellView.
-    static VIEWS: RefCell<Vec<(HWND, IShellView, Option<ClipboardHandler>)>> = const { RefCell::new(Vec::new()) };
+    static VIEWS: RefCell<Vec<(HWND, IShellView, Option<OwnerHandler>)>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Shows the context menu of `cm` at a screen point and runs the command picked. `items` is the
@@ -59,6 +59,11 @@ thread_local! {
 pub fn show(owner: HWND, cm: &IContextMenu, x: i32, y: i32, items: bool, classic: bool) {
     let prefer_classic = classic || classic_preferred();
     show_at(owner, cm, POINT { x, y }, items, prefer_classic, classic, Instant::now(), None);
+}
+
+/// `show` for a window that answers some of the verbs itself and opens folders in tabs.
+pub fn show_for_owner(owner: HWND, cm: &IContextMenu, x: i32, y: i32, classic: bool, route: &OwnerRoute) {
+    show_at(owner, cm, POINT { x, y }, true, classic || classic_preferred(), classic, Instant::now(), Some(route));
 }
 
 fn classic_preferred() -> bool {
@@ -83,7 +88,7 @@ fn classic_preferred() -> bool {
 
 /// The menu of `cm`, filled on this thread (after the first frame when a menu of its kind was
 /// shown before).
-fn show_at(owner: HWND, cm: &IContextMenu, at: POINT, items: bool, classic: bool, extended: bool, t0: Instant, route: Option<&ClipboardRoute>) {
+fn show_at(owner: HWND, cm: &IContextMenu, at: POINT, items: bool, classic: bool, extended: bool, t0: Instant, route: Option<&OwnerRoute>) {
     // SAFETY: a menu this thread creates, fills through the handler and destroys.
     let Ok(menu) = (unsafe { CreatePopupMenu() }) else { return };
     let mut flags = if items { CMF_CANRENAME } else { 0 };
@@ -94,7 +99,7 @@ fn show_at(owner: HWND, cm: &IContextMenu, at: POINT, items: bool, classic: bool
         let hr = unsafe { cm.QueryContextMenu(menu, 0, FIRST, LAST, flags) };
         let tq = t0.elapsed().as_secs_f64() * 1000.0;
         log::line(&format!("classic menu ({}), handlers filled it in {tq:.1} ms ({hr:?})", if items { "items" } else { "background" }));
-        let clipboard = route.map(|_| read::clipboard_ids(cm, menu)).unwrap_or_default();
+        let clipboard = route.map(|_| read::owned_ids(cm, menu)).unwrap_or_default();
         classic::run(cm, menu, owner, at, route, &clipboard);
         let _ = unsafe { DestroyMenu(menu) };
         return;
@@ -107,7 +112,7 @@ fn show_at(owner: HWND, cm: &IContextMenu, at: POINT, items: bool, classic: bool
         let tq = t.elapsed().as_secs_f64() * 1000.0;
         let entries = read::entries(cm, menu, FIRST);
         log_entries(items, tq, hr, &entries, t.elapsed().as_secs_f64() * 1000.0);
-        entries
+        if items && route.is_some() { model::with_new_tab(entries, render::lang::ui_language()) } else { entries }
     };
     let req = popup::Request {
         src: popup::Src::Local(cm.clone()),
@@ -120,7 +125,7 @@ fn show_at(owner: HWND, cm: &IContextMenu, at: POINT, items: bool, classic: bool
     };
     let pick = popup::run(req);
     let routed = match &pick {
-        Some(popup::Pick::Command(_, verb)) => route_clipboard(route, verb),
+        Some(popup::Pick::Command(_, verb)) => route_to_owner(route, verb),
         _ => false,
     };
     give_back(owner);
@@ -128,7 +133,7 @@ fn show_at(owner: HWND, cm: &IContextMenu, at: POINT, items: bool, classic: bool
         Some(popup::Pick::Command(id, _)) if !routed => classic::invoke(cm, owner, id, FIRST, at),
         Some(popup::Pick::Command(..)) => {}
         Some(popup::Pick::More) => {
-            let clipboard = route.map(|_| read::clipboard_ids(cm, menu)).unwrap_or_default();
+            let clipboard = route.map(|_| read::owned_ids(cm, menu)).unwrap_or_default();
             classic::run(cm, menu, owner, at, route, &clipboard);
         }
         Some(popup::Pick::Fallback) | None => log::line("dismissed"),
@@ -225,7 +230,7 @@ thread_local! {
 
 /// After a view's first frame: the root window, the worker, and one fill per family (a file of the
 /// view, the folder's background) so the first menu of a kind has a static part to show.
-fn prewarm_view(defview: HWND, view: &IShellView) {
+fn prewarm_view(defview: HWND, view: &IShellView, tabs: bool) {
     popup::prewarm();
     worker::start();
     uia::start();
@@ -246,7 +251,7 @@ fn prewarm_view(defview: HWND, view: &IShellView) {
         if let Some((folder, children, key, flags)) = job {
             let gn = GEN.fetch_add(1, Ordering::Relaxed);
             popup::expect_prewarm(gn, &key);
-            worker::send(worker::Job::Fill { gn, folder, children, flags, reply: reply.0 as isize, owner: defview.0 as isize, site: None });
+            worker::send(worker::Job::Fill { gn, folder, children, flags, reply: reply.0 as isize, owner: defview.0 as isize, site: None, tabs });
         } else {
             WARMED.with(|w| w.borrow_mut().retain(|f| *f != family));
         }
@@ -255,7 +260,7 @@ fn prewarm_view(defview: HWND, view: &IShellView) {
 
 /// The selection's menu built and filled on the worker; the first frame shows the static part.
 /// False when the selection cannot be given to the worker.
-fn show_worker(defview: HWND, view: &IShellView, fv: &IFolderView2, at: POINT, t0: Instant, route: Option<&ClipboardRoute>, classic: bool, extended: bool) -> bool {
+fn show_worker(defview: HWND, view: &IShellView, fv: &IFolderView2, at: POINT, t0: Instant, route: Option<&OwnerRoute>, classic: bool, extended: bool) -> bool {
     let Some((folder, children)) = selection(fv, false) else { return false };
     let reply = if classic { 0 } else {
         let Some(reply) = popup::reply_window() else { return false };
@@ -272,6 +277,7 @@ fn show_worker(defview: HWND, view: &IShellView, fv: &IFolderView2, at: POINT, t
         reply,
         owner: defview.0 as isize,
         site,
+        tabs: route.is_some(),
     });
     if !sent {
         return false;
@@ -283,7 +289,7 @@ fn show_worker(defview: HWND, view: &IShellView, fv: &IFolderView2, at: POINT, t
     let req = popup::Request { src: popup::Src::Worker(gn), key: ITEMS_KEY.to_owned(), items: true, more: more_label(), at, t0, fill: None };
     let pick = popup::run(req);
     let routed = match &pick {
-        Some(popup::Pick::Command(_, verb)) => route_clipboard(route, verb),
+        Some(popup::Pick::Command(_, verb)) => route_to_owner(route, verb),
         _ => false,
     };
     give_back(defview);
@@ -336,11 +342,11 @@ pub fn hook(view: &IShellView) {
     hook_view(view, None);
 }
 
-pub fn hook_with_clipboard(view: &IShellView, handler: ClipboardHandler) {
+pub fn hook_for_owner(view: &IShellView, handler: OwnerHandler) {
     hook_view(view, Some(handler));
 }
 
-fn hook_view(view: &IShellView, clipboard: Option<ClipboardHandler>) {
+fn hook_view(view: &IShellView, clipboard: Option<OwnerHandler>) {
     if !try_hook(view, clipboard) {
         PENDING.with(|p| p.borrow_mut().push((view.clone(), 0, clipboard)));
         // SAFETY: a thread timer; its callback runs from this thread's message loop.
@@ -352,7 +358,7 @@ fn hook_view(view: &IShellView, clipboard: Option<ClipboardHandler>) {
 
 thread_local! {
     /// Views whose window did not exist yet, with the number of tries.
-    static PENDING: RefCell<Vec<(IShellView, u32, Option<ClipboardHandler>)>> = const { RefCell::new(Vec::new()) };
+    static PENDING: RefCell<Vec<(IShellView, u32, Option<OwnerHandler>)>> = const { RefCell::new(Vec::new()) };
 }
 
 unsafe extern "system" fn retry(_: HWND, _: u32, id: usize, _: u32) {
@@ -376,7 +382,7 @@ unsafe extern "system" fn retry(_: HWND, _: u32, id: usize, _: u32) {
     }
 }
 
-fn try_hook(view: &IShellView, clipboard: Option<ClipboardHandler>) -> bool {
+fn try_hook(view: &IShellView, clipboard: Option<OwnerHandler>) -> bool {
     // SAFETY: the view's own window, subclassed on its thread.
     unsafe {
         let hwnd = match view.GetWindow() {
@@ -429,8 +435,8 @@ fn hook_children(defview: HWND) {
 unsafe extern "system" fn subclass(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _id: usize, data: usize) -> LRESULT {
     let defview = HWND(data as _);
     if msg == prewarm_msg() && h == defview {
-        if let Some(view) = VIEWS.with(|v| v.borrow().iter().find(|(w, _, _)| *w == defview).map(|(_, s, _)| s.clone())) {
-            prewarm_view(defview, &view);
+        if let Some((view, tabs)) = VIEWS.with(|v| v.borrow().iter().find(|(w, _, _)| *w == defview).map(|(_, s, owner)| (s.clone(), owner.is_some()))) {
+            prewarm_view(defview, &view, tabs);
         }
         return LRESULT(0);
     }
@@ -468,7 +474,7 @@ unsafe extern "system" fn subclass(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _i
 }
 
 /// Shows the menu for a WM_CONTEXTMENU of a hooked view; false leaves it to the view.
-fn on_context(defview: HWND, view: &IShellView, lp: LPARAM, t0: Instant, clipboard: Option<ClipboardHandler>) -> bool {
+fn on_context(defview: HWND, view: &IShellView, lp: LPARAM, t0: Instant, clipboard: Option<OwnerHandler>) -> bool {
     // SAFETY: COM calls on the view's thread, window queries on our windows.
     unsafe {
         let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;

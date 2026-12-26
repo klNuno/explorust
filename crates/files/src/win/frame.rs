@@ -17,7 +17,7 @@ use crate::restyle::Restyle;
 use crate::win::shell::{self, Pidl};
 use crate::win::tab::{self, Tab};
 use crate::win::input::{self, BrowserInput};
-use crate::win::{address, breadcrumb, clipboard, log, menus, operations, search, share, shellwindows};
+use crate::win::{address, breadcrumb, clipboard, log, menus, operations, search, share, shellwindows, tree};
 use render::style::{self, Native, Part, WindowStyle};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -237,9 +237,10 @@ fn with<R>(hwnd: HWND, f: impl FnOnce(&mut Frame) -> R) -> Option<R> {
     find(hwnd)?.with(hwnd, f)
 }
 
-fn context_clipboard(defview: HWND, view: &IShellView, items: bool) -> Option<menu::ClipboardRoute> {
+fn owner_route(defview: HWND, view: &IShellView, items: bool) -> Option<menu::OwnerRoute> {
     let hwnd = unsafe { GetAncestor(defview, GA_ROOT) };
     let commands = NEW_WINDOW.with(Cell::get)?.0 as isize;
+    let frame = hwnd.0 as isize;
     let selection = if items { shell::selection(view).ok() } else { None };
     let target = if items {
         let first = selection.as_deref().and_then(|items| match items {
@@ -261,20 +262,43 @@ fn context_clipboard(defview: HWND, view: &IShellView, items: bool) -> Option<me
         frame.operation_worker().map(|worker| worker.paste_destination(id, target, HWND(commands as _)))
     }).flatten();
     Some(Arc::new(move |verb| match verb {
-        menu::ClipboardVerb::Cut | menu::ClipboardVerb::Copy if items => {
+        menu::OwnerVerb::Cut | menu::OwnerVerb::Copy if items => {
             if let Some(items) = selection.as_ref().filter(|items| !items.is_empty()) {
-                clipboard::publish(HWND(commands as _), items.clone(), verb == menu::ClipboardVerb::Cut);
+                clipboard::publish(HWND(commands as _), items.clone(), verb == menu::OwnerVerb::Cut);
             }
             true
         }
-        menu::ClipboardVerb::Paste if handles_paste => {
+        menu::OwnerVerb::Paste if handles_paste => {
             if let Some(destination) = &paste {
                 destination.submit();
             }
             true
         }
+        menu::OwnerVerb::NewTab if items => {
+            let folders: Vec<Pidl> = selection.iter().flatten().filter_map(|p| shell::folder_target(&p.item().ok()?)).collect();
+            open_behind(HWND(frame as _), &folders);
+            true
+        }
         _ => false,
     }))
+}
+
+/// Opens `folders` in tabs behind the active one.
+pub fn open_behind(hwnd: HWND, folders: &[Pidl]) {
+    with(hwnd, |frame| {
+        // Each tab goes right after the active one: the last folder first keeps their order.
+        for folder in folders.iter().rev() {
+            if let Err(e) = frame.add_background_tab(folder) {
+                log::line(&format!("new tab behind failed: {e}"));
+            }
+        }
+        frame.draw();
+    });
+}
+
+/// Opens `folder` in the active tab.
+pub fn open_here(hwnd: HWND, folder: &Pidl) {
+    with(hwnd, |frame| frame.tab().map(|tab| tab.browse(folder)));
 }
 
 fn scale(hwnd: HWND) -> f32 {
@@ -506,7 +530,11 @@ pub fn middle_click(msg: &MSG) -> bool {
         return false;
     }
     unsafe {
-        if class_of(msg.hwnd) != "DirectUIHWND" {
+        let class = class_of(msg.hwnd);
+        if class == "SysTreeView32" && msg.message == WM_MBUTTONUP {
+            return tree::middle_click(msg.hwnd, msg.pt);
+        }
+        if class != "DirectUIHWND" {
             return false;
         }
         let parent = GetParent(msg.hwnd).unwrap_or_default();
@@ -1762,9 +1790,12 @@ impl Frame {
             }
         }
         if let Some(view) = browser.shell_view() {
-            menu::hook_with_clipboard(&view, context_clipboard);
+            menu::hook_for_owner(&view, owner_route);
             if tab.folder_browser(id) {
                 tab::watch_folder_layout(&view, id);
+                if let Ok(tree) = tab.tree() {
+                    tree::watch(&tree);
+                }
             }
         }
         self.draw();

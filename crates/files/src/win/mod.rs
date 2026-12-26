@@ -20,6 +20,7 @@ mod share;
 mod shell;
 mod shellwindows;
 mod tab;
+mod tree;
 mod typed_paths;
 mod view_state;
 mod views;

@@ -18,6 +18,8 @@
 #[cfg(any(test, target_os = "windows"))]
 mod address;
 #[cfg(any(test, target_os = "windows"))]
+mod automation;
+#[cfg(any(test, target_os = "windows"))]
 mod chrome_look;
 #[cfg(any(test, target_os = "windows"))]
 mod command_line;

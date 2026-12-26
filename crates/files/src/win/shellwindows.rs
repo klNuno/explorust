@@ -5,6 +5,7 @@
 //! (`OnNavigate` with its ID list, `LocationURL` and `LocationName` through `IDispatch`) and its
 //! browser (`SID_STopLevelBrowser` gives an `IShellBrowser` whose active view selects items).
 
+use crate::automation::{self, Member};
 use crate::win::shell::Pidl;
 use crate::win::{frame, log};
 use std::cell::RefCell;
@@ -12,19 +13,19 @@ use std::ffi::c_void;
 use std::time::Instant;
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::*;
-use windows::Win32::System::Ole::{IOleWindow_Impl, OLEMENUGROUPWIDTHS};
+use windows::Win32::System::Ole::{IOleWindow_Impl, LoadRegTypeLib, OLEMENUGROUPWIDTHS};
+use windows::Win32::System::SystemInformation::GetWindowsDirectoryW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::System::Variant::{InitVariantFromBuffer, VARIANT};
 use windows::Win32::UI::Controls::TBBUTTON;
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::*;
-use windows::Win32::UI::WindowsAndMessaging::{HMENU, MSG};
+use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, HMENU, IsWindowVisible, MSG, PostMessageW, WM_APPCOMMAND, WM_CLOSE};
 use windows_core::{BSTR, GUID, IUnknownImpl, Interface, PCWSTR, Ref, Result, implement};
 
-/// IWebBrowser2 dispids callers read from a shell window.
-const DISPID_LOCATIONNAME: i32 = 210;
-const DISPID_LOCATIONURL: i32 = 211;
-const DISPID_HWND: i32 = -515;
+/// The type library of `IWebBrowser2` (Microsoft Internet Controls), registered by Windows.
+const LIBID_SHDOCVW: GUID = GUID::from_u128(0xEAB2_2AC0_30C1_11CF_A7EB_0000_C05B_AE0B);
+const READYSTATE_COMPLETE: i32 = 4;
 
 thread_local! {
     static LIST: RefCell<Option<IShellWindows>> = const { RefCell::new(None) };
@@ -131,11 +132,16 @@ struct Browser {
 
 impl IDispatch_Impl for Browser_Impl {
     fn GetTypeInfoCount(&self) -> Result<u32> {
-        Ok(0)
+        Ok(1)
     }
 
-    fn GetTypeInfo(&self, _: u32, _: u32) -> Result<ITypeInfo> {
-        Err(E_NOTIMPL.into())
+    /// Windows' own description of the window object: PowerShell lists and calls the members it
+    /// finds there, and sees an empty object without it.
+    fn GetTypeInfo(&self, index: u32, lcid: u32) -> Result<ITypeInfo> {
+        if index != 0 {
+            return Err(DISP_E_BADINDEX.into());
+        }
+        unsafe { LoadRegTypeLib(&LIBID_SHDOCVW, 1, 1, lcid)?.GetTypeInfoOfGuid(&IWebBrowser2::IID) }
     }
 
     fn GetIDsOfNames(&self, _: *const GUID, names: *const PCWSTR, count: u32, _: u32, ids: *mut i32) -> Result<()> {
@@ -143,18 +149,14 @@ impl IDispatch_Impl for Browser_Impl {
             return Err(E_INVALIDARG.into());
         }
         let name = unsafe { (*names).to_string().unwrap_or_default() };
-        let id = match name.to_ascii_lowercase().as_str() {
-            "locationurl" => DISPID_LOCATIONURL,
-            "locationname" => DISPID_LOCATIONNAME,
-            "hwnd" => DISPID_HWND,
-            _ => {
-                log::line(&format!("ShellWindows caller asks for the name {name:?}"));
-                unsafe { *ids = -1 };
-                return Err(DISP_E_UNKNOWNNAME.into());
-            }
+        // The first name is the member, the others its arguments, known by position only.
+        unsafe { std::slice::from_raw_parts_mut(ids, count as usize).fill(-1) };
+        let Some(id) = automation::dispid(&name) else {
+            log::line(&format!("ShellWindows caller asks for the name {name:?}"));
+            return Err(DISP_E_UNKNOWNNAME.into());
         };
         unsafe { *ids = id };
-        Ok(())
+        if count == 1 { Ok(()) } else { Err(DISP_E_UNKNOWNNAME.into()) }
     }
 
     fn Invoke(
@@ -163,32 +165,86 @@ impl IDispatch_Impl for Browser_Impl {
         _: *const GUID,
         _: u32,
         _: DISPATCH_FLAGS,
-        _: *const DISPPARAMS,
+        params: *const DISPPARAMS,
         result: *mut VARIANT,
         _: *mut EXCEPINFO,
         _: *mut u32,
     ) -> Result<()> {
-        let v: VARIANT = match id {
-            DISPID_LOCATIONURL | DISPID_LOCATIONNAME => {
-                let Some((path, title)) = frame::location(self.hwnd) else { return Err(E_FAIL.into()) };
-                let s = if id == DISPID_LOCATIONURL {
-                    path.map(|p| crate::uri::file_url(&p)).unwrap_or_default()
-                } else {
-                    title
-                };
-                BSTR::from(s).into()
-            }
-            DISPID_HWND => VARIANT::from(self.hwnd.0 as isize as i32),
-            _ => {
-                log::line(&format!("ShellWindows caller invokes dispid {id}"));
-                return Err(DISP_E_MEMBERNOTFOUND.into());
-            }
+        let Some(member) = automation::member(id) else {
+            log::line(&format!("ShellWindows caller invokes dispid {id}"));
+            return Err(DISP_E_MEMBERNOTFOUND.into());
         };
+        let v = self.answer(member, params)?;
         if !result.is_null() {
-            unsafe { *result = v };
+            unsafe { result.write(v) };
         }
         Ok(())
     }
+}
+
+impl Browser_Impl {
+    fn answer(&self, member: Member, params: *const DISPPARAMS) -> Result<VARIANT> {
+        let place = || frame::location(self.hwnd).ok_or(windows_core::Error::from(E_FAIL));
+        let rect = || {
+            let mut r = RECT::default();
+            unsafe { GetWindowRect(self.hwnd, &mut r) }.map(|()| r)
+        };
+        // `APPCOMMAND_BROWSER_*` in the high word of WM_APPCOMMAND's lParam.
+        let app_command = |command: isize| unsafe {
+            PostMessageW(Some(self.hwnd), WM_APPCOMMAND, WPARAM(self.hwnd.0 as usize), LPARAM(command << 16))
+        }.map(|()| VARIANT::default());
+        Ok(match member {
+            Member::Name => BSTR::from(place()?.1).into(),
+            // Scripts keep the folder windows by this path: Explorer's, not ours.
+            Member::FullName => BSTR::from(format!("{}explorer.exe", windows_folder())).into(),
+            Member::Path => BSTR::from(windows_folder()).into(),
+            Member::LocationName => BSTR::from(place()?.1).into(),
+            Member::LocationUrl => BSTR::from(place()?.0.map(|p| crate::uri::file_url(&p)).unwrap_or_default()).into(),
+            Member::Hwnd => VARIANT::from(self.hwnd.0 as isize as i32),
+            Member::Document => {
+                let view = frame::active_view(self.hwnd).ok_or(windows_core::Error::from(E_FAIL))?;
+                unsafe { view.GetItemObject::<IDispatch>(SVGIO_BACKGROUND)? }.into()
+            }
+            Member::Myself => self.to_interface::<IDispatch>().into(),
+            Member::Visible => VARIANT::from(unsafe { IsWindowVisible(self.hwnd) }.as_bool()),
+            Member::Busy => VARIANT::from(false),
+            Member::ReadyState => VARIANT::from(READYSTATE_COMPLETE),
+            Member::Left => VARIANT::from(rect()?.left),
+            Member::Top => VARIANT::from(rect()?.top),
+            Member::Width => rect().map(|r| VARIANT::from(r.right - r.left))?,
+            Member::Height => rect().map(|r| VARIANT::from(r.bottom - r.top))?,
+            Member::GoBack => app_command(1)?,
+            Member::GoForward => app_command(2)?,
+            Member::Refresh => {
+                let view = frame::active_view(self.hwnd).ok_or(windows_core::Error::from(E_FAIL))?;
+                unsafe { view.Refresh()? };
+                VARIANT::default()
+            }
+            Member::Quit => unsafe { PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) }.map(|()| VARIANT::default())?,
+            Member::Navigate => {
+                frame::browse_later(self.hwnd, target(params).ok_or(windows_core::Error::from(E_INVALIDARG))?);
+                VARIANT::default()
+            }
+        })
+    }
+}
+
+/// Where Explorer's executable is, with its final backslash.
+fn windows_folder() -> String {
+    let mut buf = [0u16; 260];
+    let n = unsafe { GetWindowsDirectoryW(Some(&mut buf)) } as usize;
+    format!("{}\\", String::from_utf16_lossy(&buf[..n]))
+}
+
+/// The folder `Navigate` is given: its first argument, which comes last.
+fn target(params: *const DISPPARAMS) -> Option<Pidl> {
+    let params = unsafe { params.as_ref()? };
+    if params.cArgs == 0 || params.rgvarg.is_null() {
+        return None;
+    }
+    let first = unsafe { &*params.rgvarg.add(params.cArgs as usize - 1) };
+    let text = BSTR::try_from(first).ok()?.to_string();
+    Pidl::parse(&text)
 }
 
 impl IServiceProvider_Impl for Browser_Impl {

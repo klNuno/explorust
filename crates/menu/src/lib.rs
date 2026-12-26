@@ -20,18 +20,30 @@ pub use model::CommandItem;
 mod win;
 
 #[cfg(target_os = "windows")]
-pub use win::{ClipboardRoute, TrackingTip, hook, hook_with_clipboard, new_item, prewarm, show, track_commands, track_commands_from_keyboard};
+pub use win::{OwnerRoute, TrackingTip, hook, hook_for_owner, new_item, prewarm, show, show_for_owner, track_commands, track_commands_from_keyboard};
 
+/// The verbs the window that shows the menu may answer itself, before any handler runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ClipboardVerb {
+pub enum OwnerVerb {
     Cut,
     Copy,
     Paste,
+    Open,
+    /// `model::with_new_tab` adds its row.
+    NewTab,
+    Rename,
 }
 
-impl ClipboardVerb {
+impl OwnerVerb {
     pub fn from_canonical(verb: &str) -> Option<Self> {
-        [("cut", Self::Cut), ("copy", Self::Copy), ("paste", Self::Paste)]
+        [
+            ("cut", Self::Cut),
+            ("copy", Self::Copy),
+            ("paste", Self::Paste),
+            ("open", Self::Open),
+            (model::NEW_TAB, Self::NewTab),
+            ("rename", Self::Rename),
+        ]
             .into_iter()
             .find_map(|(name, command)| name.eq_ignore_ascii_case(verb).then_some(command))
     }
@@ -39,15 +51,18 @@ impl ClipboardVerb {
 
 #[cfg(test)]
 mod tests {
-    use super::ClipboardVerb;
+    use super::OwnerVerb;
 
     #[test]
-    fn only_canonical_file_clipboard_verbs_are_routed() {
-        assert_eq!(ClipboardVerb::from_canonical("cut"), Some(ClipboardVerb::Cut));
-        assert_eq!(ClipboardVerb::from_canonical("COPY"), Some(ClipboardVerb::Copy));
-        assert_eq!(ClipboardVerb::from_canonical("Paste"), Some(ClipboardVerb::Paste));
-        for native in ["", "pastelink", "copyaspath", "Copy as path", "sendto"] {
-            assert_eq!(ClipboardVerb::from_canonical(native), None);
+    fn only_canonical_verbs_are_routed() {
+        assert_eq!(OwnerVerb::from_canonical("cut"), Some(OwnerVerb::Cut));
+        assert_eq!(OwnerVerb::from_canonical("COPY"), Some(OwnerVerb::Copy));
+        assert_eq!(OwnerVerb::from_canonical("Paste"), Some(OwnerVerb::Paste));
+        assert_eq!(OwnerVerb::from_canonical("opennewtab"), Some(OwnerVerb::NewTab));
+        assert_eq!(OwnerVerb::from_canonical("open"), Some(OwnerVerb::Open));
+        assert_eq!(OwnerVerb::from_canonical("rename"), Some(OwnerVerb::Rename));
+        for native in ["", "opennewwindow", "openas", "pastelink", "copyaspath", "Copy as path", "sendto"] {
+            assert_eq!(OwnerVerb::from_canonical(native), None);
         }
     }
 }

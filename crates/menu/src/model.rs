@@ -394,6 +394,22 @@ pub fn tidy(list: Vec<Entry>) -> Vec<Entry> {
     out
 }
 
+/// The verb of Explorer's `Open in new tab`.
+pub const NEW_TAB: &str = "opennewtab";
+/// Its id, above the ones given to the handlers.
+pub const NEW_TAB_ID: u32 = 0x8000;
+
+/// `entries` with Explorer's `Open in new tab` above `Open in new window`. Windows' own command
+/// hides itself in any window but Explorer's, so a window with tabs adds the row and answers it.
+pub fn with_new_tab(mut entries: Vec<Entry>, langid: u16) -> Vec<Entry> {
+    let is = |e: &Entry, verb: &str| e.kind == Kind::Command && e.enabled && e.verb.eq_ignore_ascii_case(verb);
+    if let Some(at) = entries.iter().position(|e| is(e, "opennewwindow")) && !entries.iter().any(|e| is(e, NEW_TAB)) {
+        let label = if langid & 0x3FF == 0x0C { "Ouvrir dans un nouvel onglet" } else { "Open in new tab" };
+        entries.insert(at, Entry { id: NEW_TAB_ID, label: label.into(), verb: NEW_TAB.into(), enabled: true, ..Default::default() });
+    }
+    entries
+}
+
 /// `Show more options` in the UI language (a LANGID's primary language, 0x0C French).
 pub fn more_label(langid: u16) -> &'static str {
     if langid & 0x3FF == 0x0C { "Afficher d\u{2019}autres options" } else { "Show more options" }
@@ -606,6 +622,19 @@ mod tests {
         assert_eq!(list[0].shortcut, "Enter");
         assert_eq!(list[2].shortcut, "Alt+Enter");
         assert_eq!(list[4].kind, Kind::More);
+    }
+
+    #[test]
+    fn a_folder_opens_in_a_new_tab_above_a_new_window() {
+        let folder = vec![cmd(1, "&Open", "open"), cmd(2, "Op&en in new window", "opennewwindow"), cmd(3, "Pin to Start", "pintostart")];
+        let labels = |e: &[Entry]| e.iter().map(|e| e.label.clone()).collect::<Vec<_>>();
+        let with = with_new_tab(folder.clone(), 0x409);
+        assert_eq!(labels(&with), ["Open", "Open in new tab", "Open in new window", "Pin to Start"]);
+        assert_eq!((with[1].id, with[1].verb.as_str(), with[1].enabled), (NEW_TAB_ID, "opennewtab", true));
+        assert_eq!(with_new_tab(folder, 0x40C)[1].label, "Ouvrir dans un nouvel onglet");
+        assert_eq!(with_new_tab(with.clone(), 0x409), with, "a row Windows already gives stays alone");
+        let file = vec![cmd(1, "&Open", "open"), cmd(2, "Edit", "edit")];
+        assert_eq!(with_new_tab(file.clone(), 0x409), file, "a file has no tab");
     }
 
     #[test]

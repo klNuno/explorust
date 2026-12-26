@@ -5,9 +5,9 @@
 //!
 //! Each fill has a generation; the worker keeps the menu of the latest one until the next fill.
 
-use super::{ClipboardRoute, classic, log, read};
-use crate::model::Entry;
-use crate::ClipboardVerb;
+use super::{OwnerRoute, classic, log, read};
+use crate::model::{self, Entry};
+use crate::OwnerVerb;
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::OnceLock;
@@ -40,13 +40,13 @@ pub fn pidl_bytes(p: *const ITEMIDLIST) -> Pidl {
 
 pub enum Job {
     /// Builds and fills the context menu of `children` (relative ID lists) of folder `folder`
-    /// (absolute ID list, empty for the desktop).
-    Fill { gn: u64, folder: Pidl, children: Vec<Pidl>, flags: u32, reply: isize, owner: isize, site: Option<usize> },
+    /// (absolute ID list, empty for the desktop). `tabs`: its window opens folders in tabs.
+    Fill { gn: u64, folder: Pidl, children: Vec<Pidl>, flags: u32, reply: isize, owner: isize, site: Option<usize>, tabs: bool },
     /// Fills submenu `menu` (row `row` of level `depth`) and reads it.
     Sub { gn: u64, menu: isize, index: u32, depth: usize, row: usize, reply: isize },
     Invoke { gn: u64, id: u32, owner: isize, at: (i32, i32), shift: bool, ctrl: bool },
     /// Tracks the classic menu of the same HMENU and runs what is picked.
-    Classic { gn: u64, owner: isize, at: (i32, i32), route: Option<ClipboardRoute> },
+    Classic { gn: u64, owner: isize, at: (i32, i32), route: Option<OwnerRoute> },
 }
 
 pub enum Reply {
@@ -69,7 +69,7 @@ struct Current {
     gn: u64,
     cm: IContextMenu,
     menu: HMENU,
-    clipboard: Vec<(u32, ClipboardVerb)>,
+    clipboard: Vec<(u32, OwnerVerb)>,
     site: Option<IObjectWithSite>,
 }
 
@@ -193,10 +193,11 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
 
 fn handle(job: Job) {
     match job {
-        Job::Fill { gn, folder, children, flags, reply, owner, site } => {
+        Job::Fill { gn, folder, children, flags, reply, owner, site, tabs } => {
             let t = Instant::now();
             CURRENT.with(|c| c.borrow_mut().take());
             let (entries, ok) = match fill(gn, &folder, &children, flags, HWND(owner as _), site) {
+                Ok(e) if tabs => (model::with_new_tab(e, render::lang::ui_language()), true),
                 Ok(e) => (e, true),
                 Err(e) => {
                     log::line(&format!("worker: fill {gn} failed: {e}"));
@@ -264,7 +265,7 @@ fn fill(gn: u64, folder: &[u8], children: &[Pidl], flags: u32, owner: HWND, site
         let tq = t.elapsed().as_secs_f64() * 1000.0;
         let entries = read::entries(&cm, menu, super::FIRST);
         let clipboard = entries.iter().filter_map(|entry| {
-            ClipboardVerb::from_canonical(&entry.verb).map(|verb| (entry.id, verb))
+            OwnerVerb::from_canonical(&entry.verb).map(|verb| (entry.id, verb))
         }).collect();
         log::line(&format!(
             "worker: fill {gn}: QueryContextMenu {tq:.1} ms ({hr:?}), {} entries read by {:.1} ms, site {}",
