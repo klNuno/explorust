@@ -184,6 +184,7 @@ struct FrameSlot {
     restyle: Restyle,
     /// A new tab's wake that arrived while the frame was borrowed.
     new_tab_wake: Cell<bool>,
+    minimized: Cell<bool>,
 }
 
 impl FrameSlot {
@@ -351,8 +352,9 @@ pub fn create(place: &Pidl, x: i32, y: i32, reload_folder: Arc<Mutex<Option<Stri
             WINDOW_EX_STYLE(0),
             CLASS,
             w!("File Explorer"),
-            // DWM still paints caption buttons for WS_SYSMENU when maximized.
-            (WS_OVERLAPPEDWINDOW & !(WS_CAPTION | WS_SYSMENU)) | WS_CLIPCHILDREN,
+            // DWM still paints caption buttons for WS_SYSMENU when maximized, and animates the opening
+            // of a window with WS_CAPTION only.
+            (WS_OVERLAPPEDWINDOW & !WS_SYSMENU) | WS_CLIPCHILDREN,
             x,
             y,
             1100,
@@ -440,6 +442,7 @@ pub fn create(place: &Pidl, x: i32, y: i32, reload_folder: Arc<Mutex<Option<Stri
             operation_wake: Cell::new(None),
             restyle: Restyle::default(),
             new_tab_wake: Cell::new(false),
+            minimized: Cell::new(false),
         });
         FRAMES.with(|f| f.borrow_mut().push((hwnd, rc.clone())));
         drops::register(hwnd);
@@ -507,16 +510,22 @@ pub fn show(hwnd: HWND, place: &Pidl) {
     unsafe {
         // The focus rectangle waits for the keyboard, unless the keyboard opened the window.
         SendMessageW(hwnd, WM_CHANGEUISTATE, Some(WPARAM(UIS_INITIALIZE as usize)), Some(LPARAM(0)));
-        let _ = ShowWindow(hwnd, SW_SHOWNA);
-        let _ = RedrawWindow(Some(hwnd), None, None, RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW | RDW_ALLCHILDREN);
-        let _ = DwmFlush();
+        // DWM animates a window that is shown, not one that is uncloaked.
         cloak(hwnd, false);
+        let _ = ShowWindow(hwnd, SW_SHOWNA);
+        repaint(hwnd);
         let _ = windows::Win32::System::DataExchange::AddClipboardFormatListener(hwnd);
         let _ = SetForegroundWindow(hwnd);
     }
     if with(hwnd, |f| f.sw_cookie = cookie).is_none() && let Some(cookie) = cookie {
         shellwindows::revoke(cookie);
     }
+}
+
+/// Paints the window and its panes before returning.
+fn repaint(hwnd: HWND) {
+    // SAFETY: a repaint of our own window.
+    let _ = unsafe { RedrawWindow(Some(hwnd), None, None, RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW | RDW_ALLCHILDREN) };
 }
 
 fn cloak(hwnd: HWND, hide: bool) {
@@ -2186,9 +2195,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 DefWindowProcW(hwnd, msg, wp, lp)
             }
+            // A minimized window has no client area: panes laid out in it come back white until they
+            // paint again.
+            WM_SIZE if wp.0 == SIZE_MINIMIZED as usize => {
+                if let Some(slot) = find(hwnd) {
+                    slot.minimized.set(true);
+                }
+                LRESULT(0)
+            }
             WM_SIZE => {
                 if with(hwnd, |f| f.layout()).is_none() {
                     let _ = PostMessageW(Some(hwnd), MSG_RELAYOUT, WPARAM(0), LPARAM(0));
+                }
+                if find(hwnd).is_some_and(|slot| slot.minimized.replace(false)) {
+                    repaint(hwnd);
                 }
                 LRESULT(0)
             }
