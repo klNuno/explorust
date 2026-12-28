@@ -6,7 +6,7 @@ use std::{collections::HashSet, ffi::c_void};
 use std::sync::{Arc, Mutex};
 use crate::panes::Right;
 use crate::start_folder::StartFolder;
-use windows::Win32::Foundation::{E_ABORT, E_INVALIDARG, HWND, LPARAM, POINTL};
+use windows::Win32::Foundation::{E_ABORT, E_INVALIDARG, HANDLE, HWND, LPARAM, POINTL};
 use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree, IDataObject};
 use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
@@ -14,11 +14,11 @@ use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Ole::{DROPEFFECT_COPY, DROPEFFECT_MOVE, DROPEFFECT_NONE, IDropTarget};
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, REG_BINARY, REG_DWORD, RRF_RT_REG_BINARY, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::System::SystemServices::{MK_CONTROL, MK_SHIFT, SFGAO_BROWSABLE, SFGAO_FOLDER, SFGAO_LINK, SFGAO_STREAM};
-use windows::Win32::UI::Controls::SetWindowTheme;
+use windows::Win32::UI::Controls::{SetWindowTheme, TVM_SETBKCOLOR, TVM_SETTEXTCOLOR};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, GetClassNameW, SW_SHOWNORMAL, SendMessageW, WM_THEMECHANGED,
+    EnumChildWindows, GetClassNameW, GetPropW, SW_SHOWNORMAL, SendMessageW, SetPropW, WM_THEMECHANGED,
 };
 use windows_core::{BOOL, HSTRING, Interface, PCSTR, PCWSTR, PWSTR, Result, w};
 
@@ -510,7 +510,25 @@ pub fn allow_dark(hwnd: HWND) {
     }
 }
 
+/// The color of Explorer's dark navigation pane that `msg` sets, when it sets one.
+pub fn tree_color(msg: u32) -> Option<LPARAM> {
+    match msg {
+        TVM_SETBKCOLOR => Some(LPARAM(0x0019_1919)),
+        TVM_SETTEXTCOLOR => Some(LPARAM(0x00FF_FFFF)),
+        _ => None,
+    }
+}
+
+/// Property of a window that has the dark theme.
+const THEMED: PCWSTR = w!("explorust.themed");
+
 unsafe extern "system" fn dark_child(h: HWND, _: LPARAM) -> BOOL {
+    // The navigation pane outlives the views. Themed again at each folder, its scroll bar turned
+    // white until it painted again.
+    if !unsafe { GetPropW(h, THEMED) }.is_invalid() {
+        return true.into();
+    }
+    let _ = unsafe { SetPropW(h, THEMED, Some(HANDLE(h.0))) };
     let mut buf = [0u16; 64];
     let n = unsafe { GetClassNameW(h, &mut buf) } as usize;
     let class = String::from_utf16_lossy(&buf[..n]);
@@ -528,16 +546,16 @@ unsafe extern "system" fn dark_child(h: HWND, _: LPARAM) -> BOOL {
     }
     unsafe {
         if class == "SysTreeView32" {
-            // TVM_SETBKCOLOR, TVM_SETTEXTCOLOR: the dark navigation pane of Explorer.
-            SendMessageW(h, 0x111D, None, Some(LPARAM(0x0019_1919)));
-            SendMessageW(h, 0x111E, None, Some(LPARAM(0x00FF_FFFF)));
+            for msg in [TVM_SETBKCOLOR, TVM_SETTEXTCOLOR] {
+                SendMessageW(h, msg, None, tree_color(msg));
+            }
         }
         SendMessageW(h, WM_THEMECHANGED, None, None)
     };
     true.into()
 }
 
-/// Dark theme on every window the browser created under `root`.
+/// Dark theme on every window the browser created under `root` since the last call.
 pub fn dark_children(root: HWND) {
     unsafe {
         let _ = EnumChildWindows(Some(root), Some(dark_child), LPARAM(0));
