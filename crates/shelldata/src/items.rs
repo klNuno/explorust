@@ -9,7 +9,7 @@ use windows::Win32::Storage::EnhancedStorage::{PKEY_AppUserModel_ID, PKEY_AppUse
 use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
 use windows::Win32::Storage::FileSystem::GetDriveTypeW;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree, IPersistFile, STGM_READ};
-use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
+use windows::Win32::System::Com::StructuredStorage::{PROPVARIANT, PropVariantToStringAlloc};
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_BINARY, RegGetValueW};
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
@@ -339,6 +339,16 @@ pub fn window_app_id(hwnd: HWND) -> Option<String> {
     }
 }
 
+/// Gives a window of ours an AppUserModelID, so that other programs' taskbars put it with that app.
+/// None takes it away, which Windows asks for before the window is destroyed.
+pub fn set_window_app_id(hwnd: HWND, id: Option<&str>) -> windows_core::Result<()> {
+    // SAFETY: property store of the caller's own window.
+    unsafe {
+        let store: IPropertyStore = SHGetPropertyStoreForWindow(hwnd)?;
+        store.SetValue(&PKEY_AppUserModel_ID, &id.map(PROPVARIANT::from).unwrap_or_default())
+    }
+}
+
 /// The AUMID of a packaged process, None for a plain desktop process.
 pub fn process_app_id(pid: u32) -> Option<String> {
     // SAFETY: a limited-information handle, closed before returning.
@@ -405,5 +415,28 @@ unsafe fn take_pwstr(p: PWSTR) -> Option<String> {
         let s = p.to_string().ok();
         CoTaskMemFree(Some(p.0 as _));
         s.filter(|s| !s.is_empty())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+    use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_OVERLAPPEDWINDOW};
+    use windows_core::w;
+
+    #[test]
+    fn a_window_takes_and_gives_back_an_app_id() {
+        // SAFETY: a hidden window of this test, destroyed at its end.
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), None, WS_OVERLAPPEDWINDOW, 0, 0, 10, 10, None, None, None, None).unwrap();
+            assert_eq!(window_app_id(hwnd), None);
+            set_window_app_id(hwnd, Some("Microsoft.Windows.Explorer")).unwrap();
+            assert_eq!(window_app_id(hwnd).as_deref(), Some("Microsoft.Windows.Explorer"));
+            set_window_app_id(hwnd, None).unwrap();
+            assert_eq!(window_app_id(hwnd), None);
+            DestroyWindow(hwnd).unwrap();
+        }
     }
 }
