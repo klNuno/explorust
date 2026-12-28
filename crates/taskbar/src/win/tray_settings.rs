@@ -318,7 +318,7 @@ fn expand_path(path: &str) -> String {
     }
 }
 
-fn string(root: HKEY, key: PCWSTR, name: PCWSTR) -> Option<String> {
+pub(super) fn string(root: HKEY, key: PCWSTR, name: PCWSTR) -> Option<String> {
     // SAFETY: registry buffers have the size returned by the first call.
     unsafe {
         let mut bytes = 0;

@@ -366,6 +366,10 @@ pub fn create(place: &Pidl, x: i32, y: i32, reload_folder: Arc<Mutex<Option<Stri
         )?;
         // The prepared window never reaches composition, including during shell view creation.
         cloak(hwnd, true);
+        // explorust knows its folder windows by their class; Smooth and other taskbars need Explorer's id.
+        if let Err(error) = shelldata::items::set_window_app_id(hwnd, Some("Microsoft.Windows.Explorer")) {
+            log::line(&format!("Files window {:#x}, app id: {error}", hwnd.0 as usize));
+        }
         let k = scale(hwnd);
         let on: i32 = 1;
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &on as *const _ as _, 4);
@@ -2382,6 +2386,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_DESTROY => {
                 drops::revoke(hwnd);
+                let _ = shelldata::items::set_window_app_id(hwnd, None);
                 let _ = windows::Win32::System::DataExchange::RemoveClipboardFormatListener(hwnd);
                 BROWSES.with(|pending| pending.borrow_mut().retain(|(window, _, _)| *window != hwnd));
                 NAVIGATION.with(|pending| pending.borrow_mut().retain(|(window, _, _)| *window != hwnd));

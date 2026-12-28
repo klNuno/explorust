@@ -90,7 +90,7 @@ impl Proto {
             }
             0 => {
                 let monitor = to_rect(cx.monitor);
-                let out = self.appbars.on_copydata(data, monitor, to_rect(cx.bar_rect()), cx.reserved);
+                let out = self.appbars.on_copydata(data, monitor, cx.taskbar(), cx.reserved);
                 asks.work_area = out.work_area;
                 (out.result, asks)
             }

@@ -33,6 +33,7 @@ pub mod band_retry;
 pub mod pe_imports;
 pub mod right;
 pub mod settings;
+pub mod smooth;
 pub mod surfaces;
 pub mod taskband;
 #[cfg(any(windows, test))]

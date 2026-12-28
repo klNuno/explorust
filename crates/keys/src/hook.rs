@@ -6,7 +6,7 @@
 use crate::chords::*;
 use crate::lend::Held;
 use crate::{hold, lend};
-use bus::Command;
+use bus::{Command, yielded};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use windows::Win32::Foundation::{CloseHandle, LPARAM, LRESULT, WPARAM};
@@ -209,7 +209,7 @@ fn key(vk: u32, down: bool, alt: bool) -> Option<LRESULT> {
                     WIN_ANSWERED.swap(false, Relaxed)
                 } else {
                     // Start is told after the mask keys, so their input does not undo its grant.
-                    let start = bus::target(Command::StartToggle.owner()).is_some();
+                    let start = bus::target(Command::StartToggle.owner()).is_some() && !yielded::wants(yielded::WIN_TAP);
                     TAP_PENDING.store(start, Relaxed);
                     start
                 };
@@ -244,11 +244,16 @@ fn key(vk: u32, down: bool, alt: bool) -> Option<LRESULT> {
     let (ctrl, shift, alt_down) = (CTRL.load(Relaxed), SHIFT.load(Relaxed), alt || ALT.load(Relaxed));
     // A key held down repeats: these two would open and close, or ask again.
     let held = SWALLOWED.load(Relaxed) == vk;
-    if !WIN.load(Relaxed) && opens_start(vk, ctrl, shift, alt_down) && (held || post(Command::StartToggle, 0)) {
+    let starts = || held || !yielded::wants(yielded::WIN_CHORDS) && post(Command::StartToggle, 0);
+    if !WIN.load(Relaxed) && opens_start(vk, ctrl, shift, alt_down) && starts() {
         return Some(swallow(vk));
     }
     if WIN.load(Relaxed) {
         WIN_USED.store(true, Relaxed);
+        let kind = yielded_chord(vk, ctrl, shift, alt_down);
+        if kind != 0 && !held && yielded::wants(kind) {
+            return None;
+        }
         let (cmd, arg) = win_chord(vk, ctrl, shift, alt_down)?;
         let handled = held && cmd == Command::TaskbarNthAdmin || post(cmd, arg);
         if handled {
@@ -265,6 +270,7 @@ fn key(vk: u32, down: bool, alt: bool) -> Option<LRESULT> {
         return handled.then(|| swallow(vk));
     }
     if let Some(arg) = switcher_tab(vk, alt, ALT.load(Relaxed), CTRL.load(Relaxed), SHIFT.load(Relaxed))
+        && (SWITCHING.load(Relaxed) || !yielded::wants(yielded::ALT_TAB))
         && post(Command::SwitcherNext, arg)
     {
         SWITCHING.store(true, Relaxed);

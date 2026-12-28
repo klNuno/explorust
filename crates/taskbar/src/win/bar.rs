@@ -12,7 +12,9 @@ use super::side::{self, Asks, Ctx, Place, Side};
 use super::proto::Proto;
 use super::sources::Sources;
 use super::input_switch::InputSwitch;
+use super::appbars::{from_rect, to_rect};
 use super::shell_displays::ShellDisplays;
+use super::smooth::{self, Smooth};
 use crate::deferred;
 use crate::lent::{self, Dropped, Kept, Later, Lent, Refused, Shared};
 use super::{context, focus_back, fullscreen, jumplist, menu, popup, settings, trayhost, window_icon, winx};
@@ -69,6 +71,8 @@ struct JumpMenu {
     pin_request: PinRequest,
 }
 
+#[path = "bar_aside.rs"]
+mod aside;
 #[path = "bar_drag.rs"]
 mod drag;
 #[path = "bar_drop.rs"]
@@ -107,6 +111,8 @@ const WM_APP_TASKBAND: u32 = WM_APP + 11;
 const WM_APP_ASKS: u32 = WM_APP + 12;
 /// Applies the setting changes kept while the bar was lent (`SETTINGS_KEPT`).
 const WM_APP_SETTING: u32 = WM_APP + 13;
+/// Smooth started, stopped or changed its settings (`aside`).
+const WM_APP_SMOOTH: u32 = WM_APP + 15;
 /// The input profile or the number of keyboards changed (`input_switch`).
 const WM_APP_INPUT_LANG: u32 = WM_APP + 14;
 use view::{View, with_view};
@@ -153,6 +159,8 @@ thread_local! {
     /// What the command window and the shell hook need without the bar.
     static CMD_HWND: Cell<isize> = const { Cell::new(0) };
     static SHELLHOOK: Cell<u32> = const { Cell::new(0) };
+    /// The broadcast of a taskbar that starts, this one or another program's.
+    static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
     static PIN_CHANGES: RefCell<Option<std::sync::mpsc::Sender<PinRequest>>> = const { RefCell::new(None) };
     static BAR_HWND: Cell<isize> = const { Cell::new(0) };
     static PANICKED: Cell<bool> = const { Cell::new(false) };
@@ -176,6 +184,8 @@ enum Effect {
     WorkArea,
     Topmost(bool),
     Reposition,
+    /// Apps add their tray icons again: they gave them to the bar that ran in this one's place.
+    TakeTray,
     Quit,
     /// The Win+X menu above Start, asked from the keyboard (Win+X, the menu key) or the mouse.
     WinX { keyboard: bool },
@@ -237,7 +247,11 @@ struct Bar {
     /// Keyboard focus on the right side (Win+B): index in `tray_hits()`.
     tray_focus: Option<usize>,
     taskband: Taskband,
+    /// Windows' settings, or what `aside` makes of them.
     settings: Settings,
+    smooth: Smooth,
+    /// The monitors without a bar where Smooth's has its strip.
+    lent_strips: Vec<crate::appbar::Rect>,
     /// Start of the indeterminate progress animation.
     progress_t0: Instant,
 }
@@ -302,6 +316,7 @@ fn teardown() {
             let _ = DestroyWindow(bar.cmd);
         }
         bar.scene = None;
+        bar.return_strips();
         drop(bar.work.take());
     }
     TASKBAND.with(|q| q.borrow_mut().clear());
@@ -418,11 +433,15 @@ fn create(class: &HSTRING) -> windows_core::Result<()> {
         super::drops::register(hwnd, hwnd);
         let theme = current_theme();
         style_bar(hwnd);
-        let settings = settings::read();
+        TASKBAR_CREATED.set(RegisterWindowMessageW(w!("TaskbarCreated")));
+        let mut smooth = Smooth::default();
+        smooth.refresh(hwnd, WM_APP_SMOOTH);
+        let settings = aside::settings(&smooth);
         let park = |h_px| S::slide_top(monitor.bottom, h_px, 0.0);
-        let (h_px, scene) = place(hwnd, monitor, &theme, |h_px| if settings.autohide { park(h_px) } else { monitor.bottom - h_px })?;
+        let (h_px, scene) = place(hwnd, monitor, &theme, settings.aside, |h_px| if settings.autohide { park(h_px) } else { monitor.bottom - h_px })?;
         let (window, settled) = first_show(hwnd, monitor, h_px, settings.autohide);
-        let work = WorkArea::reserve(monitor, settings.reserved_height(h_px));
+        let area = to_rect(monitor).less(aside::reserved(&settings, &smooth, &monitor, h_px, true));
+        let work = WorkArea::reserve(monitor, from_rect(area));
         let shellhook = RegisterWindowMessageW(w!("SHELLHOOK"));
         let taskband = Taskband::publish(hwnd, hwnd, shellhook);
         let mut embedded = Embedded::new(hwnd, inst.into()).unwrap_or_else(|e| {
@@ -518,6 +537,9 @@ fn create(class: &HSTRING) -> windows_core::Result<()> {
             taskband,
             progress_t0: Instant::now(),
             settings,
+            smooth,
+            // An explorust that was killed gave nothing back: the first pass does it for those with no bar.
+            lent_strips: super::presence::monitors().unwrap_or_default(),
         };
         PLACE.with(|p| p.set(Some(bar.place())));
         BAR.with(|b| b.set(Some(bar)));
@@ -528,11 +550,12 @@ fn create(class: &HSTRING) -> windows_core::Result<()> {
             let session = notification_state::Session::registered();
             with_bar(|b| b.notification_session = session);
         }
+        let aside = settings.aside;
         with_bar(|b| {
-            if b.settings.all_displays {
+            if b.settings.all_displays || aside {
                 b.sync_displays();
-                b.each_view(|b| b.push(Effect::WorkArea));
             }
+            b.each_view(|b| b.push(Effect::WorkArea));
             focus_back::came(fg);
             b.fullscreen_changed(fg);
             b.sync_reveal_timer();
@@ -542,22 +565,26 @@ fn create(class: &HSTRING) -> windows_core::Result<()> {
         log::line("initial taskbar paint returned; starting pin resolution");
         with_bar(Bar::fit_shared_icons);
         SetTimer(Some(hwnd), TIMER_CLOCK, shelldata::clock::ms_to_next_minute() as u32, None);
-        // Running apps add their icons again.
-        trayhost::broadcast_created();
+        // Running apps add their icons again, unless the bar in this one's place has them.
+        if !aside {
+            trayhost::broadcast_created();
+        }
         Ok(())
     }
 }
 
 /// Sizes the bar for its monitor's DPI, at the top `top_for` its height gives (where the slide
-/// has it), and makes its scene: (height px, scene).
-fn place(hwnd: HWND, monitor: RECT, theme: &Theme, top_for: impl FnOnce(i32) -> i32) -> windows_core::Result<(i32, Scene)> {
+/// has it), and makes its scene: (height px, scene). `aside`: under every window, so that apps
+/// find the tray of the bar that runs in its place first.
+fn place(hwnd: HWND, monitor: RECT, theme: &Theme, aside: bool, top_for: impl FnOnce(i32) -> i32) -> windows_core::Result<(i32, Scene)> {
     // SAFETY: moves our own window.
     unsafe {
         let dpi = monitor_dpi(&monitor);
         let h_px = G::bar_height_px(dpi);
         let (left, right) = super::presence::bar_span(monitor, h_px);
         let width = right - left;
-        SetWindowPos(hwnd, Some(HWND_TOPMOST), left, top_for(h_px), width, h_px, SWP_NOACTIVATE)?;
+        let after = if aside { HWND_BOTTOM } else { HWND_TOPMOST };
+        SetWindowPos(hwnd, Some(after), left, top_for(h_px), width, h_px, SWP_NOACTIVATE)?;
         let scene = Scene::new(hwnd, width as u32, h_px as u32, dpi as f32 / 96.0, theme)?;
         Ok((h_px, scene))
     }
@@ -634,13 +661,16 @@ fn when_busy(on_bar: bool, msg: u32, wp: WPARAM) -> WhenBusy {
             _ => WhenBusy::Pass,
         };
     }
+    if msg == TASKBAR_CREATED.get() {
+        return WhenBusy::Keep;
+    }
     if msg == SHELLHOOK.with(|s| s.get()) {
         // These two answer with a result or read a pointer that lasts only for the call.
         return if matches!(wp.0 as u32, HSHELL_GETMINRECT | HSHELL_APPCOMMAND) { WhenBusy::Lose } else { WhenBusy::Keep };
     }
     match msg {
         WM_WTSSESSION_CHANGE | WM_APP_STATUS | WM_APP_AUDIO_OUTPUT | WM_POWERBROADCAST | WM_APP_CLOSE_FLYOUT | WM_APP_DIRTY
-        | WM_APP_TASKBAND | WM_APP_EMBEDDED | WM_APP_SURFACE | WM_APP_EVENT | WM_APP_ASKS | WM_APP_SETTING | WM_APP_INPUT_LANG | WM_SIZE
+        | WM_APP_TASKBAND | WM_APP_EMBEDDED | WM_APP_SURFACE | WM_APP_EVENT | WM_APP_ASKS | WM_APP_SETTING | WM_APP_INPUT_LANG | WM_APP_SMOOTH | WM_SIZE
         | WM_DISPLAYCHANGE | WM_DPICHANGED => {
             WhenBusy::Keep
         }
@@ -736,15 +766,17 @@ fn run_effect(hwnd: HWND, e: Effect) {
         Effect::WorkArea => {
             let _ = with_view(hwnd, |b| {
                 if !b.is_primary() {
-                    let r = crate::displays::work_area(super::appbars::to_rect(b.monitor), b.reserved_rect());
-                    super::workarea::apply_on(b.monitor, RECT { left: r.left, top: r.top, right: r.right, bottom: r.bottom });
+                    let r = crate::displays::work_area(to_rect(b.monitor), b.reserved_rect());
+                    super::workarea::apply_on(b.monitor, from_rect(r));
                 } else if b.work.is_some() {
                     let r = b.side().work_area(b.monitor, b.reserved_rect());
-                    super::workarea::apply_rect(RECT { left: r.left, top: r.top, right: r.right, bottom: r.bottom });
+                    super::workarea::apply_rect(from_rect(r));
+                    b.lend_strips();
                 }
                 b.shell_displays.bars(b.bar_heights());
             });
         }
+        Effect::Topmost(_) if with_view(hwnd, |b| b.settings.aside) == Some(true) => {}
         // SAFETY: z-order of our own window.
         Effect::Topmost(on) => unsafe {
             let after = if on { HWND_TOPMOST } else { HWND_NOTOPMOST };
@@ -754,6 +786,7 @@ fn run_effect(hwnd: HWND, e: Effect) {
             }
             log::line(&format!("bar topmost {on}"));
         },
+        Effect::TakeTray => trayhost::broadcast_created(),
         Effect::Reposition => {
             let _ = with_bar(|b| {
                 b.sync_displays();
@@ -822,6 +855,11 @@ unsafe extern "system" fn on_winevent(_: HWINEVENTHOOK, event: u32, hwnd: HWND, 
     if bar.0.is_null() || hwnd == bar || second::is_second(hwnd) {
         return;
     }
+    if event == EVENT_OBJECT_DESTROY && smooth::is_tray(hwnd) || event == EVENT_OBJECT_CREATE && smooth::is_host(hwnd) {
+        // SAFETY: posts to this thread's bar window.
+        let _ = unsafe { PostMessageW(Some(bar), WM_APP_SMOOTH, WPARAM(0), LPARAM(0)) };
+        return;
+    }
     if event == EVENT_SYSTEM_FOREGROUND && focus_back::came(hwnd) {
         let _ = BAR.with(|b| b.read(|b| b.shell_displays.panel_in_front(hwnd)));
     }
@@ -860,9 +898,7 @@ unsafe extern "system" fn on_winevent(_: HWINEVENTHOOK, event: u32, hwnd: HWND, 
 impl Bar {
     /// The taskbar's work-area reservation stays put during the slide.
     fn reserved_rect(&self) -> crate::appbar::Rect {
-        let monitor = super::appbars::to_rect(self.monitor);
-        let top = monitor.bottom - self.settings.reserved_height(self.h_px);
-        crate::appbar::Rect { top, ..monitor }
+        aside::reserved(&self.settings, &self.smooth, &self.monitor, self.h_px, self.is_primary())
     }
 
     fn row(&self) -> Row {
@@ -1155,7 +1191,7 @@ impl Bar {
     }
 
     fn place(&self) -> Place {
-        Place { hwnd: self.hwnd, monitor: self.monitor, scale: self.scale(), reserved: self.reserved_rect() }
+        Place { hwnd: self.hwnd, monitor: self.monitor, scale: self.scale(), reserved: self.reserved_rect(), aside: self.settings.aside }
     }
 
     fn asks(&mut self, a: Asks) {
@@ -1378,12 +1414,15 @@ impl Bar {
 
     /// Settings changed in the registry: true when the layout must be redone.
     fn reload_settings(&mut self) -> bool {
-        let s = settings::read();
+        let s = aside::settings(&self.smooth);
         if s == self.settings {
             return false;
         }
         let autohide_changed = s.autohide != self.settings.autohide;
         self.settings = s;
+        if s.aside && !autohide_changed {
+            self.each_view(|b| b.slide_to(false));
+        }
         if autohide_changed {
             self.each_view(|b| {
                 let switch = S::autohide_switched(s.autohide, b.shown);
@@ -1517,7 +1556,7 @@ impl Bar {
         }
         self.scene = None;
         // Straight to its slide spot: a parked bar never passes through its shown rect.
-        match place(self.hwnd, self.monitor, &self.theme, |h_px| self.slide_top(h_px)) {
+        match place(self.hwnd, self.monitor, &self.theme, self.settings.aside, |h_px| self.slide_top(h_px)) {
             Ok((h, s)) => {
                 self.h_px = h;
                 self.scene = Some(s);
@@ -1647,9 +1686,8 @@ impl Bar {
         }
         let (l, t, r, b) = row.slot_rect(gi + 1);
         let k = self.scale();
-        let mut wr = RECT::default();
-        // SAFETY: reads our own window's rect.
-        let _ = unsafe { GetWindowRect(self.hwnd, &mut wr) };
+        // Where the other bar is, not under the monitor.
+        let wr = self.strip().unwrap_or_else(|| self.window_rect());
         info.rc = RECT {
             left: wr.left + (l * k).round() as i32,
             top: wr.top + (t * k).round() as i32,
@@ -1669,6 +1707,9 @@ impl Bar {
 
     /// The bar's rect once shown: popups anchor on it, even while the auto-hide slide moves it.
     fn shown_rect(&self) -> RECT {
+        if let Some(strip) = self.strip().filter(|s| s.top > self.monitor.top) {
+            return strip;
+        }
         let wr = self.window_rect();
         let top = crate::anchor::shown_top(self.monitor.bottom, wr.top, wr.bottom);
         RECT { top, bottom: top + (wr.bottom - wr.top), ..wr }
@@ -1765,6 +1806,8 @@ impl Bar {
                 log::line(&format!("desktop peek {}: {shown}", arg != 0));
             }
             bus::Command::WinX => self.push(Effect::WinX { keyboard: true }),
+            // Nothing to see there.
+            bus::Command::TrayFocus | bus::Command::TaskbarFocus if self.settings.aside => {}
             bus::Command::TrayFocus | bus::Command::TaskbarFocus => {
                 self.slide_to(true);
                 if cmd == bus::Command::TrayFocus {
@@ -1948,6 +1991,9 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
     if SHELLHOOK.with(|s| s.get()) == msg {
         return with_bar(|b| b.on_shellhook(wp.0, lp));
     }
+    if TASKBAR_CREATED.get() == msg {
+        return with_bar(|b| b.smooth_changed()).map(|()| LRESULT(0));
+    }
     if (crate::taskband::MSG_ACTIVE_ALT..=crate::taskband::MSG_TAB_PROPERTIES).contains(&msg) {
         // Read now: the sender's shared block and icon copy last only until this returns.
         let px = (band::OVERLAY * ICON_SCALE.get().unwrap_or(1.0)).round() as i32;
@@ -1981,6 +2027,9 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             LRESULT(0)
         }),
         WM_MOUSEACTIVATE => Some(LRESULT(MA_NOACTIVATE as isize)),
+        WM_APP_SMOOTH => with_bar(|b| b.smooth_changed()).map(|()| LRESULT(0)),
+        // From a program, not from a control or an accelerator.
+        WM_COMMAND if wp.0 >> 16 == 0 && lp.0 == 0 => shell_command(wp.0),
         WM_APP_ASKS => with_view(hwnd, |b| {
             if let Some(a) = LATER.with(|l| l.take()) {
                 b.asks(a);
@@ -2403,6 +2452,21 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         WM_CLOSE => Some(LRESULT(0)),
         _ => None,
     }
+}
+
+/// The commands programs send to Windows' taskbar by number, shell32's own `Shell.Application`
+/// included.
+fn shell_command(id: usize) -> Option<LRESULT> {
+    use bus::{Command, ShellAction};
+    let (command, arg) = match id {
+        401 => (Command::ShellAction, ShellAction::RunDialog as isize),
+        407 => (Command::ShowDesktop, 0),
+        415 | 419 => (Command::DesktopMinimize, 0),
+        416 => (Command::DesktopRestore, 0),
+        _ => return None,
+    };
+    log::line(&format!("taskbar command {id}: {command:?}, {}", if bus::post(command, arg) { "posted" } else { "no owner" }));
+    Some(LRESULT(0))
 }
 
 /// Messages of the bar's popups (the flyout); None leaves them to DefWindowProc.

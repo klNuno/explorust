@@ -9,10 +9,10 @@ name = "taskbar-dev"
 path = "src/bin/taskbar-dev.rs"
 
 [dependencies]
+bus = { path = "../bus" }
 logfile = { path = "../logfile" }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-bus = { path = "../bus" }
 menu = { path = "../menu" }
 render = { path = "../render" }
 shelldata = { path = "../shelldata" }

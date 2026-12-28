@@ -19,6 +19,7 @@ pub const MSG_LENT_KEY: u32 = 0x8000 + 0x103;
 pub const MSG_LENT_END: u32 = 0x8000 + 0x104;
 #[cfg(windows)]
 pub mod taskbar_pin;
+pub mod yielded;
 
 pub const SWITCHER_BACK: isize = 1;
 pub const SWITCHER_PERSISTENT: isize = 2;
@@ -404,22 +405,38 @@ mod win {
     /// cannot be read: Windows (UIPI) drops what this process sends it, so only the keys host,
     /// which has UI access, can move it.
     pub fn above_me(h: HWND) -> bool {
-        use windows::Win32::Foundation::CloseHandle;
-        use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+        above(h, std::process::id())
+    }
+
+    /// [`above_me`] seen from the process `than`.
+    pub(crate) fn above(h: HWND, than: u32) -> bool {
+        let pid = process_of(h);
+        if pid == 0 || pid == than {
+            return false;
+        }
+        match (level_of(pid), level_of(than)) {
+            (Some(theirs), Some(level)) => theirs > level,
+            _ => true,
+        }
+    }
+
+    /// The process of window `h`, 0 when it is gone.
+    pub(crate) fn process_of(h: HWND) -> u32 {
         let mut pid = 0u32;
-        // SAFETY: plain queries; the process handle is closed.
+        // SAFETY: a plain query.
+        unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
+        pid
+    }
+
+    fn level_of(pid: u32) -> Option<u32> {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+        // SAFETY: a plain query on a process handle that is closed.
         unsafe {
-            GetWindowThreadProcessId(h, Some(&mut pid));
-            if pid == 0 || pid == std::process::id() {
-                return false;
-            }
-            let Ok(p) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return true };
-            let theirs = integrity(p);
+            let p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+            let level = integrity(p);
             let _ = CloseHandle(p);
-            match (theirs, integrity(GetCurrentProcess())) {
-                (Some(t), Some(m)) => t > m,
-                _ => true,
-            }
+            level
         }
     }
 

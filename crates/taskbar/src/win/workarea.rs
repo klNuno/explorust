@@ -22,8 +22,9 @@ fn get() -> RECT {
 
 pub fn set(r: RECT) {
     let mut r = r;
-    // SAFETY: passes a RECT for the call; SPIF_SENDCHANGE tells windows to fit maximized windows.
-    let res = unsafe { SystemParametersInfoW(SPI_SETWORKAREA, 0, Some(&mut r as *mut _ as _), SPIF_SENDCHANGE) };
+    // SAFETY: passes a RECT for the call. The 1 has Windows fit the maximized windows, SPIF_SENDCHANGE
+    // only tells them.
+    let res = unsafe { SystemParametersInfoW(SPI_SETWORKAREA, 1, Some(&mut r as *mut _ as _), SPIF_SENDCHANGE) };
     log::line(&format!("work area {},{} {}x{}: {}", r.left, r.top, r.right - r.left, r.bottom - r.top, if res.is_ok() { "set" } else { "refused" }));
 }
 
@@ -36,22 +37,11 @@ pub fn apply_rect(want: RECT) {
 }
 
 impl WorkArea {
-    /// Reserves `bar_h` px at the bottom of `monitor`.
-    pub fn reserve(monitor: RECT, bar_h: i32) -> WorkArea {
+    /// Leaves `want` of `monitor` to the windows.
+    pub fn reserve(monitor: RECT, want: RECT) -> WorkArea {
         let found = get();
-        let ours = RECT { bottom: monitor.bottom - bar_h, ..monitor };
-        let old = if (found.left, found.top, found.right, found.bottom) == (ours.left, ours.top, ours.right, ours.bottom) { monitor } else { found };
-        let wa = WorkArea { old };
-        wa.apply(monitor, bar_h);
-        wa
-    }
-
-    pub fn apply(&self, monitor: RECT, bar_h: i32) {
-        let want = RECT { bottom: monitor.bottom - bar_h, ..monitor };
-        let cur = get();
-        if (cur.left, cur.top, cur.right, cur.bottom) != (want.left, want.top, want.right, want.bottom) {
-            set(want);
-        }
+        apply_rect(want);
+        WorkArea { old: if found == want { monitor } else { found } }
     }
 }
 
