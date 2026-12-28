@@ -14,7 +14,7 @@ use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Ole::{DROPEFFECT_COPY, DROPEFFECT_MOVE, DROPEFFECT_NONE, IDropTarget};
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, REG_BINARY, REG_DWORD, RRF_RT_REG_BINARY, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::System::SystemServices::{MK_CONTROL, MK_SHIFT, SFGAO_BROWSABLE, SFGAO_FOLDER, SFGAO_LINK, SFGAO_STREAM};
-use windows::Win32::UI::Controls::SetWindowTheme;
+use windows::Win32::UI::Controls::{SetWindowTheme, TVM_SETBKCOLOR, TVM_SETTEXTCOLOR};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -510,6 +510,15 @@ pub fn allow_dark(hwnd: HWND) {
     }
 }
 
+/// The color of Explorer's dark navigation pane that `msg` sets, when it sets one.
+pub fn tree_color(msg: u32) -> Option<LPARAM> {
+    match msg {
+        TVM_SETBKCOLOR => Some(LPARAM(0x0019_1919)),
+        TVM_SETTEXTCOLOR => Some(LPARAM(0x00FF_FFFF)),
+        _ => None,
+    }
+}
+
 /// Property of a window that has the dark theme.
 const THEMED: PCWSTR = w!("explorust.themed");
 
@@ -537,9 +546,9 @@ unsafe extern "system" fn dark_child(h: HWND, _: LPARAM) -> BOOL {
     }
     unsafe {
         if class == "SysTreeView32" {
-            // TVM_SETBKCOLOR, TVM_SETTEXTCOLOR: the dark navigation pane of Explorer.
-            SendMessageW(h, 0x111D, None, Some(LPARAM(0x0019_1919)));
-            SendMessageW(h, 0x111E, None, Some(LPARAM(0x00FF_FFFF)));
+            for msg in [TVM_SETBKCOLOR, TVM_SETTEXTCOLOR] {
+                SendMessageW(h, msg, None, tree_color(msg));
+            }
         }
         SendMessageW(h, WM_THEMECHANGED, None, None)
     };

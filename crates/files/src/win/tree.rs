@@ -1,6 +1,7 @@
 //! The navigation tree's right and middle clicks. The tree is Windows' own
 //! (`INameSpaceTreeControl`), whose menu is the classic one without Explorer around it: this shows
-//! the Windows 11 menu of the item instead, and opens it in a tab as Explorer does.
+//! the Windows 11 menu of the item instead, and opens it in a tab as Explorer does. It also keeps
+//! the tree dark.
 
 use crate::win::{frame, log};
 use crate::win::shell::{self, Pidl};
@@ -76,7 +77,8 @@ unsafe extern "system" fn subclass(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, id
             shell::allow_dark(control);
             shell::allow_dark(h);
         }
-        DefSubclassProc(h, msg, wp, lp)
+        // The control gives the pane the apps' colors at each change of theme, setting or scale.
+        DefSubclassProc(h, msg, wp, shell::tree_color(msg).unwrap_or(lp))
     }
 }
 

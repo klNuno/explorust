@@ -522,6 +522,16 @@ pub fn show(hwnd: HWND, place: &Pidl) {
     }
 }
 
+/// Lays the window out, and paints it when it comes back from minimized. False when its frame is
+/// busy.
+fn relayout(hwnd: HWND) -> bool {
+    let done = with(hwnd, |f| f.layout()).is_some();
+    if done && find(hwnd).is_some_and(|slot| slot.minimized.replace(false)) {
+        repaint(hwnd);
+    }
+    done
+}
+
 /// Paints the window and its panes before returning.
 fn repaint(hwnd: HWND) {
     // SAFETY: a repaint of our own window.
@@ -2204,11 +2214,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 LRESULT(0)
             }
             WM_SIZE => {
-                if with(hwnd, |f| f.layout()).is_none() {
+                if !relayout(hwnd) {
                     let _ = PostMessageW(Some(hwnd), MSG_RELAYOUT, WPARAM(0), LPARAM(0));
-                }
-                if find(hwnd).is_some_and(|slot| slot.minimized.replace(false)) {
-                    repaint(hwnd);
                 }
                 LRESULT(0)
             }
@@ -2239,7 +2246,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 LRESULT(0)
             }
             MSG_RELAYOUT => {
-                with(hwnd, |f| f.layout());
+                relayout(hwnd);
                 LRESULT(0)
             }
             WM_DPICHANGED => {
