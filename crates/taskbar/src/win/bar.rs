@@ -554,8 +554,8 @@ fn create(class: &HSTRING) -> windows_core::Result<()> {
         with_bar(|b| {
             if b.settings.all_displays || aside {
                 b.sync_displays();
-                b.each_view(|b| b.push(Effect::WorkArea));
             }
+            b.each_view(|b| b.push(Effect::WorkArea));
             focus_back::came(fg);
             b.fullscreen_changed(fg);
             b.sync_reveal_timer();

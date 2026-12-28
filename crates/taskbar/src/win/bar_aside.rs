@@ -31,9 +31,17 @@ impl Bar {
         // SAFETY: a plain query.
         self.publish_keys(unsafe { GetForegroundWindow() });
         self.reload_settings();
+        let back = was && !self.settings.aside;
+        if back {
+            for view in &self.views {
+                // Smooth hides the taskbars it knows, and shows them again only when it can.
+                // SAFETY: posted to our own window.
+                let _ = unsafe { ShowWindowAsync(view.hwnd, SW_SHOWNA) };
+            }
+        }
         self.on_primary(|b| {
             b.push(Effect::Reposition);
-            if was && !b.settings.aside {
+            if back {
                 // Smooth had the calls meanwhile: which icons are left is not known here.
                 let (hwnd, monitor, scale) = b.ctx();
                 let asks = b.side().forget_icons(&Ctx { hwnd, monitor, scale, theme: &b.theme });
