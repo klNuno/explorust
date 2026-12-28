@@ -33,6 +33,10 @@ pub fn to_rect(r: RECT) -> Rect {
     Rect::new(r.left, r.top, r.right, r.bottom)
 }
 
+pub fn from_rect(r: Rect) -> RECT {
+    RECT { left: r.left, top: r.top, right: r.right, bottom: r.bottom }
+}
+
 impl AppBarHost {
     pub fn new() -> AppBarHost {
         AppBarHost {
@@ -61,6 +65,11 @@ impl AppBarHost {
 
     fn handle(&mut self, m: &Message, monitor: Rect, taskbar: Rect, reserved: Rect) -> Outcome {
         let mut out = Outcome::default();
+        // The bar reserves the strip Smooth asks for itself (`bar_aside`).
+        if matches!(m.msg, ab::ABM_QUERYPOS | ab::ABM_SETPOS) && super::smooth::owns(HWND(m.hwnd as _)) {
+            out.result = write_rect(m, m.rc, None) as isize;
+            return out;
+        }
         match m.msg {
             ab::ABM_NEW => {
                 out.result = self.bars.add(m.hwnd, m.callback) as isize;
@@ -90,7 +99,10 @@ impl AppBarHost {
                 // The bar does not autohide yet: it stays always on top.
                 out.result = 1;
             }
-            ab::ABM_GETTASKBARPOS => out.result = write_rect(m, taskbar, Some(ab::ABE_BOTTOM)) as isize,
+            ab::ABM_GETTASKBARPOS => {
+                let edge = if taskbar.top == monitor.top { ab::ABE_TOP } else { ab::ABE_BOTTOM };
+                out.result = write_rect(m, taskbar, Some(edge)) as isize;
+            }
             ab::ABM_ACTIVATE => out.result = 1,
             ab::ABM_WINDOWPOSCHANGED => {
                 self.notify_fullscreen();

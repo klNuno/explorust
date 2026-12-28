@@ -5,7 +5,7 @@
 use super::*;
 use crate::displays::{self, Display};
 use crate::settings::MultiMode;
-use crate::win::{appbars::to_rect, presence::monitors, workarea};
+use crate::win::{appbars::{from_rect, to_rect}, presence::monitors, workarea};
 use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
 
 const CLASS: PCWSTR = w!("Shell_SecondaryTrayWnd");
@@ -37,12 +37,12 @@ pub(super) fn display_id(monitor: &RECT) -> isize {
 
 fn open(d: &Display, theme: &Theme, settings: &Settings) -> windows_core::Result<View> {
     let b = d.bounds;
-    let monitor = RECT { left: b.left, top: b.top, right: b.right, bottom: b.bottom };
+    let monitor = from_rect(b);
     let hwnd = new_window(CLASS, monitor)?;
     style_bar(hwnd);
     crate::win::drops::register(hwnd, hwnd);
     let top = |h_px| if settings.autohide { S::slide_top(monitor.bottom, h_px, 0.0) } else { monitor.bottom - h_px };
-    match place(hwnd, monitor, theme, top) {
+    match place(hwnd, monitor, theme, settings.aside, top) {
         Ok((h_px, scene)) => {
             let (window, settled) = first_show(hwnd, monitor, h_px, settings.autohide);
             log::line(&format!("secondary bar {:?} on {b:?}: {h_px} px", hwnd.0));
@@ -76,10 +76,7 @@ impl Bar {
     /// bar is placed by the reposition that follows.
     pub(super) fn sync_displays(&mut self) {
         let Some(all) = monitors() else { return };
-        let all: Vec<Display> = all.into_iter().map(|bounds| {
-            let id = display_id(&RECT { left: bounds.left, top: bounds.top, right: bounds.right, bottom: bounds.bottom });
-            Display { id, bounds }
-        }).collect();
+        let all: Vec<Display> = all.into_iter().map(|bounds| Display { id: display_id(&from_rect(bounds)), bounds }).collect();
         let wanted = displays::secondary(to_rect(primary_monitor()), &all, self.settings.all_displays);
         let mut old: Vec<Option<View>> = self.views.drain(1..).map(Some).collect();
         let bars: Vec<Display> = old.iter().flatten().map(|v| Display { id: v.display, bounds: to_rect(v.monitor) }).collect();
@@ -90,8 +87,7 @@ impl Bar {
             };
             match view {
                 Ok(mut view) => {
-                    let b = d.bounds;
-                    view.monitor = RECT { left: b.left, top: b.top, right: b.right, bottom: b.bottom };
+                    view.monitor = from_rect(d.bounds);
                     view.display = d.id;
                     self.views.push(view);
                 }
@@ -107,6 +103,9 @@ impl Bar {
 
     /// Each display that has a bar, with the bar's height.
     pub(super) fn bar_heights(&self) -> Vec<(isize, i32)> {
+        if self.settings.aside {
+            return self.strip_heights();
+        }
         self.views.iter().map(|v| (display_id(&v.monitor), v.h_px)).collect()
     }
 

@@ -45,6 +45,19 @@ impl Rect {
     pub fn covers(&self, other: &Rect) -> bool {
         self.left <= other.left && self.top <= other.top && self.right >= other.right && self.bottom >= other.bottom
     }
+
+    /// What `strip`, along the top or the bottom edge of this monitor, leaves of it.
+    pub fn less(self, strip: Rect) -> Rect {
+        if strip.top > self.top {
+            Rect { bottom: self.bottom.min(strip.top), ..self }
+        } else {
+            Rect { top: self.top.max(strip.bottom), ..self }
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.left >= self.right || self.top >= self.bottom
+    }
 }
 
 /// One `SHAppBarMessage` call.
@@ -131,8 +144,7 @@ impl AppBars {
     /// The space left on `monitor` by the taskbar and the docked bars before `hwnd` (all when
     /// `hwnd` is not registered).
     fn free(&self, hwnd: Option<isize>, monitor: Rect, taskbar: Rect) -> Rect {
-        let mut a = monitor;
-        a.bottom = a.bottom.min(taskbar.top);
+        let mut a = monitor.less(taskbar);
         for b in self.bars.iter().take_while(|b| Some(b.hwnd) != hwnd) {
             let Some(r) = b.rc else { continue };
             if self.autohide.contains(&Some(b.hwnd)) {
@@ -270,6 +282,17 @@ mod tests {
         assert!(a.remove(1));
         assert_eq!(a.work_area(MON, TB), Rect::new(0, 0, 1280, 752));
         assert_eq!(a.set(9, ABE_TOP, Rect::new(0, 0, 1, 1), MON, TB), None);
+    }
+
+    #[test]
+    fn a_strip_on_the_top_edge_pushes_the_bars_down() {
+        let strip = Rect::new(0, 0, 1280, 58);
+        let mut a = AppBars::default();
+        assert_eq!(a.work_area(MON, strip), Rect::new(0, 58, 1280, 800));
+        a.add(1, 0);
+        assert_eq!(a.set(1, ABE_TOP, Rect::new(0, 0, 1280, 40), MON, strip), Some(Rect::new(0, 58, 1280, 98)));
+        assert_eq!(a.set(1, ABE_BOTTOM, Rect::new(0, 760, 1280, 800), MON, strip), Some(Rect::new(0, 760, 1280, 800)));
+        assert_eq!(a.work_area(MON, strip), Rect::new(0, 58, 1280, 760));
     }
 
     #[test]

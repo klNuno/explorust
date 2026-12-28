@@ -13,15 +13,20 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, FindWindowExW, GWL_STYLE, GetClassNameW, GetShellWindow, GetWindowLongW, GetWindowThreadProcessId, IsWindowVisible,
     SMTO_ABORTIFHUNG, SMTO_BLOCK, SendMessageTimeoutW, WM_NULL, WS_VISIBLE,
 };
-use windows::core::{BOOL, PWSTR, w};
+use windows::core::{BOOL, PCWSTR, PWSTR, w};
 
 /// Every `Shell_TrayWnd` with its process id.
 fn trays() -> Vec<(HWND, u32)> {
+    windows_of(w!("Shell_TrayWnd"))
+}
+
+/// Every top-level window of `class` with its process id.
+fn windows_of(class: PCWSTR) -> Vec<(HWND, u32)> {
     let mut out = Vec::new();
     let mut after: Option<HWND> = None;
     // SAFETY: window lookups; a stale handle only fails them.
     unsafe {
-        while let Ok(h) = FindWindowExW(None, after, w!("Shell_TrayWnd"), None) {
+        while let Ok(h) = FindWindowExW(None, after, class, None) {
             if h.is_invalid() {
                 break;
             }
@@ -131,7 +136,16 @@ pub fn any() -> bool {
 /// Windows' app host registers that window for the explorust that started it, whose taskbar tells.
 pub fn desktop_owner() -> Option<u32> {
     let window = desktop_window_owner();
-    owner_of(window, window.is_some_and(is_app_runtime), || trays().first().map(|&(_, pid)| pid))
+    owner_of(window, window.is_some_and(is_app_runtime), || {
+        let pids = |class| windows_of(class).into_iter().map(|(_, pid)| pid).collect::<Vec<_>>();
+        shell_among(&pids(w!("Shell_TrayWnd")), &pids(w!("SmoothShellHost")))
+    })
+}
+
+/// The first of the taskbars' processes that is a shell. Smooth (`bars`) has a taskbar's window,
+/// and no desktop to give.
+fn shell_among(trays: &[u32], bars: &[u32]) -> Option<u32> {
+    trays.iter().copied().find(|pid| !bars.contains(pid))
 }
 
 fn owner_of(window: Option<u32>, runtime: bool, tray: impl FnOnce() -> Option<u32>) -> Option<u32> {
@@ -308,7 +322,14 @@ pub fn wait_explorer(child: &Child, limit: Duration) -> Start {
 
 #[cfg(test)]
 mod tests {
-    use super::owner_of;
+    use super::{owner_of, shell_among};
+
+    #[test]
+    fn a_bar_alone_does_not_hold_the_desktop() {
+        assert_eq!(shell_among(&[7], &[7]), None, "Explorer must be started");
+        assert_eq!(shell_among(&[7, 20], &[7]), Some(20));
+        assert_eq!(shell_among(&[20], &[]), Some(20));
+    }
 
     #[test]
     fn windows_app_host_holds_the_desktop_for_the_shell_whose_taskbar_shows() {

@@ -1,7 +1,7 @@
 //! Which key does what: the Win chords, the keys of an open Alt+Tab and the guard's escape key.
 //! Plain logic, tested on any OS.
 
-use bus::{Command, ShellAction};
+use bus::{Command, ShellAction, yielded};
 
 pub const VK_TAB: u32 = 0x09;
 pub const VK_RETURN: u32 = 0x0D;
@@ -99,6 +99,21 @@ pub fn win_chord(vk: u32, ctrl: bool, shift: bool, alt: bool) -> Option<(Command
     })
 }
 
+/// The kind of key a Win chord is for another shell program (`bus::yielded`), 0 for the chords none
+/// of them answers.
+#[cfg(any(windows, test))]
+pub(crate) fn yielded_chord(vk: u32, ctrl: bool, shift: bool, alt: bool) -> u32 {
+    match vk {
+        _ if ctrl || alt => 0,
+        0x31..=0x39 => yielded::WIN_CHORDS,
+        _ if shift => 0,
+        0x42 | 0x51 | 0x53 => yielded::WIN_CHORDS, // B, Q and S
+        0x4E => yielded::NOTIFICATIONS,            // N
+        0x56 => yielded::CLIPBOARD,                // V
+        _ => 0,
+    }
+}
+
 /// What a key does while Alt+Tab is open.
 pub fn switcher_key(vk: u32) -> Option<(Command, isize)> {
     Some(match vk {
@@ -136,6 +151,23 @@ pub fn is_escape(vk: u32, ctrl: bool, alt: bool, shift: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn another_shell_program_only_gets_the_chords_it_answers() {
+        let plain = |c: char| yielded_chord(c as u32, false, false, false);
+        for c in ['1', '9', 'B', 'Q', 'S'] {
+            assert_eq!(plain(c), yielded::WIN_CHORDS, "Win+{c}");
+        }
+        assert_eq!((plain('N'), plain('V')), (yielded::NOTIFICATIONS, yielded::CLIPBOARD));
+        for c in ['0', 'A', 'D', 'E', 'I', 'M', 'R', 'T', 'X', 'Z'] {
+            assert_eq!(plain(c), 0, "Win+{c} stays ours");
+        }
+        let with = |c: char, ctrl, shift, alt| yielded_chord(c as u32, ctrl, shift, alt);
+        assert_eq!(with('3', false, true, false), yielded::WIN_CHORDS, "Win+Shift+3");
+        for chord in [with('3', true, false, false), with('3', false, false, true), with('S', false, true, false), with('V', true, false, false)] {
+            assert_eq!(chord, 0, "Ctrl, Alt and Win+Shift+S");
+        }
+    }
 
     #[test]
     fn desktop_chords_distinguish_toggle_minimize_and_restore() {

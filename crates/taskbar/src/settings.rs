@@ -60,6 +60,8 @@ pub struct Settings {
     pub flashing: bool,
     /// TaskbarSd (default on): the far right corner shows the desktop.
     pub show_desktop: bool,
+    /// Another bar runs in this one's place (`smooth`).
+    pub aside: bool,
 }
 
 /// The raw values, None where Windows has no value (its default applies).
@@ -95,7 +97,14 @@ impl Settings {
             badges: r.badges.unwrap_or(1) != 0,
             flashing: r.flashing.unwrap_or(1) != 0,
             show_desktop: r.show_desktop.unwrap_or(1) != 0,
+            aside: false,
         }
+    }
+
+    /// These settings while another bar runs in this one's place: hidden as by auto-hide, which
+    /// `aside` keeps from showing again.
+    pub fn set_aside(self) -> Settings {
+        Settings { autohide: true, aside: true, ..self }
     }
 
     /// Space this taskbar removes from the monitor's work area.

@@ -5,7 +5,7 @@ use super::*;
 impl Bar {
     /// Auto-hide: starts sliding the bar in or out.
     pub(super) fn slide_to(&mut self, show: bool) {
-        if !presence::rearms(self.settings.autohide, self.want_shown, show, self.settled.get()) {
+        if show && self.settings.aside || !presence::rearms(self.settings.autohide, self.want_shown, show, self.settled.get()) {
             return;
         }
         self.want_shown = show;
@@ -28,7 +28,7 @@ impl Bar {
         let due = self.views.iter().any(|v| presence::reveal_due(v.want_shown, v.settled.get()));
         // SAFETY: these timers belong to the bar on this thread.
         unsafe {
-            if self.settings.autohide && due {
+            if self.settings.autohide && !self.settings.aside && due {
                 SetTimer(Some(bar), TIMER_REVEAL, REVEAL_CHECK_MS, None);
             } else {
                 let _ = KillTimer(Some(bar), TIMER_REVEAL);
@@ -58,6 +58,7 @@ impl Bar {
                 b.slide_to(false);
             }
         });
+        self.publish_keys(foreground);
     }
 
     /// Whether `h` is a fullscreen app that covers a monitor.

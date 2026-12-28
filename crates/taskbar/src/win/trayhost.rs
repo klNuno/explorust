@@ -112,6 +112,12 @@ impl TrayHost {
         (change != Change::Failed, matches!(change, Change::Added(_) | Change::Modified(_) | Change::Removed))
     }
 
+    /// Forgets every icon.
+    pub fn clear(&mut self) {
+        self.tray.icons.clear();
+        self.settings.retain(&[]);
+    }
+
     /// Drops icons whose window died without NIM_DELETE; true when one went.
     pub fn prune(&mut self) -> bool {
         // SAFETY: IsWindow only checks a handle.

@@ -132,7 +132,7 @@ fn presenting() -> bool {
     }
 }
 
-fn directdraw_exclusive() -> bool {
+pub fn directdraw_exclusive() -> bool {
     let access = SYNCHRONIZATION_SYNCHRONIZE;
     // SAFETY: these are session-local mutexes used by DirectDraw. Acquire the check mutex before
     // testing ownership of the exclusive mutex. Release every acquisition before closing handles.

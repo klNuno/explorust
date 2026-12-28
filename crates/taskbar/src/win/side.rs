@@ -62,6 +62,8 @@ pub struct Place {
     pub scale: f32,
     /// The taskbar's own work-area reservation.
     pub reserved: Rect,
+    /// Another bar runs in this one's place, on `reserved` when that is not empty.
+    pub aside: bool,
 }
 
 impl Place {
@@ -70,6 +72,11 @@ impl Place {
         // SAFETY: reads our own window's rect.
         let _ = unsafe { GetWindowRect(self.hwnd, &mut r) };
         r
+    }
+
+    /// Where apps are told the taskbar is.
+    pub fn taskbar(&self) -> Rect {
+        if self.aside && !self.reserved.is_empty() { self.reserved } else { super::appbars::to_rect(self.bar_rect()) }
     }
 }
 
@@ -238,6 +245,13 @@ impl Side {
         }
         a.work_area = self.proto.get().appbars.prune();
         a
+    }
+
+    /// Drops every tray icon: the apps are about to be asked for them.
+    pub fn forget_icons(&mut self, cx: &Ctx) -> Asks {
+        self.proto.get().tray.clear();
+        self.refresh_flyout(cx);
+        Asks { redraw: true, ..Asks::default() }
     }
 
     pub fn icon_at(&self, hit: Option<Hit>) -> Option<usize> {

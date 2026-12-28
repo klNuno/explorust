@@ -33,6 +33,7 @@ mod side;
 mod sources;
 mod status;
 mod settings;
+mod smooth;
 mod taskband;
 mod task_lookup;
 mod tasks;

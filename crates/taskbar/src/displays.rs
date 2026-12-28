@@ -45,10 +45,10 @@ pub fn assign(bars: &[Display], wanted: &[Display]) -> Vec<Option<usize>> {
     out
 }
 
-/// What a secondary bar leaves of its monitor: everything above the strip it reserves. AppBars of
+/// What a secondary bar leaves of its monitor: everything but the strip it reserves. AppBars of
 /// other programs dock on the primary monitor only.
 pub fn work_area(monitor: Rect, strip: Rect) -> Rect {
-    Rect { bottom: monitor.bottom.min(strip.top), ..monitor }
+    monitor.less(strip)
 }
 
 /// Where Windows puts the notification center on a monitor: a column on its right side, down to the
