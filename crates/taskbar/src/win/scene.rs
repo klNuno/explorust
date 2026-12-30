@@ -290,7 +290,7 @@ impl Scene {
     /// Sets the reusable solid-color brush and returns a reference to it.
     fn brush(&self, c: Rgba) -> &ID2D1SolidColorBrush {
         // SAFETY: updates the color of this thread's own D2D solid color brush.
-        unsafe { self.brush.SetColor(&rgba(c.0, c.1, c.2, c.3)) };
+        unsafe { self.brush.SetColor(&self.surface.ink(rgba(c.0, c.1, c.2, c.3))) };
         &self.brush
     }
 

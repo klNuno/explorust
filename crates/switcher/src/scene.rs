@@ -76,9 +76,10 @@ impl Scene {
         let wide_close: Vec<u16> = CLOSE_GLYPH.encode_utf16().collect();
         // SAFETY: creates a reusable single-glyph text layout from our own DirectWrite factory.
         let close_layout = unsafe { text.factory.CreateTextLayout(&wide_close, &glyph, close_w, L::CLOSE)? };
+        // Each frame gives them their colour.
         let white = surface.brush(rgba(255, 255, 255, 1.0))?;
-        let fill = surface.brush(rgba(255, 255, 255, 0.0605))?;
-        let red = surface.brush(rgba(0xC4, 0x2B, 0x1C, 1.0))?;
+        let fill = surface.brush(rgba(255, 255, 255, 1.0))?;
+        let red = surface.brush(rgba(255, 255, 255, 1.0))?;
         Ok(Self {
             surface,
             text,
@@ -145,8 +146,16 @@ impl Scene {
         let ctx = self.surface.ctx.clone();
         self.surface.begin();
         self.surface.paint_base(render::style::Part::Switcher);
+        let roles = self.surface.roles();
         // SAFETY: drawing calls between BeginDraw and EndDraw on our device context.
         unsafe {
+            for (brush, color) in [
+                (&self.white, rgba(255, 255, 255, 1.0)),
+                (&self.fill, rgba(255, 255, 255, 0.0605)),
+                (&self.red, rgba(0xC4, 0x2B, 0x1C, 1.0)),
+            ] {
+                brush.SetColor(&render::style::roles_ink(&roles, color));
+            }
             ctx.SetTransform(&Matrix3x2::scale(v.scale, v.scale));
             for (i, t) in v.layout.tiles.iter().enumerate() {
                 let hovered = v.hover == Some(i);
