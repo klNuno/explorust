@@ -75,6 +75,7 @@ pub fn supported() -> bool {
 /// Makes the DefView a layered child and follows live icon visibility once raised.
 pub fn layer_view(dv: HWND, raised: bool) -> bool {
     let layered = apply_view_layer(dv, raised);
+    crate::view_layer::follow(dv, raised);
     if layered && raised
         && let Some(list) = folder_view(dv)
         // SAFETY: the list view and its parent belong to this thread.
@@ -173,12 +174,12 @@ fn list_view() -> Option<HWND> {
     folder_view(progman::defview()?)
 }
 
-fn icons_visible(list: HWND) -> bool {
+pub fn icons_visible(list: HWND) -> bool {
     // SAFETY: queries the list's own visibility bit, even while Progman is still being shown.
     unsafe { GetWindowLongPtrW(list, GWL_STYLE) & WS_VISIBLE.0 as isize != 0 }
 }
 
-fn folder_view(dv: HWND) -> Option<HWND> {
+pub fn folder_view(dv: HWND) -> Option<HWND> {
     // SAFETY: a child lookup in this thread's view window.
     unsafe { FindWindowExW(Some(dv), None, w!("SysListView32"), None) }.ok()
 }

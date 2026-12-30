@@ -365,7 +365,7 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                 // SAFETY: repaints this window and the view over it.
                 let _ = unsafe { RedrawWindow(Some(hwnd), None, None, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN) };
                 // The layered children have surfaces of their own: invalidate them by name.
-                if let Some(w) = with(|s| s.workerw).flatten() {
+                for w in [defview(), with(|s| s.workerw).flatten()].into_iter().flatten() {
                     // SAFETY: invalidates a child window of this thread.
                     let _ = unsafe { windows::Win32::Graphics::Gdi::InvalidateRect(Some(w), None, true) };
                 }
