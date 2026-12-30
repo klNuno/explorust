@@ -112,8 +112,9 @@ mod win {
             let _ = std::fs::remove_dir_all(&dir);
             return fail(&e);
         }
-        // This process is elevated, so the guard is too.
-        let code = match std::process::Command::new(dir.join("explorust-guard.exe")).arg("--setup").current_dir(&dir).status() {
+        // This process is elevated, so the guard is too. It alone knows what the arguments mean.
+        let args = std::env::args_os().skip(1);
+        let code = match std::process::Command::new(dir.join("explorust-guard.exe")).arg("--setup").args(args).current_dir(&dir).status() {
             Ok(s) => s.code().unwrap_or(1) as u32,
             Err(e) => fail(&format!("explorust-guard.exe: {e}")),
         };
