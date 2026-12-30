@@ -177,7 +177,7 @@ impl Pen<'_> {
             Update::Updated(version) => (format!("{} {version}.", tr(fr, "Updated to", "Mis à jour en")), None),
             Update::Cancelled(version) => (tr(fr, "Nothing was installed.", "Rien n’a été installé.").into(), Some((newer(version), Action::Update))),
             Update::Failed(Some(_)) => (
-                tr(fr, "The update did not finish. explorust still works as before.", "La mise à jour n’a pas abouti. explorust marche comme avant.").into(),
+                tr(fr, "The update did not finish.", "La mise à jour n’a pas abouti.").into(),
                 Some((tr(fr, "Try again", "Réessayer").to_string(), Action::Update)),
             ),
             Update::Failed(None) => (
