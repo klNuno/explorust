@@ -237,7 +237,7 @@ pub fn run() -> u32 {
         ui::tell(
             Icon::Warning,
             tr("Mise à jour impossible", "Could not update explorust"),
-            tr("Vérifiez votre connexion et réessayez.", "Check your connection and try again."),
+            tr("Réessayez plus tard.", "Try again later."),
             Some(&error),
         );
         return 1;

@@ -29,11 +29,11 @@ pub fn newer(text: &str, installed: &str) -> Result<Option<Release>, String> {
     let mut fields = text.split_ascii_whitespace();
     let name = fields.next().unwrap_or_default();
     let latest = version(name).ok_or("GitHub's answer is not a release")?;
+    let size = fields.next().and_then(|size| size.parse().ok()).filter(|size| (1..=MOST_BYTES).contains(size)).ok_or("Invalid installer size")?;
+    let sha256 = fields.next().and_then(digest).ok_or("Missing SHA-256 digest")?;
     if latest <= version(installed).ok_or("Invalid installed version")? {
         return Ok(None);
     }
-    let size = fields.next().and_then(|size| size.parse().ok()).filter(|size| (1..=MOST_BYTES).contains(size)).ok_or("Invalid installer size")?;
-    let sha256 = fields.next().and_then(digest).ok_or("Missing SHA-256 digest")?;
     Ok(Some(Release { version: name.to_owned(), size, sha256 }))
 }
 
@@ -50,7 +50,8 @@ fn digest(text: &str) -> Option<[u8; 32]> {
 pub fn status(installed: &str, answer: Result<Option<Release>, Error>) -> String {
     let (latest, size) = match &answer {
         Err(error) => {
-            let answered = matches!(error, Error::Status(_) | Error::Body(_));
+            // 407 is the proxy of a company.
+            let answered = matches!(error, Error::Status(status) if *status != 407) || matches!(error, Error::Body(_));
             return format!("{{\"error\":{},\"answered\":{answered}}}", quote(&error.to_string()));
         }
         Ok(Some(release)) => (release.version.as_str(), release.size),
@@ -139,6 +140,7 @@ mod tests {
         for bad in ["", "bad", "00", &HASH.replace('f', "g"), &format!("{HASH}0")] {
             assert_eq!(refusal(&format!("1.0.0 1 {bad}")), "Missing SHA-256 digest", "{bad}");
         }
+        assert_eq!(refusal("0.0.1"), "Invalid installer size", "a cut line is no older release");
         assert!(newer(&format!("1.0.0 1 {HASH} later fields\r\nand lines"), "0.1.0").unwrap().is_some());
     }
 
@@ -149,6 +151,7 @@ mod tests {
         assert_eq!(status(&good("0.2.5")), r#"{"installed":"0.2.4","latest":"0.2.5","size":4100000}"#);
         assert_eq!(status(""), r#"{"error":"GitHub's answer is not a release","answered":true}"#);
         assert_eq!(super::status("0.2.4", Err(Error::Status(403))), r#"{"error":"the server answered 403","answered":true}"#);
+        assert!(super::status("0.2.4", Err(Error::Status(407))).ends_with(r#""answered":false}"#));
         assert_eq!(super::status("0.2.4", Err(Error::Timeout)), r#"{"error":"no complete answer in time","answered":false}"#);
         assert_eq!(progress(State::Downloading, 42, ""), r#"{"state":"downloading","percent":42,"error":""}"#);
     }
