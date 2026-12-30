@@ -65,6 +65,10 @@ pub struct App {
     pub path: String,
     list: Vec<String>,
     at: usize,
+    /// The folder list arrived.
+    listed: bool,
+    /// Delete was asked before the folder list, which tells the image to show next.
+    delete_asked: bool,
     /// Full image size and the frames (one, or a composed animation) as D2D bitmaps.
     pub img: (f32, f32),
     pub frames: Vec<(ID2D1Bitmap1, u32)>,
@@ -253,6 +257,8 @@ fn window(path: Option<String>, dev: std::sync::mpsc::Receiver<windows_core::Res
             path: path.clone().unwrap_or_default(),
             list: Vec::new(),
             at: 0,
+            listed: false,
+            delete_asked: false,
             img: (0.0, 0.0),
             frames: Vec::new(),
             frame: 0,
@@ -513,7 +519,29 @@ impl App {
         self.paint();
     }
 
+    /// Takes the folder list its thread left, if it is there.
+    fn take_folder(&mut self) {
+        let Some((dir, list)) = self.folder_slot.lock().unwrap().take() else { return };
+        self.list = list;
+        self.listed = true;
+        self.at = self.list.iter().position(|p| p.eq_ignore_ascii_case(&self.path)).unwrap_or(0);
+        log::line(&format!("folder {dir}: {} images, at {}, {:.1} ms since start", self.list.len(), self.at, log::since_start()));
+        if self.list.len() > 1 {
+            self.paint();
+        }
+        if !self.pending_full {
+            self.prefetch();
+        }
+        if std::mem::take(&mut self.delete_asked) {
+            self.delete();
+        }
+    }
+
     fn delete(&mut self) {
+        if !self.listed {
+            self.delete_asked = true;
+            return;
+        }
         if self.path.is_empty() || !actions::recycle(self.hwnd, &self.path) {
             return;
         }
@@ -547,6 +575,8 @@ impl App {
             Prev => self.browse(false),
             Next => self.browse(true),
         }
+        // A dialog dispatches WM_FOLDER while this App is borrowed, and the message is dropped.
+        self.take_folder();
     }
 }
 
@@ -612,18 +642,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 LRESULT(0)
             }
             WM_FOLDER => {
-                with(|a| {
-                    let Some((dir, list)) = a.folder_slot.lock().unwrap().take() else { return };
-                    a.list = list;
-                    a.at = a.list.iter().position(|p| p.eq_ignore_ascii_case(&a.path)).unwrap_or(0);
-                    log::line(&format!("folder {dir}: {} images, at {}, {:.1} ms since start", a.list.len(), a.at, log::since_start()));
-                    if a.list.len() > 1 {
-                        a.paint();
-                    }
-                    if !a.pending_full {
-                        a.prefetch();
-                    }
-                });
+                with(App::take_folder);
                 LRESULT(0)
             }
             WM_TIMER if wp.0 == TIMER_ANIM => {
@@ -682,9 +701,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                             a.paint();
                         }
                         VK_R if ctrl => a.rotate(GetKeyState(VK_SHIFT.0 as i32) >= 0),
-                        VK_C if ctrl => {
-                            actions::copy(&a.path);
-                        }
+                        VK_C if ctrl => a.act(paint::Button::Copy),
                         _ => return false,
                     }
                     true
@@ -750,7 +767,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 .unwrap_or((false, None));
                 if let Some(b) = clicked {
                     with(|a| a.act(b));
-                    if matches!(b, paint::Button::Copy | paint::Button::OpenWith) {
+                    if matches!(b, paint::Button::Copy | paint::Button::OpenWith | paint::Button::Delete) {
                         with(|a| a.paint());
                     }
                 } else if had_pressed {
