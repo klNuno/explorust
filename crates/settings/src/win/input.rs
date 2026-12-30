@@ -433,6 +433,9 @@ pub(super) unsafe extern "system" fn window_proc(
                     }
                 });
             }
+            bus::yielded::MSG_CHANGED => {
+                with(Window::reload_values);
+            }
             WM_PRACTICE => {
                 with(Window::rehearsed);
             }

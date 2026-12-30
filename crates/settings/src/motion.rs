@@ -34,6 +34,11 @@ pub enum Key {
     Near,
     /// The light under a control, which stays a moment after the pointer.
     Lit(Action),
+    /// How far Smooth covers a page of the list, and the page shown; the ink one of their items
+    /// takes back under the pointer or the keyboard.
+    Covered(u8),
+    Cover,
+    Ink(Action),
     /// The page shown and the material chosen, sliding from one to the other.
     Page,
     Tile,

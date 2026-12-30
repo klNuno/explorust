@@ -4,7 +4,7 @@
 
 use super::{log, notification_state, tray_settings};
 use crate::appbar::Rect;
-use crate::smooth::{Config, is_game};
+use crate::smooth::{Config, is_game, left_to};
 use std::cell::Cell;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
@@ -161,13 +161,10 @@ impl Smooth {
         self.config.strip(monitor, dpi, primary)
     }
 
-    /// Tells the keyboard hook which keys are Smooth's. Without the place it means to have it is
-    /// only being tried out, or not up yet, and answers none. `cover`: the fullscreen window in front.
+    /// Tells the keyboard hook which keys are Smooth's, and Settings whether the bar is aside.
+    /// `cover`: the fullscreen window in front.
     pub fn publish_keys(&self, cmd: HWND, cover: Option<HWND>) {
-        let keys = match &self.found {
-            Some(f) if f.tray != 0 || !self.config.replace_taskbar => self.config.keys(cover.is_some_and(game)),
-            _ => 0,
-        };
+        let keys = if self.found.is_some() { left_to(&self.config, self.in_place(), cover.is_some_and(game)) } else { 0 };
         if self.keys.replace(keys) != keys {
             bus::yielded::publish(cmd, keys);
         }

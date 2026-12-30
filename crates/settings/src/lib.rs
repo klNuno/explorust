@@ -4,6 +4,7 @@
 pub mod blur;
 pub mod canvas;
 pub mod coat;
+pub mod cover;
 pub mod glass;
 pub mod layout;
 pub mod motion;

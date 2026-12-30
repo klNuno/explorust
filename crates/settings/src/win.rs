@@ -36,7 +36,7 @@ mod update;
 mod welcome;
 use input::window_proc;
 
-const CLASS: PCWSTR = w!("explorust.Settings");
+const CLASS: PCWSTR = bus::yielded::SETTINGS;
 const TIMER_SAVE: usize = 1;
 /// The thread of [`pictures`] read something.
 pub const WM_PICTURES: u32 = WM_APP + 1;
@@ -284,6 +284,7 @@ pub fn run() -> Result<()> {
             light: registry::light_theme(),
             undo: None,
             values: read_values(),
+            yielded: bus::yielded::left(),
             scroll: 0.0,
             fr,
             error: doc.is_err(),
@@ -496,10 +497,12 @@ impl Window {
         self.redraw();
     }
 
-    /// The values or the language changed (here or elsewhere): show them again.
+    /// The values, the language or what Smooth has changed (here or elsewhere): show them again.
     fn reload_values(&mut self) {
         let (values, clock, fr) = (read_values(), shelldata::clock::now(), french());
-        if values != self.model.values || clock != self.model.clock || fr != self.model.fr {
+        let yielded = bus::yielded::left();
+        if values != self.model.values || clock != self.model.clock || fr != self.model.fr || yielded != self.model.yielded {
+            self.model.yielded = yielded;
             self.model.values = values;
             self.model.clock = clock;
             self.speak(fr);

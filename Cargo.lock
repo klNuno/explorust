@@ -1838,6 +1838,7 @@ dependencies = [
 name = "settings"
 version = "0.2.4"
 dependencies = [
+ "bus",
  "render",
  "serde_json",
  "shelldata",

@@ -112,21 +112,30 @@ impl Pen<'_> {
         let tint = self.go(Key::Tint, f32::from(takes_tint));
         let page = layout::page(pane.w, &self.content(Some(tint)));
         let scroll = self.go(Key::Scroll, m.scroll);
+        let cover = self.go(Key::Cover, m.cover(m.page));
         let (dx, dy) = (pane.x, pane.y - scroll);
         // One DIP in: the light on the edge stays over what scrolls under it.
         self.within(pane.inset(1.0), glass::RADIUS - 1.0, 1.0, || {
             let mut out = Out { hits, clip: pane };
             match m.page {
                 Page::Surface(part) => {
-                    self.header(part, page.header.shifted(dx, dy), &mut out);
+                    self.header(part, page.header.shifted(dx, dy), cover, &mut out);
                     let tiles: Vec<Rect> = page.tiles.iter().map(|t| t.shifted(dx, dy)).collect();
-                    self.materials(&tiles, part, Some(m.doc.get(part).material), |material| Action::Material(part, material), &mut out);
+                    let style = m.doc.get(part);
+                    let row = tiles.iter().fold(tiles[0], |all, t| Rect { w: t.right() - all.x, h: t.bottom() - all.y, ..all });
+                    let item = Action::Material(part, style.material);
+                    self.covered(item, row, cover, |a| matches!(a, Action::Material(..)), || {
+                        self.materials(&tiles, part, Some(style.material), |material| Action::Material(part, material), &mut out);
+                    });
                     if tint > 0.01 {
-                        self.tint(part, page.tint.shifted(dx, dy), tint, &mut out);
+                        let (item, r) = (Action::Opacity(part), page.tint.shifted(dx, dy));
+                        self.covered(item, r, cover, |a| a == item, || self.tint(part, r, tint, &mut out));
                     }
                     if part == Part::Taskbar {
                         for (id, row) in shown(m).zip(&page.rows) {
-                            self.option(id, &moved(row, dx, dy), &mut out);
+                            let row = moved(row, dx, dy);
+                            let holds = |a| matches!(a, Action::Switch(i) | Action::Pick(i, _) if i == id);
+                            self.covered(Action::Switch(id), row.rect, cover, holds, || self.option(id, &row, &mut out));
                         }
                     }
                 }
@@ -157,6 +166,17 @@ impl Pen<'_> {
             self.label(text, Font::Middle, r, [1.0, 0.72, 0.7, 1.0]);
         }
         scroll
+    }
+
+    /// Draws `item`, a control inside `r`, with the ink Smooth leaves it.
+    fn covered(&self, item: Action, r: Rect, cover: f32, holds: impl Fn(Action) -> bool, draw: impl FnOnce()) {
+        let ink = if cover::still_acts(item) { 1.0 } else { self.ink(item, cover::ON_PAGE, cover, holds) };
+        if ink < 1.0 {
+            // Room for the light on its edge.
+            self.within(r.inset(-2.0), glass::TILE_RADIUS + 2.0, ink, draw);
+        } else {
+            draw();
+        }
     }
 
     /// The version installed, what is known of a newer one, and the one button that gets it.
@@ -211,8 +231,8 @@ impl Pen<'_> {
         self.label(&text, Font::Small, line(42.0, 20.0), kit::TEXT_SECOND);
     }
 
-    /// The surface's name, then what can be done with its whole look.
-    fn header(&self, part: Part, r: Rect, out: &mut Out) {
+    /// The surface's name, what can be done with its whole look, and whether Smooth has its place.
+    fn header(&self, part: Part, r: Rect, cover: f32, out: &mut Out) {
         let m = self.m;
         let mut right = r.right();
         let style = m.doc.get(part);
@@ -224,11 +244,17 @@ impl Pen<'_> {
             let (action, text) = m.button(action, text);
             if show || action == Action::Undo {
                 let w = self.button_width(text);
-                self.button(Rect::new(right - w, r.y + (r.h - layout::BUTTON_H) / 2.0, w, layout::BUTTON_H), text, action, false, out);
+                let at = Rect::new(right - w, r.y + (r.h - layout::BUTTON_H) / 2.0, w, layout::BUTTON_H);
+                self.covered(action, at, cover, |a| a == action, || self.button(at, text, action, false, out));
                 right -= w + 8.0;
             }
         }
-        self.label(part_label(part, m.fr), Font::Title, Rect::new(r.x, r.y, right - r.x, r.h), kit::TEXT);
+        // The name makes room for the line under it.
+        self.label(part_label(part, m.fr), Font::Title, Rect::new(r.x, r.y - 9.0 * cover, right - r.x, r.h), kit::TEXT);
+        if cover > 0.01 {
+            let line = tr(m.fr, "Smooth takes this place while it runs", "Smooth prend cette place tant qu’il tourne");
+            self.label(line, Font::Small, Rect::new(r.x, r.y + 33.0, right - r.x, 18.0), faded(kit::TEXT_SECOND, cover));
+        }
     }
 
     fn tint(&self, part: Part, r: Rect, visible: f32, out: &mut Out) {

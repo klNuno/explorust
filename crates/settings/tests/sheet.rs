@@ -3,12 +3,13 @@
 //! keeps the drawings, to look at a page without a Windows machine (`wallpaper.jpg` in that
 //! folder stands for the desktop).
 
+use bus::yielded::{ALT_TAB, BAR_ASIDE, WIN_TAP};
 use render::kit::Rgba;
 use render::style::{Document, Material, Part, Style};
 use settings::canvas::{Canvas, Font, Image, Wall};
 use settings::glass::Under;
 use settings::layout::{MIN_H, MIN_W, Rect, START_H, START_W};
-use settings::options::{LANGUAGE, ROWS};
+use settings::options::{DISPLAYS, LANGUAGE, ROWS};
 use settings::update::{Step as Work, Update};
 use settings::view::{Action, Chrome, Ground, Model, Page, Rehearsal, Scene, Step};
 use std::cell::{Cell, RefCell};
@@ -174,6 +175,7 @@ fn model(page: Page, fr: bool) -> Model {
         keyboard: false,
         scroll: 0.0,
         values: vec![None; ROWS as usize],
+        yielded: 0,
         fr,
         error: false,
         undo: None,
@@ -249,6 +251,74 @@ fn the_page_of_explorust_offers_the_three_languages() {
         let frame = draw("taskbar", &model(Page::Surface(Part::Taskbar), fr), USUAL, Under::Backdrop);
         assert!(!frame.hits.iter().any(|h| matches!(h.action, Action::Pick(LANGUAGE, _))));
     }
+}
+
+/// The opacity `text` is drawn with, and how many controls stand in a faded layer.
+fn ink(scene: &Scene, m: &Model, text: &str) -> (f32, usize) {
+    let svg = Svg::default();
+    let g = Ground { w: USUAL.0, h: USUAL.1, under: Under::Backdrop, dt: 1.0 / 60.0, animate: true };
+    // Long enough for every movement to end.
+    for _ in 0..60 {
+        svg.body.borrow_mut().clear();
+        scene.draw(&svg, m, g);
+    }
+    let body = svg.body.borrow();
+    let end = body.find(&format!(">{text}</text>")).unwrap_or_else(|| panic!("no '{text}'"));
+    let label = &body[body[..end].rfind("<text").unwrap()..end];
+    let own = label.split("fill-opacity=\"").nth(1).unwrap().split('"').next().unwrap().parse().unwrap();
+    (own, body.matches("opacity=\"0.450\">").count())
+}
+
+#[test]
+fn a_page_smooth_covers_keeps_every_control_and_loses_ink() {
+    let all = BAR_ASIDE | WIN_TAP | ALT_TAB;
+    let places = |m: &Model, name: &str, size| draw(name, m, size, Under::Backdrop).hits.iter().map(|h| (h.action, h.rect)).collect::<Vec<_>>();
+    for (i, page) in Page::ALL.into_iter().enumerate() {
+        for fr in [false, true] {
+            for (size, name) in [(SMALL, "small"), (USUAL, "usual")] {
+                let mut m = model(page, fr);
+                m.values[DISPLAYS as usize] = Some(1);
+                let before = places(&m, "plain", size);
+                m.yielded = all;
+                assert_eq!(places(&m, &format!("covered-{i}-{fr}-{name}"), size), before, "nothing moves and nothing is disabled");
+            }
+        }
+    }
+    let line = "Smooth takes this place while it runs";
+    let mut m = model(Page::Surface(Part::Taskbar), false);
+    m.values[DISPLAYS as usize] = Some(1);
+    m.yielded = all;
+    let scene = Scene::default();
+    // The materials, their tint, seven rows of nine; what the jump lists read keeps its ink.
+    let (own, faded) = ink(&scene, &m, line);
+    assert!(own > 0.5 && faded == 1 + 1 + 7 + 1, "{own} {faded}");
+    assert!((ink(&scene, &m, "Start").0 - 0.4 * 0.72).abs() < 0.01, "a covered page of the list");
+    assert!((ink(&scene, &m, "Notifications").0 - 0.72).abs() < 0.01);
+    // Under the pointer or the keyboard, one control at a time.
+    m.hovered = Some(Action::Page(1));
+    assert_eq!(ink(&scene, &m, "Start").0, 1.0);
+    m.hovered = Some(Action::Pick(0, 1));
+    assert_eq!(ink(&scene, &m, line).1, faded - 1);
+    m.hovered = None;
+    m.focused = Some(Action::Switch(1));
+    assert_eq!(ink(&scene, &m, line).1, faded, "the focus a click left behind does not count");
+    m.keyboard = true;
+    assert_eq!(ink(&scene, &m, line).1, faded - 1);
+    // Smooth quits while the window is open.
+    m.yielded = 0;
+    let svg = Svg::default();
+    let g = Ground { w: USUAL.0, h: USUAL.1, under: Under::Backdrop, dt: 1.0 / 60.0, animate: true };
+    assert!(scene.draw(&svg, &m, g).moving, "it comes back smoothly");
+    assert_eq!(ink(&scene, &m, "Start"), (0.72, 0));
+    draw("smooth-gone", &m, USUAL, Under::Backdrop);
+    // Start's look is also the one of the emoji panel.
+    let mut m = model(Page::Surface(Part::Start), false);
+    m.yielded = all;
+    assert_eq!(ink(&Scene::default(), &m, line).1, 0);
+    // The switcher's look is Alt+Tab's alone.
+    let mut m = model(Page::Surface(Part::Switcher), false);
+    m.yielded = all;
+    assert!(ink(&Scene::default(), &m, line).1 > 0);
 }
 
 #[test]
