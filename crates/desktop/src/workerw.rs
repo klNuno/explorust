@@ -55,9 +55,29 @@ static PAINTS: AtomicU32 = AtomicU32::new(0);
 static RESTORES: AtomicU32 = AtomicU32::new(0);
 
 /// Checks that the view and the WorkerW still carry their layers. A wallpaper app writes them
-/// from its own process, which sends no message for layered attributes.
+/// from its own process, which sends no message for layered attributes. Checks stay at 500 ms
+/// during a 10 s settle window after raise, style changes, or a restore, then stretch to 1 s: a
+/// wallpaper app that rewrites them hides the wallpaper until the next check.
 const LAYERS_TIMER: usize = 0x4C59;
-const LAYERS_PERIOD_MS: u32 = 500;
+const LAYERS_FAST_MS: u32 = 500;
+const LAYERS_IDLE_MS: u32 = 1_000;
+const LAYERS_SETTLE_TICKS: u32 = 20;
+
+thread_local! {
+    static CACHED_LIST: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+    static LAYER_FAST_TICKS: std::cell::Cell<u32> = const { std::cell::Cell::new(LAYERS_SETTLE_TICKS) };
+    static LAYER_PERIOD: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+fn arm_layers_fast(workerw: HWND) {
+    LAYER_FAST_TICKS.set(LAYERS_SETTLE_TICKS);
+    if LAYER_PERIOD.get() != LAYERS_FAST_MS {
+        // SAFETY: timer on this thread's own WorkerW.
+        if unsafe { SetTimer(Some(workerw), LAYERS_TIMER, LAYERS_FAST_MS, None) } != 0 {
+            LAYER_PERIOD.set(LAYERS_FAST_MS);
+        }
+    }
+}
 
 #[path = "wallpaper_input.rs"]
 pub mod input;
@@ -75,6 +95,7 @@ pub fn supported() -> bool {
 /// Makes the DefView a layered child and follows live icon visibility once raised.
 pub fn layer_view(dv: HWND, raised: bool) -> bool {
     let layered = apply_view_layer(dv, raised);
+    crate::view_layer::follow(dv, raised);
     if layered && raised
         && let Some(list) = folder_view(dv)
         // SAFETY: the list view and its parent belong to this thread.
@@ -156,7 +177,7 @@ pub fn create(progman: HWND) -> windows_core::Result<HWND> {
             return Err(error);
         }
         let _ = SetWindowPos(h, Some(HWND_BOTTOM), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-        let _ = SetTimer(Some(h), LAYERS_TIMER, LAYERS_PERIOD_MS, None);
+        arm_layers_fast(h);
         Ok(h)
     }
 }
@@ -173,14 +194,26 @@ fn list_view() -> Option<HWND> {
     folder_view(progman::defview()?)
 }
 
-fn icons_visible(list: HWND) -> bool {
+pub fn icons_visible(list: HWND) -> bool {
     // SAFETY: queries the list's own visibility bit, even while Progman is still being shown.
     unsafe { GetWindowLongPtrW(list, GWL_STYLE) & WS_VISIBLE.0 as isize != 0 }
 }
 
-fn folder_view(dv: HWND) -> Option<HWND> {
+pub fn folder_view(dv: HWND) -> Option<HWND> {
+    use windows::Win32::UI::WindowsAndMessaging::{GetParent, IsWindow};
+    let cached = CACHED_LIST.get();
+    if cached != 0 {
+        let hwnd = HWND(cached as *mut _);
+        // SAFETY: validates cached child handle belongs to dv before returning it.
+        if unsafe { IsWindow(Some(hwnd)).as_bool() && GetParent(hwnd).ok() == Some(dv) } {
+            return Some(hwnd);
+        }
+        CACHED_LIST.set(0);
+    }
     // SAFETY: a child lookup in this thread's view window.
-    unsafe { FindWindowExW(Some(dv), None, w!("SysListView32"), None) }.ok()
+    let found = unsafe { FindWindowExW(Some(dv), None, w!("SysListView32"), None) }.ok()?;
+    CACHED_LIST.set(found.0 as isize);
+    Some(found)
 }
 
 fn read_layer(h: HWND) -> Option<(u32, u8, u32)> {
@@ -199,12 +232,15 @@ fn restored(what: &str, read: Option<(u32, u8, u32)>) {
 
 /// Puts back the layers another process rewrote: the view at its raised layer (Wallpaper Engine
 /// leaves it opaque, hiding the wallpaper), the WorkerW layered at alpha 255 (else grey).
-fn keep_layers(workerw: HWND) {
+/// Returns true if any layer or extended style had to be repaired.
+fn keep_layers(workerw: HWND) -> bool {
+    let mut repaired = false;
     // SAFETY: style and layer of the WorkerW this thread created.
     unsafe {
         let ex = GetWindowLongPtrW(workerw, GWL_EXSTYLE) as u32;
         if keep_layered(ex) != ex {
             SetWindowLongPtrW(workerw, GWL_EXSTYLE, keep_layered(ex) as isize);
+            repaired = true;
         }
         let wanted = attributes(crate::view_layer::ViewLayer::Opaque, 0);
         let read = read_layer(workerw);
@@ -212,15 +248,18 @@ fn keep_layers(workerw: HWND) {
             let _ = SetLayeredWindowAttributes(workerw, COLORREF(0), 255, LWA_ALPHA);
             let _ = InvalidateRect(Some(workerw), None, true);
             restored("WorkerW", read);
+            repaired = true;
         }
     }
-    let Some(dv) = progman::defview() else { return };
+    let Some(dv) = progman::defview() else { return repaired };
     let layer = view_layer(true, folder_view(dv).is_some_and(icons_visible));
     let read = read_layer(dv);
     if !holds(attributes(layer, KEY.0), read) {
         apply_view_layer(dv, true);
         restored("DefView", read);
+        repaired = true;
     }
+    repaired
 }
 
 fn paint(hdc: HDC, hwnd: HWND) {
@@ -245,11 +284,23 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             if keep_layered(style.styleNew) != style.styleNew {
                 log::line(&format!("WorkerW: extended style {:#x} kept layered", style.styleNew));
                 style.styleNew = keep_layered(style.styleNew);
+                arm_layers_fast(hwnd);
             }
             Some(LRESULT(0))
         }
         WM_TIMER if wp.0 == LAYERS_TIMER => {
-            keep_layers(hwnd);
+            if keep_layers(hwnd) {
+                arm_layers_fast(hwnd);
+            } else {
+                let left = LAYER_FAST_TICKS.get().saturating_sub(1);
+                LAYER_FAST_TICKS.set(left);
+                if left == 0 && LAYER_PERIOD.get() != LAYERS_IDLE_MS {
+                    // SAFETY: stretches the timer on this thread's own WorkerW once layers are stable.
+                    if unsafe { SetTimer(Some(hwnd), LAYERS_TIMER, LAYERS_IDLE_MS, None) } != 0 {
+                        LAYER_PERIOD.set(LAYERS_IDLE_MS);
+                    }
+                }
+            }
             Some(LRESULT(0))
         }
         WM_WINDOWPOSCHANGING => {

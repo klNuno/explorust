@@ -321,15 +321,29 @@ mod win {
         ChangeWindowMessageFilterEx, FindWindowExW, GetForegroundWindow, GetPropW, GetWindowThreadProcessId, HWND_MESSAGE, IsIconic,
         IsWindowVisible, MSGFLT_ALLOW, PostMessageW, SMTO_ABORTIFHUNG, SMTO_BLOCK, SendMessageTimeoutW, SetPropW,
     };
-    use windows::core::HSTRING;
+    use windows::core::{PCWSTR, w};
+
+    const fn class_wide(owner: Owner) -> PCWSTR {
+        match owner {
+            Owner::Taskbar => w!("explorust.taskbar"),
+            Owner::Desktop => w!("explorust.desktop"),
+            Owner::Start => w!("explorust.start"),
+            Owner::Switcher => w!("explorust.switcher"),
+            Owner::Notify => w!("explorust.notify"),
+            Owner::Files => w!("explorust.files"),
+            Owner::Panels => w!("explorust.panels"),
+            Owner::Shell => w!("explorust.shell"),
+            Owner::Keys => w!("explorust.keys"),
+        }
+    }
 
     /// The command window of `owner`, top-level or message-only, in any process of the session.
     pub fn target(owner: Owner) -> Option<HWND> {
-        let class = HSTRING::from(class_of(owner));
-        // SAFETY: plain window lookups by class name.
+        let class = class_wide(owner);
+        // SAFETY: plain window lookups by static NUL-terminated class name.
         unsafe {
-            FindWindowExW(Some(HWND_MESSAGE), None, &class, None)
-                .or_else(|_| FindWindowExW(None, None, &class, None))
+            FindWindowExW(Some(HWND_MESSAGE), None, class, None)
+                .or_else(|_| FindWindowExW(None, None, class, None))
                 .ok()
                 .filter(|h| !h.is_invalid())
         }
@@ -405,16 +419,20 @@ mod win {
     /// cannot be read: Windows (UIPI) drops what this process sends it, so only the keys host,
     /// which has UI access, can move it.
     pub fn above_me(h: HWND) -> bool {
-        above(h, std::process::id())
+        use std::sync::OnceLock;
+        static OWN: OnceLock<Option<u32>> = OnceLock::new();
+        let me = std::process::id();
+        let my_level = *OWN.get_or_init(|| level_of(me));
+        above_level(h, me, my_level)
     }
 
-    /// [`above_me`] seen from the process `than`.
-    pub(crate) fn above(h: HWND, than: u32) -> bool {
+    /// [`above_me`] seen from a process `than` whose integrity level is already known.
+    pub(crate) fn above_level(h: HWND, than: u32, than_level: Option<u32>) -> bool {
         let pid = process_of(h);
         if pid == 0 || pid == than {
             return false;
         }
-        match (level_of(pid), level_of(than)) {
+        match (level_of(pid), than_level) {
             (Some(theirs), Some(level)) => theirs > level,
             _ => true,
         }
@@ -428,7 +446,7 @@ mod win {
         pid
     }
 
-    fn level_of(pid: u32) -> Option<u32> {
+    pub(crate) fn level_of(pid: u32) -> Option<u32> {
         use windows::Win32::Foundation::CloseHandle;
         use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
         // SAFETY: a plain query on a process handle that is closed.

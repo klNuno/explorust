@@ -4,19 +4,18 @@ use super::*;
 
 const _: () = assert!(jump::PIN_BUTTON == ::menu::model::PIN_BUTTON && jump::ROW_MENU == ::menu::model::ROW_MENU);
 
-/// What follows a pick: the bar acts on it, the list shows again, or nothing.
+/// What follows a pick: the bar acts on it, asks the worker to change an item, or nothing.
 pub(super) enum Step {
     Pick(jump::Pick),
-    Again,
+    Change(usize, jumplist::Change),
     Done,
 }
 
 /// The pin button and the menu of an item, answered here, with the bar free: they wait on the
 /// shell or on another menu. Everything else is the bar's.
 pub(super) fn item_step(menu: &JumpMenu, p: jump::Pick, keyboard: bool) -> Step {
-    let change = |n: usize, change: jumplist::Change| match menu.items.get(n) {
-        Some(item) if jumplist::change(&menu.list_id, item, change) => Step::Again,
-        _ => Step::Done,
+    let change = |n: usize, change: jumplist::Change| {
+        if n < menu.items.len() { Step::Change(n, change) } else { Step::Done }
     };
     match p {
         jump::Pick::PinItem(n) if n < menu.pinned => change(n, jumplist::Change::Unpin),
@@ -51,7 +50,7 @@ pub(super) fn item_step(menu: &JumpMenu, p: jump::Pick, keyboard: bool) -> Step 
                 Some(jump::ItemVerb::Remove) => change(n, jumplist::Change::Remove),
                 Some(jump::ItemVerb::Properties) => {
                     if let Some(item) = menu.items.get(n) {
-                        actions::launch(Launch::Properties(item.target.path.clone()));
+                        actions::launch(Launch::Properties(item.path.clone()));
                     }
                     Step::Done
                 }
@@ -63,89 +62,58 @@ pub(super) fn item_step(menu: &JumpMenu, p: jump::Pick, keyboard: bool) -> Step 
 }
 
 impl Bar {
-    pub(super) fn jump_list(&mut self, i: usize) -> Option<JumpMenu> {
-        self.close_thumbs();
-        let g = self.groups.get(i - 1)?.clone();
-        let pinned = match g.pin {
-            Some(p) => Some(self.pins[p].item.as_ref()?),
+    fn build_jump_request(&self, i: usize, keyboard: bool) -> Option<icon_worker::JumpRequest> {
+        let g = self.groups.get(i - 1).cloned()?;
+        let pinned_name = match g.pin {
+            Some(p) => {
+                let pin = self.pins[p].item.as_ref()?;
+                Some(pin.name.clone())
+            }
             None => None,
         };
         let id = self.ids.get(g.app_key()).cloned().unwrap_or_else(|| g.app_key().to_owned());
         let exe = g.wins.first().and_then(|h| self.exes.get(h)).cloned().unwrap_or_else(|| g.app_key().to_owned());
-        let t = Instant::now();
-        // Start_TrackDocs off (Settings > Start) also empties the jump lists' recent items.
-        let track_docs = reg_dword(w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"), w!("Start_TrackDocs")).unwrap_or(1) != 0;
         let k = self.scale();
         let px = (16.0 * k).round() as i32;
-        let list_id = if id.contains('\\') { jumplist::implicit_id(&exe) } else { id.clone() };
-        let files = g.app_key().eq_ignore_ascii_case(crate::task_windows::EXPLORER_KEY);
-        let sections = jumplist::sections(&list_id, px, track_docs, files);
-        let icon = jumplist::app_icon(&id, &exe, px);
-        let app = match pinned {
-            Some(pin) if !pin.name.is_empty() => pin.name.clone(),
-            _ => jumplist::app_name(&id, &exe),
-        };
-        let input = jump::Input {
-            app,
-            sections: sections
-                .iter()
-                .map(|s| jump::Section { title: s.title.clone(), items: s.items.iter().map(|i| i.label.clone()).collect() })
-                .collect(),
-            pinned_to_bar: g.pin.is_some(),
-            windows: g.wins.len(),
-            end_task: reg_dword(w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced\TaskbarDeveloperSettings"), w!("TaskbarEndTask")).unwrap_or(0) != 0,
-        };
-        let pinned_items = sections.iter().filter(|s| s.title == jump::Title::Pinned).map(|s| s.items.len()).sum();
-        let mut items: Vec<_> = sections.into_iter().flat_map(|s| s.items).collect();
-        let bitmap = |image: shelldata::Image| (image.width, image.height, image.to_premultiplied_bgra());
-        let fr = menu::french();
-        let mut row = |id: u32, l: String| match items.get_mut((id - jump::ID_ITEM) as usize).and_then(|item| item.icon.take()) {
-            Some(image) => menu::Node::Icon(id, l, bitmap(image)),
-            None => menu::Node::Item(id, l, '\u{E8A5}'),
-        };
-        let nodes = jump::build(&input, fr)
-            .into_iter()
-            .map(|e| match e {
-                jump::Entry::Header(h) => menu::Node::Header(h),
-                jump::Entry::Destination(id, l, pinned) => menu::Node::Destination(Box::new(row(id, l)), pinned),
-                jump::Entry::Item(id, l) if id >= jump::ID_ITEM => row(id, l),
-                jump::Entry::Item(id, l) if id == jump::ID_LAUNCH && icon.is_some() => {
-                    menu::Node::Icon(id, l, bitmap(icon.clone().expect("the app's icon")))
-                }
-                jump::Entry::Item(id, l) => {
-                    let glyph = match id {
-                        jump::ID_LAUNCH => '\u{E8A7}',
-                        jump::ID_UNPIN => '\u{E77A}',
-                        jump::ID_PIN => '\u{E718}',
-                        jump::ID_CLOSE => '\u{E711}',
-                        jump::ID_END_TASK => '\u{E71A}',
-                        _ => '\u{E8A7}',
-                    };
-                    menu::Node::Item(id, l, glyph)
-                }
-                jump::Entry::Separator => menu::Node::Separator,
-            })
-            .collect::<Vec<_>>();
-        log::line(&format!("jump list {i} {} (app id {list_id}): {} items, {} entries in {} ms", g.app_key(), items.len(), nodes.len(), t.elapsed().as_millis()));
         let wr = self.shown_rect();
         let x = wr.left + (self.row().cx(i) * k).round() as i32;
         let pin_request = if let Some(pin) = g.pin {
             let pidl = self.pins[pin].source.and_then(|slot| self.native_pins.get(slot))?;
             PinRequest::RemoveButton { key: g.app_key().to_owned(), pidl: pidl.clone() }
         } else {
-            PinRequest::App { id, exe: g.wins.first().and_then(|h| self.exes.get(h)).cloned(), pin: true }
+            PinRequest::App { id: id.clone(), exe: g.wins.first().and_then(|h| self.exes.get(h)).cloned(), pin: true }
         };
-        Some(JumpMenu {
-            owner: self.hwnd,
+        Some(icon_worker::JumpRequest {
+            seq: 0,
+            slot: i,
+            keyboard,
+            owner: self.hwnd.0 as isize,
+            // SAFETY: a plain query.
+            front: unsafe { GetForegroundWindow() }.0 as isize,
             x,
             y: wr.top,
-            key: g.key,
-            nodes,
-            list_id,
-            items,
-            pinned: pinned_items,
+            key: g.key.clone(),
+            app_key: g.app_key().to_owned(),
+            id,
+            exe,
+            pinned_name,
+            pinned_to_bar: g.pin.is_some(),
+            windows: g.wins.len(),
+            px,
             pin_request,
         })
+    }
+
+    pub(super) fn request_jump_list(&mut self, i: usize, keyboard: bool) {
+        self.close_thumbs();
+        if let Some(req) = self.build_jump_request(i, keyboard) {
+            self.icon_worker.request_jump(req);
+        }
+    }
+
+    pub(super) fn change_jump_item(&mut self, seq: u64, index: usize, change: jumplist::Change, slot: usize, keyboard: bool) {
+        let reload = self.build_jump_request(slot, keyboard);
+        self.icon_worker.request_jump_change(seq, index, change, reload);
     }
 
     pub(super) fn jump_pick(&mut self, menu: JumpMenu, p: jump::Pick) {
@@ -176,8 +144,8 @@ impl Bar {
                 actions::end_task(&g.wins, &others);
             }
             jump::Pick::Item(n) => {
-                if let Some(item) = items.get(n) {
-                    self.push(Effect::Launch(item.launch(), None));
+                if let Some(item) = items.into_iter().nth(n) {
+                    self.push(Effect::Launch(item.launch, None));
                 }
             }
             // Answered by `item_step` and above.

@@ -18,7 +18,7 @@ use windows::Win32::Foundation::{E_ABORT, E_INVALIDARG, E_NOINTERFACE, HWND, LPA
 use windows::Win32::Graphics::Gdi::{RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow, ScreenToClient};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IServiceProvider, IServiceProvider_Impl};
 use windows::Win32::System::Ole::IOleWindow;
-use windows::Win32::UI::Input::KeyboardAndMouse::VK_CONTROL;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, VK_CONTROL};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, GetWindowRect, HWND_TOP, IsChild, PostMessageW, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos, ShowWindow, WM_NCDESTROY, WM_WINDOWPOSCHANGED};
@@ -179,9 +179,7 @@ impl ICommDlgBrowser_Impl for Site_Impl {
 
     fn OnStateChange(&self, _: Ref<IShellView>, change: u32) -> Result<()> {
         if change == CDBOSC_SELCHANGE {
-            unsafe {
-                let _ = PostMessageW(Some(self.hwnd), MSG_SELECTION, WPARAM(self.id), LPARAM(0));
-            }
+            frame::selection_changed(self.hwnd);
         }
         Ok(())
     }
@@ -268,6 +266,13 @@ impl Browser {
         unsafe { self.eb.GetCurrentView().ok() }
     }
 
+    /// Its items view, when `focused` is that view or in it.
+    fn focused_items(&self, focused: HWND) -> Option<IShellView> {
+        let view = self.shell_view()?;
+        let hwnd = unsafe { view.GetWindow().ok()? };
+        (!hwnd.is_invalid() && (hwnd == focused || unsafe { IsChild(hwnd, focused).as_bool() })).then_some(view)
+    }
+
     /// The browser's own window (the view and the panes live under it).
     pub fn window(&self) -> Option<HWND> {
         let w: IOleWindow = self.eb.cast().ok()?;
@@ -328,7 +333,6 @@ pub struct Tab {
     pub title: String,
     pub crumbs: Vec<(String, Pidl)>,
     pub item: Option<IShellItem>,
-    pub icon: Option<(u32, u32, Vec<u8>)>,
     pub path: Option<String>,
     pub query: String,
     pub generation: usize,
@@ -348,7 +352,6 @@ impl Tab {
             title: String::new(),
             crumbs: Vec::new(),
             item: None,
-            icon: None,
             path: None,
             query: String::new(),
             generation: 0,
@@ -364,9 +367,13 @@ impl Tab {
     /// Only the visible items view handles shell-view accelerators. The native navigation tree
     /// receives its own messages, including when the results browser covers the folder's items.
     pub fn focused_items(&self, focused: HWND) -> Option<IShellView> {
-        let view = self.shell_view()?;
-        let hwnd = unsafe { view.GetWindow().ok()? };
-        (!hwnd.is_invalid() && (hwnd == focused || unsafe { IsChild(hwnd, focused).as_bool() })).then_some(view)
+        self.browser().focused_items(focused)
+    }
+
+    /// The keyboard is in the folder's items, which the results may cover.
+    pub fn folder_has_focus(&self) -> bool {
+        // SAFETY: a plain query of this thread's focus.
+        self.host.focused_items(unsafe { GetFocus() }).is_some()
     }
 
     pub fn invalidate_address(&mut self) -> usize {
@@ -423,8 +430,12 @@ impl Tab {
         self.invalidate_search(active);
     }
 
-    pub fn invalidate_search(&mut self, active: bool) {
+    pub fn bump_search_generation(&mut self) {
         self.generation = self.generation.wrapping_add(1);
+    }
+
+    pub fn invalidate_search(&mut self, active: bool) {
+        self.bump_search_generation();
         self.dismiss_results(active);
     }
 
@@ -590,14 +601,13 @@ impl Tab {
         }
     }
 
-    /// Records a completed navigation: history, title, breadcrumb and icon.
+    /// Records a completed navigation: history, title, and breadcrumb.
     pub fn navigated(&mut self, p: Pidl) {
         let item = p.item().ok();
         self.history.navigated(p);
         if let Some(item) = item {
             self.title = shell::name(&item, SIGDN_NORMALDISPLAY);
             self.crumbs = shell::crumbs(&item);
-            self.icon = shell::icon(&item, 16);
             self.path = shell::fs_path(&item);
             self.item = Some(item);
         }

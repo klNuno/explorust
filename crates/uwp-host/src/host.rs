@@ -90,11 +90,32 @@ pub enum HostStatus {
 /// goes on in the background, so the next start has its symbols.
 #[cfg(target_os = "windows")]
 pub fn release_waiting_host() {
-    RELEASED.store(true, std::sync::atomic::Ordering::Release);
+    use std::sync::atomic::Ordering;
+    RELEASED.store(true, Ordering::Release);
+    let raw = WAITING_WINDOW.load(Ordering::Acquire);
+    if raw != 0 {
+        use windows::Win32::{
+            Foundation::{HWND, LPARAM, WPARAM},
+            UI::WindowsAndMessaging::PostMessageW,
+        };
+        // SAFETY: wait_for_symbols clears WAITING_WINDOW before its window is destroyed.
+        let _ = unsafe { PostMessageW(Some(HWND(raw as *mut _)), MSG_SYMBOL_WAKE, WPARAM(0), LPARAM(0)) };
+    }
 }
 
 #[cfg(target_os = "windows")]
 static RELEASED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(target_os = "windows")]
+static WAITING_WINDOW: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+#[cfg(target_os = "windows")]
+const MSG_HOST_WAKE: u32 = 0x8071;
+/// The host loop's timer on the shell window: the next pass that is due, or a wake that got lost.
+#[cfg(target_os = "windows")]
+const HOST_TIMER: usize = 0x71;
+#[cfg(target_os = "windows")]
+const LOST_WAKE_MS: u32 = 2_000;
+#[cfg(target_os = "windows")]
+const MSG_SYMBOL_WAKE: u32 = 0x8073;
 
 #[cfg(target_os = "windows")]
 #[derive(Default)]
@@ -407,62 +428,228 @@ enum SymbolWait {
     Released,
 }
 
+#[cfg(target_os = "windows")]
+enum NextMessage {
+    Message,
+    Quit,
+    ParentExited,
+}
+
+#[cfg(target_os = "windows")]
+fn next_message(
+    parent: Option<&ParentHandle>,
+    message: &mut windows::Win32::UI::WindowsAndMessaging::MSG,
+) -> NextMessage {
+    use windows::Win32::{
+        Foundation::WAIT_OBJECT_0,
+        System::Threading::INFINITE,
+        UI::WindowsAndMessaging::{
+            GetMessageW, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW,
+            QS_ALLINPUT, WM_QUIT,
+        },
+    };
+    let Some(parent) = parent else {
+        // SAFETY: the message structure stays valid through the call.
+        return if unsafe { GetMessageW(message, None, 0, 0) }.as_bool() {
+            NextMessage::Message
+        } else {
+            NextMessage::Quit
+        };
+    };
+    loop {
+        // SAFETY: PeekMessageW writes into our valid MSG and dispatches sent messages.
+        if unsafe { PeekMessageW(message, None, 0, 0, PM_REMOVE) }.as_bool() {
+            return if message.message == WM_QUIT {
+                NextMessage::Quit
+            } else {
+                NextMessage::Message
+            };
+        }
+        // SAFETY: parent.0 is a valid SYNCHRONIZE process handle owned for this wait.
+        let waited = unsafe {
+            MsgWaitForMultipleObjectsEx(Some(&[parent.0]), INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
+        };
+        if waited == WAIT_OBJECT_0 || parent.exited() {
+            return NextMessage::ParentExited;
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+struct WaitingWindowGuard;
+
+#[cfg(target_os = "windows")]
+impl Drop for WaitingWindowGuard {
+    fn drop(&mut self) {
+        WAITING_WINDOW.store(0, std::sync::atomic::Ordering::Release);
+    }
+}
+
+#[cfg(target_os = "windows")]
+thread_local! {
+    static HOST_WAKE_HWND: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+    static HOST_WAKE_PENDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TRACKED_WINDOWS: std::cell::RefCell<std::collections::HashSet<usize>> =
+        std::cell::RefCell::new(std::collections::HashSet::new());
+}
+
+#[cfg(target_os = "windows")]
+struct HostWinEventHooks {
+    hooks: [windows::Win32::UI::Accessibility::HWINEVENTHOOK; 3],
+}
+
+#[cfg(target_os = "windows")]
+impl HostWinEventHooks {
+    fn install(window: windows::Win32::Foundation::HWND) -> Self {
+        use windows::Win32::UI::{
+            Accessibility::SetWinEventHook,
+            WindowsAndMessaging::{
+                EVENT_OBJECT_CLOAKED, EVENT_OBJECT_CREATE, EVENT_OBJECT_PARENTCHANGE,
+                EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED, WINEVENT_OUTOFCONTEXT,
+            },
+        };
+        HOST_WAKE_HWND.set(window.0 as isize);
+        HOST_WAKE_PENDING.set(false);
+        let ranges = [
+            (EVENT_OBJECT_CREATE, EVENT_OBJECT_SHOW),
+            (EVENT_OBJECT_PARENTCHANGE, EVENT_OBJECT_PARENTCHANGE),
+            (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
+        ];
+        // SAFETY: out-of-context WinEvent hooks run on this STA thread's message loop and are
+        // unhooked on Drop before the window is destroyed.
+        let hooks = ranges.map(|(min, max)| unsafe {
+            SetWinEventHook(min, max, None, Some(on_host_win_event), 0, 0, WINEVENT_OUTOFCONTEXT)
+        });
+        Self { hooks }
+    }
+
+    fn all_installed(&self) -> bool {
+        self.hooks.iter().all(|hook| !hook.is_invalid())
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for HostWinEventHooks {
+    fn drop(&mut self) {
+        use windows::Win32::UI::Accessibility::UnhookWinEvent;
+        for hook in self.hooks {
+            if !hook.is_invalid() {
+                // SAFETY: each valid hook was returned by SetWinEventHook on this thread.
+                let _ = unsafe { UnhookWinEvent(hook) };
+            }
+        }
+        HOST_WAKE_HWND.set(0);
+        HOST_WAKE_PENDING.set(false);
+        TRACKED_WINDOWS.with(|tracked| tracked.borrow_mut().clear());
+    }
+}
+
+#[cfg(target_os = "windows")]
+unsafe extern "system" fn on_host_win_event(
+    _hook: windows::Win32::UI::Accessibility::HWINEVENTHOOK,
+    event: u32,
+    hwnd: windows::Win32::Foundation::HWND,
+    id_object: i32,
+    id_child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    use windows::Win32::UI::WindowsAndMessaging::{EVENT_OBJECT_DESTROY, OBJID_WINDOW};
+    if id_object != OBJID_WINDOW.0 || id_child != 0 || hwnd.is_invalid() || HOST_WAKE_PENDING.get() {
+        return;
+    }
+    let key = hwnd.0 as usize;
+    let relevant = if event == EVENT_OBJECT_DESTROY {
+        TRACKED_WINDOWS.with(|tracked| tracked.borrow().contains(&key))
+    } else {
+        auto_present::is_uwp_window_class(hwnd)
+            || TRACKED_WINDOWS.with(|tracked| tracked.borrow().contains(&key))
+    };
+    if !relevant {
+        return;
+    }
+    ask_host_pass();
+}
+
+/// Wakes the host loop on this thread. The message is lost when the post fails or a nested message
+/// loop takes it: the timer then brings the pass. Every pass sets that timer again or ends it.
+#[cfg(target_os = "windows")]
+fn ask_host_pass() {
+    use windows::Win32::{
+        Foundation::{HWND, LPARAM, WPARAM},
+        UI::WindowsAndMessaging::{PostMessageW, SetTimer},
+    };
+    let target = HOST_WAKE_HWND.get();
+    if target != 0 {
+        let target = Some(HWND(target as *mut _));
+        // SAFETY: target is this thread's live shell window, cleared before destruction.
+        unsafe {
+            HOST_WAKE_PENDING.set(SetTimer(target, HOST_TIMER, LOST_WAKE_MS, None) != 0);
+            let _ = PostMessageW(target, MSG_HOST_WAKE, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
 /// explorust: keeps the shell window's queue pumped while a worker fetches the PDBs once the
 /// network is back.
 #[cfg(target_os = "windows")]
 fn wait_for_symbols(window: windows::Win32::Foundation::HWND, parent: Option<&ParentHandle>) -> SymbolWait {
     use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
-    use windows::Win32::UI::WindowsAndMessaging::{
-        DispatchMessageW, GetMessageW, KillTimer, MSG, SetTimer, TranslateMessage, WM_TIMER,
+    use windows::Win32::{
+        Foundation::{HWND, LPARAM, WPARAM},
+        UI::WindowsAndMessaging::{DispatchMessageW, MSG, PostMessageW, TranslateMessage},
     };
-    const TIMER: usize = 0x73;
+    WAITING_WINDOW.store(window.0 as isize, Ordering::Release);
+    let _guard = WaitingWindowGuard;
+    if RELEASED.load(Ordering::Acquire) {
+        return SymbolWait::Released;
+    }
     let stop = Arc::new(AtomicBool::new(false));
     let (sender, receiver) = std::sync::mpsc::channel();
     let worker_stop = stop.clone();
+    let wake_raw = window.0 as isize;
     let spawned = std::thread::Builder::new().name("symbols-background".into()).spawn(move || {
         if let Some(result) = crate::symbols::fetch_in_background(&|| worker_stop.load(Ordering::Relaxed)) {
             let _ = sender.send(result);
+        }
+        // Always wake the waiting STA so it notices both completion and unexpected exit.
+        if WAITING_WINDOW.load(Ordering::Acquire) == wake_raw {
+            // SAFETY: PostMessageW safely fails if the window has already gone away.
+            let _ = unsafe { PostMessageW(Some(HWND(wake_raw as *mut _)), MSG_SYMBOL_WAKE, WPARAM(0), LPARAM(0)) };
         }
     });
     if let Err(error) = spawned {
         return SymbolWait::Failed(format!("background symbol thread: {error}"));
     }
-    // SAFETY: this thread owns the window and consumes its timer messages below.
-    if unsafe { SetTimer(Some(window), TIMER, 250, None) } == 0 {
-        stop.store(true, Ordering::Relaxed);
-        return SymbolWait::Failed("SetTimer failed".into());
-    }
     let mut message = MSG::default();
     let outcome = loop {
-        // SAFETY: the message structure stays valid through each dispatch.
-        if !unsafe { GetMessageW(&mut message, None, 0, 0) }.as_bool() {
-            break SymbolWait::Stopped;
+        if RELEASED.load(Ordering::Acquire) {
+            break SymbolWait::Released;
         }
-        if message.hwnd == window && message.message == WM_TIMER && message.wParam.0 == TIMER {
-            if parent.is_some_and(ParentHandle::exited) {
-                break SymbolWait::Stopped;
+        match receiver.try_recv() {
+            Ok(Ok(())) => break SymbolWait::Fetched,
+            Ok(Err(error)) => break SymbolWait::Failed(error),
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            // The worker sends before it ends unless it was stopped: it panicked.
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                break SymbolWait::Failed("the background symbol fetch ended without an answer".into());
             }
-            if RELEASED.load(Ordering::Acquire) {
-                break SymbolWait::Released;
-            }
-            match receiver.try_recv() {
-                Ok(Ok(())) => break SymbolWait::Fetched,
-                Ok(Err(error)) => break SymbolWait::Failed(error),
-                Err(std::sync::mpsc::TryRecvError::Empty) => continue,
-                // The worker sends before it ends unless it was stopped: it panicked.
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    break SymbolWait::Failed("the background symbol fetch ended without an answer".into());
+        }
+        match next_message(parent, &mut message) {
+            NextMessage::Quit | NextMessage::ParentExited => break SymbolWait::Stopped,
+            NextMessage::Message => {
+                if message.hwnd == window && message.message == MSG_SYMBOL_WAKE {
+                    continue;
+                }
+                // SAFETY: the message structure stays valid through each dispatch.
+                unsafe {
+                    let _ = TranslateMessage(&message);
+                    DispatchMessageW(&message);
                 }
             }
         }
-        unsafe {
-            let _ = TranslateMessage(&message);
-            DispatchMessageW(&message);
-        }
     };
     stop.store(!matches!(outcome, SymbolWait::Released), Ordering::Relaxed);
-    // SAFETY: the timer was set on this thread's window above.
-    let _ = unsafe { KillTimer(Some(window), TIMER) };
     outcome
 }
 
@@ -498,7 +685,6 @@ fn run_host_with_parent(
         return ExitCode::FAILURE;
     }
     let mut presenter = auto_present::AutoPresent::new();
-    let mut shell_hook = crate::shell_hook::ShellHookBridge::new();
     // Off by default: no wrapper is keyed by ShellExperienceHost's CoreWindows on 26300 (notify-11),
     // so every try is a 50 MB scan. EXPLORUST_FRAMELESS=1 turns it on for the next trace.
     let mut frameless = std::env::var_os("EXPLORUST_FRAMELESS")
@@ -710,25 +896,40 @@ fn run_host_with_parent(
     #[cfg(not(feature = "diagnostics"))]
     let keep_alive = (broker, controller, redirect, appframe_redirect, frame_factory_redirect, lightdismiss_redirect);
     if pump_messages {
-        // SAFETY: This thread owns the HWND and consumes its timer messages.
-        if unsafe { SetTimer(Some(shell_window.window), 0x71, 250, None) } == 0 {
-            hlog!("phase=auto-present error=SetTimer-failed");
-            readiness.failed("auto-present", "SetTimer failed");
-            drop(keep_alive);
-            // SAFETY: Balances this thread's successful CoInitializeEx.
-            unsafe { CoUninitialize() };
-            return ExitCode::FAILURE;
+        struct AppFrameWakeGuard;
+        impl Drop for AppFrameWakeGuard {
+            fn drop(&mut self) {
+                crate::appframe_band::clear_wake();
+            }
+        }
+        crate::appframe_band::set_wake(shell_window.window, MSG_HOST_WAKE);
+        let _appframe_wake = AppFrameWakeGuard;
+        let win_hooks = HostWinEventHooks::install(shell_window.window);
+        let hooks_ok = win_hooks.all_installed();
+        if !hooks_ok {
+            hlog!("phase=auto-present warning=SetWinEventHook-incomplete; keeping 250 ms fallback timer");
         }
         hlog!("phase=host-message-loop ready_ms={}", started.elapsed().as_millis());
         readiness.ready();
+        // Run the first shell-hook and AutoPresent pass immediately instead of waiting 250 ms.
+        let mut shell_hook = crate::shell_hook::ShellHookBridge::new();
+        ask_host_pass();
         let mut message = MSG::default();
-        // SAFETY: The shell window belongs to this thread, and the message
-        // structure remains valid through each dispatch.
-        while unsafe { GetMessageW(&mut message, None, 0, 0) }.as_bool() {
-            if message.hwnd == shell_window.window
+        loop {
+            match next_message(parent.as_ref(), &mut message) {
+                NextMessage::Quit => break,
+                NextMessage::ParentExited => {
+                    hlog!("phase=host-parent result=exited");
+                    break;
+                }
+                NextMessage::Message => {}
+            }
+            let is_timer = message.hwnd == shell_window.window
                 && message.message == WM_TIMER
-                && message.wParam.0 == 0x71
-            {
+                && message.wParam.0 == HOST_TIMER;
+            let is_wake = message.hwnd == shell_window.window && message.message == MSG_HOST_WAKE;
+            if is_timer || is_wake {
+                HOST_WAKE_PENDING.set(false);
                 if parent.as_ref().is_some_and(ParentHandle::exited) {
                     hlog!("phase=host-parent result=exited");
                     break;
@@ -768,7 +969,8 @@ fn run_host_with_parent(
                 shell_hook.tick();
                 crate::appframe_band::show_attached_frames();
                 if auto_present {
-                    presenter.tick();
+                    let live = presenter.tick();
+                    TRACKED_WINDOWS.with(|tracked| *tracked.borrow_mut() = live);
                     if let Some(frameless) = frameless.as_mut() {
                         frameless.tick();
                     }
@@ -939,6 +1141,42 @@ fn run_host_with_parent(
                         }
                     }
                 }
+                let now = Instant::now();
+                let mut next_ms: Option<u32> = None;
+                let mut want = |ms: u32| {
+                    next_ms = Some(match next_ms {
+                        Some(current) => current.min(ms),
+                        None => ms,
+                    });
+                };
+                if !hooks_ok
+                    || shell_hook.active()
+                    || crate::appframe_band::has_active_pending()
+                    || (auto_present && frameless.is_some())
+                {
+                    want(250);
+                }
+                if auto_present
+                    && let Some(ms) = presenter.next_tick_ms(now)
+                {
+                    want(ms);
+                }
+                #[cfg(feature = "diagnostics")]
+                if view_event_trace.is_some()
+                    || view_event_exit_at.is_some()
+                    || view_event_timeout_at.is_some()
+                {
+                    want(250);
+                }
+                // SAFETY: this thread owns shell_window.window and consumes its timer above.
+                unsafe {
+                    match next_ms {
+                        Some(ms) => _ = SetTimer(Some(shell_window.window), HOST_TIMER, ms, None),
+                        // Asked for during this pass: its wake may be lost too, and the timer is the way back.
+                        None if HOST_WAKE_PENDING.get() => {}
+                        None => _ = KillTimer(Some(shell_window.window), HOST_TIMER),
+                    }
+                }
                 continue;
             }
             if message.hwnd == shell_window.window && message.message == 0x806c {
@@ -988,7 +1226,7 @@ fn run_host_with_parent(
         }
         hlog!("phase=host-message-loop result=ended");
         // SAFETY: Cancel the timer before the window guard destroys its HWND.
-        let _ = unsafe { KillTimer(Some(shell_window.window), 0x71) };
+        let _ = unsafe { KillTimer(Some(shell_window.window), HOST_TIMER) };
     } else {
         // The one-shot probe kept this thread blocked during activation.
         loop {

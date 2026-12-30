@@ -8,7 +8,7 @@ use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
 use windows::Win32::UI::Shell::ILIsEqual;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -85,28 +85,45 @@ impl Windows {
         state.spare = self.spawn(at, None, Some(start));
     }
 
-    pub fn open(self: &Arc<Self>, request: Open) {
+    pub fn open(self: &Arc<Self>, request: Open) -> bool {
         let mut state = self.sessions.lock().unwrap();
         if state.closing {
-            return;
+            return false;
         }
         state.open.retain(|window| !window.inbox.closed());
-        if let Destination::Start(start) = request.destination {
-            if state.spare.as_ref().is_some_and(|spare| spare.spare_for != Some(start)) {
-                state.retire_spare();
-            }
-            if matches!(request.placement, Placement::Center(_))
-                && let Some(spare) = state.spare.take_if(|spare| spare.ready.load(Ordering::Acquire))
-                && spare.inbox.send(Job::Show(Open { destination: Destination::Start(start), ..request }))
-            {
-                state.open.push(spare);
-                return;
+        let mut request = request;
+        if let Destination::Start(start) = request.destination
+            && state.spare.as_ref().is_some_and(|spare| spare.spare_for != Some(start))
+        {
+            state.retire_spare();
+        }
+        // Any centered or explicit-point open (Win+E, desktop folder click, Show in folder, Ctrl+N)
+        // can reuse the ready spare, avoiding thread, HWND, DComp, DWrite, and ExplorerBrowser init.
+        if !matches!(request.placement, Placement::Restored)
+            && let Some(spare) = state.spare.take_if(|spare| spare.ready.load(Ordering::Acquire))
+        {
+            match spare.inbox.try_send(Job::Show(request)) {
+                Ok(()) => {
+                    state.open.push(spare);
+                    drop(state);
+                    let _ = unsafe { PostMessageW(Some(HWND(self.cmd as _)), super::MSG_REARM_SPARE, WPARAM(0), LPARAM(0)) };
+                    return true;
+                }
+                Err(Job::Show(returned)) => request = returned,
+                Err(Job::Close) => unreachable!(),
             }
         }
         let cascade = state.position();
         let at = request.placement.origin(cascade);
         if let Some(window) = self.spawn(at, Some(request), None) {
             state.open.push(window);
+        }
+        false
+    }
+
+    fn prune_closed(&self) {
+        if let Ok(mut state) = self.sessions.lock() {
+            state.open.retain(|window| !window.inbox.closed());
         }
     }
 
@@ -169,7 +186,18 @@ impl Drop for Ole {
     }
 }
 
+struct PruneOnExit(Weak<Windows>);
+
+impl Drop for PruneOnExit {
+    fn drop(&mut self) {
+        if let Some(owner) = self.0.upgrade() {
+            owner.prune_closed();
+        }
+    }
+}
+
 fn run(owner: Weak<Windows>, cmd: isize, window: Window, request: Option<Open>, at: (i32, i32)) {
+    let _prune = PruneOnExit(owner.clone());
     let jobs = window.inbox.attach();
     if window.inbox.closed() {
         return;
@@ -184,11 +212,11 @@ fn run(owner: Weak<Windows>, cmd: isize, window: Window, request: Option<Open>, 
     // A blocking provider can only delay its own window.
     let spare = window.spare_for.map(Destination::Start);
     let Some(destination) = request.as_ref().map(|request| &request.destination).or(spare.as_ref()) else { return };
-    let Some((mut place, selection, label)) = resolve(destination) else { return };
+    let Some((mut place, selection, mut label)) = resolve(destination) else { return };
     if window.inbox.closed() {
         return;
     }
-    let _announced = request.as_ref().map(|_| shellwindows::announce(&place));
+    let mut _announced = request.as_ref().map(|_| shellwindows::announce(&place));
     let sh = match gfx::Shared::new() {
         Ok(sh) => sh,
         Err(error) => {
@@ -217,15 +245,21 @@ fn run(owner: Weak<Windows>, cmd: isize, window: Window, request: Option<Open>, 
     loop {
         match jobs.next() {
             Some(Job::Show(request)) => {
-                let Some((target, _, _)) = resolve(&request.destination) else { break };
+                let Some((target, selection, next_label)) = resolve(&request.destination) else { break };
+                label = next_label;
                 // The Shell can consider two ID lists for the same known folder equal even
                 // after redirection. Compare the path the hidden browser actually completed.
                 let target_path = target.item().ok().and_then(|item| shell::fs_path(&item));
                 let prepared_path = frame::location(hwnd).and_then(|(path, _)| path);
                 if prepared_path == target_path && unsafe { ILIsEqual(place.as_ptr(), target.as_ptr()) }.as_bool() {
+                    frame::restore_panes(hwnd);
+                    if let Some(item) = selection {
+                        frame::select_after(hwnd, item);
+                    }
                     show(hwnd, &target, &label, &request, true);
                 } else {
-                    if !frame::retarget_spare(hwnd, &target, request.requested) {
+                    _announced = Some(shellwindows::announce(&target));
+                    if !frame::retarget_spare(hwnd, &target, selection, request.requested) {
                         break;
                     }
                     place = target;
@@ -244,6 +278,7 @@ fn run(owner: Weak<Windows>, cmd: isize, window: Window, request: Option<Open>, 
                     prepared = true;
                     if let Some(request) = pending.take() {
                         show(hwnd, &place, &label, &request, window.spare_for.is_some());
+                        _announced = None;
                     } else {
                         window.ready.store(true, Ordering::Release);
                         log::line(&format!("{label} spare prepared in {:.1} ms", start.elapsed().as_secs_f64() * 1000.0));
@@ -292,9 +327,14 @@ fn resolve(destination: &Destination) -> Option<(Pidl, Option<Pidl>, String)> {
 }
 
 fn show(hwnd: HWND, folder: &Pidl, label: &str, request: &Open, prepared: bool) {
-    // A tab torn off keeps the point it was dropped at, a restored window its cascade step.
-    if let Some(launch) = request.placement.center_on() && let Some(at) = place::center(hwnd, launch) {
-        log::line(&format!("open {label}: placed at {},{} {}x{}", at.left, at.top, at.width(), at.height()));
+    // A tab torn off moves to its drop point when reusing a prepared spare; a restored window keeps
+    // its cascade step.
+    if let Some(launch) = request.placement.center_on() {
+        if let Some(at) = place::center(hwnd, launch) {
+            log::line(&format!("open {label}: placed at {},{} {}x{}", at.left, at.top, at.width(), at.height()));
+        }
+    } else if let Placement::At(x, y) = request.placement && prepared {
+        let _ = unsafe { SetWindowPos(hwnd, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) };
     }
     let front = if frame::show(hwnd, folder) { "in front" } else { "not in front" };
     let revealed = request.requested.elapsed().as_secs_f64() * 1000.0;

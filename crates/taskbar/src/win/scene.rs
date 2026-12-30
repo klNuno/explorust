@@ -5,18 +5,23 @@ use crate::geom::{self as G, Row};
 use crate::input_lang::{self, Badge};
 use crate::right::{self, Hit, Layout};
 use crate::theme::{Rgba, Theme};
-use render::text::{self, Align, Text};
+use render::text::{Align, Text};
 use render::{Surface, rgba};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_ROUNDED_RECT, ID2D1Bitmap1, ID2D1Brush, ID2D1SolidColorBrush,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_ROUNDED_RECT, ID2D1Bitmap1,
+    ID2D1SolidColorBrush,
 };
-use windows::Win32::Graphics::DirectWrite::{DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_METRICS, IDWriteTextFormat};
+use windows::Win32::Graphics::DirectWrite::{
+    DWRITE_FONT_FEATURE, DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_METRICS,
+    DWRITE_TEXT_RANGE, IDWriteTextFormat, IDWriteTextLayout, IDWriteTypography,
+};
 use windows::Win32::UI::WindowsAndMessaging::{IDI_APPLICATION, LoadIconW};
-use windows_core::{Interface, Result};
-use windows_numerics::Matrix3x2;
+use windows_core::Result;
+use windows_numerics::{Matrix3x2, Vector2};
 
 /// One slot as drawn: slot 0 is Start (`key` None).
 pub struct Slot<'a> {
@@ -60,14 +65,38 @@ pub struct TrayDragView {
     pub dragged: Option<(f32, isize)>,
 }
 
+struct ClockCache {
+    lines: (String, String),
+    width: f32,
+    layouts: [Option<IDWriteTextLayout>; 2],
+}
+
+struct LangCache {
+    top: String,
+    bottom: Option<String>,
+    width: f32,
+    layouts: [Option<IDWriteTextLayout>; 2],
+    layout_w: f32,
+}
+
 pub struct Scene {
     surface: Surface,
     text: Text,
+    brush: ID2D1SolidColorBrush,
     clock_fmt: IDWriteTextFormat,
     /// The input indicator's lines: the clock's font, centered.
     lang_fmt: IDWriteTextFormat,
     glyph_fmt: IDWriteTextFormat,
     chevron_fmt: IDWriteTextFormat,
+    clock_baseline: f32,
+    lang_baseline: f32,
+    glyph_baseline: f32,
+    chevron_baseline: f32,
+    tabular: Option<IDWriteTypography>,
+    clock_cache: RefCell<Option<ClockCache>>,
+    lang_cache: RefCell<Option<LangCache>>,
+    glyph_cache: RefCell<HashMap<char, IDWriteTextLayout>>,
+    chevron_layout: RefCell<Option<(u32, IDWriteTextLayout)>>,
     start: ID2D1Bitmap1,
     fallback: Option<ID2D1Bitmap1>,
     icons: HashMap<String, Option<ID2D1Bitmap1>>,
@@ -81,18 +110,56 @@ pub struct Scene {
 impl Scene {
     pub fn new(hwnd: HWND, w_px: u32, h_px: u32, scale: f32, theme: &Theme) -> Result<Scene> {
         let surface = Surface::below_children(hwnd, w_px, h_px)?;
+        let brush = surface.brush(rgba(255, 255, 255, 1.0))?;
         let text = Text::new()?;
         let clock_fmt = text.format("Segoe UI Variable Text", G::TEXT_PX, DWRITE_FONT_WEIGHT_NORMAL, Align::Trailing)?;
         let lang_fmt = text.format("Segoe UI Variable Text", G::TEXT_PX, DWRITE_FONT_WEIGHT_NORMAL, Align::Center)?;
         let glyph_fmt = text.format("Segoe Fluent Icons", right::GLYPH, DWRITE_FONT_WEIGHT_NORMAL, Align::Center)?;
         let chevron_fmt = text.format("Segoe Fluent Icons", G::CHEVRON_PX, DWRITE_FONT_WEIGHT_NORMAL, Align::Center)?;
+        let clock_baseline = text.baseline(&clock_fmt);
+        let lang_baseline = text.baseline(&lang_fmt);
+        let glyph_baseline = text.baseline(&glyph_fmt);
+        let chevron_baseline = text.baseline(&chevron_fmt);
+        // SAFETY: builds a reusable tabular-figures typography object on this thread's factory.
+        let tabular = unsafe {
+            text.factory.CreateTypography().ok().inspect(|t| {
+                let _ = t.AddFontFeature(DWRITE_FONT_FEATURE {
+                    nameTag: DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
+                    parameter: 1,
+                });
+            })
+        };
         let logo = start_image(theme.light, (G::START_SQ * scale).round() as u32);
         let start = surface.bitmap(logo.width, logo.height, &logo.to_premultiplied_bgra())?;
         // The system's shared generic application icon doesn't call a shell provider.
         let fallback = unsafe { LoadIconW(None, IDI_APPLICATION) }.ok()
             .and_then(|icon| super::trayhost::icon_image(icon.0 as isize, (G::ICON * scale).round() as i32))
             .and_then(|img| surface.bitmap(img.width, img.height, &img.to_premultiplied_bgra()).ok());
-        Ok(Scene { surface, text, clock_fmt, lang_fmt, glyph_fmt, chevron_fmt, start, fallback, icons: HashMap::new(), tray: HashMap::new(), overlays: HashMap::new(), scale, width: w_px as f32 / scale })
+        Ok(Scene {
+            surface,
+            text,
+            brush,
+            clock_fmt,
+            lang_fmt,
+            glyph_fmt,
+            chevron_fmt,
+            clock_baseline,
+            lang_baseline,
+            glyph_baseline,
+            chevron_baseline,
+            tabular,
+            clock_cache: RefCell::new(None),
+            lang_cache: RefCell::new(None),
+            glyph_cache: RefCell::new(HashMap::new()),
+            chevron_layout: RefCell::new(None),
+            start,
+            fallback,
+            icons: HashMap::new(),
+            tray: HashMap::new(),
+            overlays: HashMap::new(),
+            scale,
+            width: w_px as f32 / scale,
+        })
     }
 
     pub fn resize(&mut self, width: u32, height: u32) -> Result<()> {
@@ -113,9 +180,9 @@ impl Scene {
         self.icons.insert(key.to_string(), bmp);
     }
 
-    /// Drops a button's icon so the next load reads it again; true when there was one.
-    pub fn forget_icon(&mut self, key: &str) -> bool {
-        self.icons.remove(key).is_some()
+    /// Drops the icon of a button that is gone.
+    pub fn forget_icon(&mut self, key: &str) {
+        self.icons.remove(key);
     }
 
     pub fn keep_window_icons(&mut self, groups: &[crate::model::Group]) {
@@ -158,6 +225,13 @@ impl Scene {
     /// Width of the input indicator's button in DIPs, 0 without one.
     pub fn lang_width(&self, badge: Option<&Badge>) -> f32 {
         let Some(b) = badge else { return 0.0 };
+        let mut cache = self.lang_cache.borrow_mut();
+        if let Some(c) = cache.as_ref()
+            && c.top == b.top
+            && c.bottom == b.bottom
+        {
+            return c.width;
+        }
         let measure = |s: &str| {
             let w: Vec<u16> = s.encode_utf16().collect();
             let mut m = DWRITE_TEXT_METRICS::default();
@@ -169,31 +243,55 @@ impl Scene {
                 }
             }
         };
-        input_lang::width(measure(&b.top).max(b.bottom.as_deref().map_or(0.0, measure)))
+        let width = input_lang::width(measure(&b.top).max(b.bottom.as_deref().map_or(0.0, measure)));
+        *cache = Some(LangCache {
+            top: b.top.clone(),
+            bottom: b.bottom.clone(),
+            width,
+            layouts: [None, None],
+            layout_w: 0.0,
+        });
+        width
     }
 
     /// Width of the clock text in DIPs: the wider of its two lines.
     pub fn clock_width(&self, clock: &(String, String)) -> f32 {
-        let measure = |s: &str| {
+        self.ensure_clock_cache(clock);
+        self.clock_cache.borrow().as_ref().map_or(0.0, |c| c.width)
+    }
+
+    fn ensure_clock_cache(&self, clock: &(String, String)) {
+        let mut cache = self.clock_cache.borrow_mut();
+        if let Some(c) = cache.as_ref()
+            && c.lines == *clock
+        {
+            return;
+        }
+        let make = |s: &str| -> (f32, Option<IDWriteTextLayout>) {
             let w: Vec<u16> = s.encode_utf16().collect();
-            // SAFETY: a DirectWrite layout measured and dropped.
+            // SAFETY: builds a DirectWrite layout of 200 DIPs width for both measurement and draw.
             unsafe {
-                let Ok(l) = self.text.factory.CreateTextLayout(&w, &self.clock_fmt, 400.0, 100.0) else { return 0.0 };
-                let t = self.text.factory.CreateTypography().ok();
-                if let Some(t) = &t {
-                    let f = windows::Win32::Graphics::DirectWrite::DWRITE_FONT_FEATURE {
-                        nameTag: windows::Win32::Graphics::DirectWrite::DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
-                        parameter: 1,
-                    };
-                    let _ = t.AddFontFeature(f);
-                    let _ = l.SetTypography(t, windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_RANGE { startPosition: 0, length: w.len() as u32 });
+                let Ok(l) = self.text.factory.CreateTextLayout(&w, &self.clock_fmt, 200.0, 100.0) else {
+                    return (0.0, None);
+                };
+                if let Some(t) = &self.tabular {
+                    let _ = l.SetTypography(t, DWRITE_TEXT_RANGE { startPosition: 0, length: w.len() as u32 });
                 }
                 let mut m = DWRITE_TEXT_METRICS::default();
                 let _ = l.GetMetrics(&mut m);
-                m.width
+                (m.width, Some(l))
             }
         };
-        measure(&clock.0).max(measure(&clock.1))
+        let (w0, l0) = make(&clock.0);
+        let (w1, l1) = make(&clock.1);
+        *cache = Some(ClockCache { lines: clock.clone(), width: w0.max(w1), layouts: [l0, l1] });
+    }
+
+    /// Sets the reusable solid-color brush and returns a reference to it.
+    fn brush(&self, c: Rgba) -> &ID2D1SolidColorBrush {
+        // SAFETY: updates the color of this thread's own D2D solid color brush.
+        unsafe { self.brush.SetColor(&self.surface.ink(rgba(c.0, c.1, c.2, c.3))) };
+        &self.brush
     }
 
     /// Chevron, promoted tray icons, quick settings glyphs and the hover states of the right side.
@@ -211,16 +309,30 @@ impl Scene {
                 let c = theme.active_bg;
                 let alpha = if v.pressed == Some(hit) { theme.press_bg.3 } else { theme.hover_bg.3 };
                 let rr = D2D1_ROUNDED_RECT { rect: rect(a, top, b - a, h), radiusX: G::BUTTON_RADIUS, radiusY: G::BUTTON_RADIUS };
-                ctx.FillRoundedRectangle(&rr, &self.brush((c.0, c.1, c.2, alpha))?);
+                ctx.FillRoundedRectangle(&rr, self.brush((c.0, c.1, c.2, alpha)));
             }
             if let Some((a, b)) = v.focus.and_then(|f| l.span(f)) {
                 let fr = D2D1_ROUNDED_RECT { rect: rect(a + 1.0, top + 1.0, b - a - 2.0, h - 2.0), radiusX: G::BUTTON_RADIUS, radiusY: G::BUTTON_RADIUS };
-                ctx.DrawRoundedRectangle(&fr, &self.brush(theme.focus)?, 2.0, None);
+                ctx.DrawRoundedRectangle(&fr, self.brush(theme.focus), 2.0, None);
             }
-            let ink = self.brush(theme.text)?;
+            let ink = self.brush(theme.text);
             let chevron = v.drag.as_ref().map_or(l.chevron, |d| d.chevron);
             if let Some((a, b)) = chevron {
-                text::draw(ctx, &self.text, &self.chevron_fmt, "\u{E70E}", a, b, G::CHEVRON_BASELINE, &ink, false);
+                let w = (b - a).max(1.0);
+                let key = (w * 4.0).round() as u32;
+                let mut slot = self.chevron_layout.borrow_mut();
+                if slot.as_ref().is_none_or(|(k, _)| *k != key) {
+                    let units = [0xE70Eu16];
+                    *slot = self.text.factory.CreateTextLayout(&units, &self.chevron_fmt, w, 100.0).ok().map(|l| (key, l));
+                }
+                if let Some((_, layout)) = slot.as_ref() {
+                    ctx.DrawTextLayout(
+                        Vector2 { X: a, Y: G::CHEVRON_BASELINE - self.chevron_baseline },
+                        layout,
+                        ink,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    );
+                }
             }
             for (i, (a, b)) in l.icons.iter().enumerate() {
                 let (a, b) = match &v.drag {
@@ -240,16 +352,48 @@ impl Scene {
                 ctx.DrawBitmap(bmp, Some(&rect(x - s / 2.0, right::GLYPH_TOP, s, s)), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None);
             }
             if let (Some(b), Some((a, z))) = (v.lang, l.lang) {
-                match &b.bottom {
-                    Some(bottom) => {
-                        text::draw(ctx, &self.text, &self.lang_fmt, &b.top, a, z, G::LINE1_BASELINE, &ink, false);
-                        text::draw(ctx, &self.text, &self.lang_fmt, bottom, a, z, G::LINE2_BASELINE, &ink, false);
+                let w = (z - a).max(1.0);
+                let _ = self.lang_width(Some(b));
+                let mut cache = self.lang_cache.borrow_mut();
+                if let Some(c) = cache.as_mut() {
+                    if (c.layout_w - w).abs() > 0.25 || c.layouts[0].is_none() {
+                        let make = |s: &str| {
+                            let units: Vec<u16> = s.encode_utf16().collect();
+                            self.text.factory.CreateTextLayout(&units, &self.lang_fmt, w, 100.0).ok()
+                        };
+                        c.layouts = [make(&c.top), c.bottom.as_deref().and_then(make)];
+                        c.layout_w = w;
                     }
-                    None => text::draw(ctx, &self.text, &self.lang_fmt, &b.top, a, z, input_lang::SINGLE_BASELINE, &ink, false),
+                    match (&c.layouts[0], &c.layouts[1]) {
+                        (Some(l0), Some(l1)) => {
+                            ctx.DrawTextLayout(Vector2 { X: a, Y: G::LINE1_BASELINE - self.lang_baseline }, l0, ink, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                            ctx.DrawTextLayout(Vector2 { X: a, Y: G::LINE2_BASELINE - self.lang_baseline }, l1, ink, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                        }
+                        (Some(l0), None) => {
+                            ctx.DrawTextLayout(Vector2 { X: a, Y: input_lang::SINGLE_BASELINE - self.lang_baseline }, l0, ink, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                        }
+                        _ => {}
+                    }
                 }
             }
-            for (g, x) in v.glyphs.iter().zip(&l.glyphs) {
-                text::draw(ctx, &self.text, &self.glyph_fmt, &g.to_string(), *x, x + right::GLYPH, G::GLYPH_BASELINE, &ink, false);
+            let mut glyphs = self.glyph_cache.borrow_mut();
+            for (&g, &x) in v.glyphs.iter().zip(&l.glyphs) {
+                let layout = match glyphs.entry(g) {
+                    std::collections::hash_map::Entry::Occupied(e) => Some(e.into_mut()),
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        let mut buf = [0u16; 2];
+                        let units = g.encode_utf16(&mut buf);
+                        self.text.factory.CreateTextLayout(units, &self.glyph_fmt, right::GLYPH, 100.0).ok().map(|l| e.insert(l))
+                    }
+                };
+                if let Some(layout) = layout {
+                    ctx.DrawTextLayout(
+                        Vector2 { X: x, Y: G::GLYPH_BASELINE - self.glyph_baseline },
+                        &*layout,
+                        ink,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    );
+                }
             }
         }
         Ok(())
@@ -273,7 +417,7 @@ impl Scene {
         // SAFETY: drawing calls between BeginDraw and EndDraw on this thread's context.
         unsafe {
             let track = D2D1_ROUNDED_RECT { rect: rect(x0, y, w, h), radiusX: r, radiusY: r };
-            ctx.FillRoundedRectangle(&track, &self.brush(theme.progress_track)?);
+            ctx.FillRoundedRectangle(&track, self.brush(theme.progress_track));
             let (a, len) = if p.state == P::Indeterminate {
                 let seg = w * 0.4;
                 let k = (t % 1.5) / 1.5;
@@ -284,15 +428,10 @@ impl Scene {
             };
             if len > 0.0 {
                 let fill = D2D1_ROUNDED_RECT { rect: rect(x0 + a, y, len, h), radiusX: r, radiusY: r };
-                ctx.FillRoundedRectangle(&fill, &self.brush(c)?);
+                ctx.FillRoundedRectangle(&fill, self.brush(c));
             }
         }
         Ok(())
-    }
-
-    fn brush(&self, c: Rgba) -> Result<ID2D1Brush> {
-        let b: ID2D1SolidColorBrush = self.surface.brush(rgba(c.0, c.1, c.2, c.3))?;
-        b.cast()
     }
 
     pub fn draw(&self, theme: &Theme, slots: &[Slot], clock: &(String, String), right: &RightView, row: Row) -> Result<()> {
@@ -322,26 +461,26 @@ impl Scene {
                     fill = fill * (1.0 - b.press) + theme.press_bg.3 * b.press;
                 }
                 if b.flashing {
-                    ctx.FillRoundedRectangle(&rr, &self.brush(theme.attention_bg)?);
+                    ctx.FillRoundedRectangle(&rr, self.brush(theme.attention_bg));
                 }
                 if fill > 0.0 && !b.flashing {
                     // Windows draws a 38 px fill inside a 1 px stroke that closes the 40 px box.
                     let c = theme.active_bg;
                     let inner = D2D1_ROUNDED_RECT { rect: rect(bg.left + 1.0, bg.top + 1.0, w - 2.0, h - 2.0), radiusX: G::BUTTON_RADIUS - 1.0, radiusY: G::BUTTON_RADIUS - 1.0 };
-                    ctx.FillRoundedRectangle(&inner, &self.brush((c.0, c.1, c.2, fill))?);
+                    ctx.FillRoundedRectangle(&inner, self.brush((c.0, c.1, c.2, fill)));
                     let k = if b.active { 1.0 } else { b.hover };
                     if theme.active_stroke.3 > 0.0 && k > 0.0 {
                         let sr = D2D1_ROUNDED_RECT { rect: rect(bg.left + 0.5, bg.top + 0.5, w - 1.0, h - 1.0), radiusX: G::BUTTON_RADIUS - 0.5, radiusY: G::BUTTON_RADIUS - 0.5 };
                         let c = theme.active_stroke;
-                        ctx.DrawRoundedRectangle(&sr, &self.brush((c.0, c.1, c.2, c.3 * k))?, 1.0, None);
+                        ctx.DrawRoundedRectangle(&sr, self.brush((c.0, c.1, c.2, c.3 * k)), 1.0, None);
                         let c = theme.active_stroke_bottom;
                         let line = rect(bg.left + G::BUTTON_RADIUS, bg.bottom - 1.0, w - 2.0 * G::BUTTON_RADIUS, 1.0);
-                        ctx.FillRectangle(&line, &self.brush((c.0, c.1, c.2, c.3 * k))?);
+                        ctx.FillRectangle(&line, self.brush((c.0, c.1, c.2, c.3 * k)));
                     }
                 }
                 if b.focused {
                     let fr = D2D1_ROUNDED_RECT { rect: rect(bg.left + 1.0, bg.top + 1.0, w - 2.0, h - 2.0), radiusX: G::BUTTON_RADIUS, radiusY: G::BUTTON_RADIUS };
-                    ctx.DrawRoundedRectangle(&fr, &self.brush(theme.focus)?, 2.0, None);
+                    ctx.DrawRoundedRectangle(&fr, self.brush(theme.focus), 2.0, None);
                 }
                 let shrink = 1.0 - (1.0 - G::PRESS_SCALE) * b.press;
                 let icon = match b.key {
@@ -377,14 +516,31 @@ impl Scene {
                         (G::RUNNING_W, theme.running)
                     };
                     let ir = D2D1_ROUNDED_RECT { rect: rect(cx - w / 2.0, G::INDICATOR_Y, w, G::INDICATOR_H), radiusX: 1.5, radiusY: 1.5 };
-                    ctx.FillRoundedRectangle(&ir, &self.brush(c)?);
+                    ctx.FillRoundedRectangle(&ir, self.brush(c));
                 }
             }
             self.draw_right(theme, right)?;
             let r = self.width - G::CLOCK_RIGHT;
-            let tb = self.brush(theme.text)?;
-            text::draw(ctx, &self.text, &self.clock_fmt, &clock.0, r - 200.0, r, G::LINE1_BASELINE, &tb, true);
-            text::draw(ctx, &self.text, &self.clock_fmt, &clock.1, r - 200.0, r, G::LINE2_BASELINE, &tb, true);
+            self.ensure_clock_cache(clock);
+            let tb = self.brush(theme.text);
+            if let Some(cache) = self.clock_cache.borrow().as_ref() {
+                if let Some(l0) = &cache.layouts[0] {
+                    ctx.DrawTextLayout(
+                        Vector2 { X: r - 200.0, Y: G::LINE1_BASELINE - self.clock_baseline },
+                        l0,
+                        tb,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    );
+                }
+                if let Some(l1) = &cache.layouts[1] {
+                    ctx.DrawTextLayout(
+                        Vector2 { X: r - 200.0, Y: G::LINE2_BASELINE - self.clock_baseline },
+                        l1,
+                        tb,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    );
+                }
+            }
         }
         s.end()
     }

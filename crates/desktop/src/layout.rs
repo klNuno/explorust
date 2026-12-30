@@ -38,6 +38,10 @@ impl Rect {
         if r <= l || b <= t { Rect::default() } else { Rect::from_edges(l, t, r, b) }
     }
 
+    pub fn contains(&self, o: &Rect) -> bool {
+        o.x >= self.x && o.y >= self.y && o.right() <= self.right() && o.bottom() <= self.bottom()
+    }
+
     pub fn offset(&self, dx: i32, dy: i32) -> Rect {
         Rect { x: self.x + dx, y: self.y + dy, ..*self }
     }
@@ -136,6 +140,15 @@ mod tests {
         assert!(!new_folder_keys(0x4E, true, false, false));
         assert!(!new_folder_keys(0x4E, true, true, true), "AltGr+Shift+N types a character");
         assert!(!new_folder_keys(0x4D, true, true, false));
+    }
+
+    #[test]
+    fn a_window_on_one_monitor_does_not_contain_the_other() {
+        let left = Rect::new(-1920, 0, 1920, 1080);
+        let both = Rect::new(-1920, 0, 4480, 1440);
+        assert!(!left.contains(&both));
+        assert!(both.contains(&left) && left.contains(&left));
+        assert!(left.contains(&Rect::new(-1800, 100, 1, 1)), "a pointer a game holds in place");
     }
 
     #[test]

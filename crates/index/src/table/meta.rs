@@ -27,6 +27,32 @@ impl Metadata {
         move |i| self.decode(i, (words.at(i) as u32).rotate_right(1))
     }
 
+    /// Raw rotated word for a clean (non-noisy) bucketed timestamp when no outliers exist.
+    #[inline]
+    pub fn clean_raw_for_modified(modified: u64) -> Option<u32> {
+        if modified == 0 {
+            return Some(0);
+        }
+        let delta = modified.checked_sub(EPOCH)?;
+        let bucket = delta / STEP;
+        if bucket < u64::from(OUTLIER - 1) {
+            Some(((bucket as u32) + 1) << 1)
+        } else {
+            None
+        }
+    }
+
+    /// Decode a clean (bit 0 == 0), non-outlier rotated raw word into a `modified` timestamp.
+    #[inline]
+    pub fn decode_clean_raw(raw: u32) -> u64 {
+        let bucket = raw >> 1;
+        if bucket == 0 {
+            0
+        } else {
+            EPOCH + u64::from(bucket - 1) * STEP
+        }
+    }
+
     fn decode(&self, i: usize, word: u32) -> u64 {
         let time = match word & TIME {
             0 => 0,

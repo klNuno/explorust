@@ -1,9 +1,18 @@
 use super::*;
-use crate::view::KNOB;
 use settings::options::{self, Kind};
+use settings::view::KNOB;
 
 /// What an arrow key or a notch of the wheel scrolls.
 const LINE: f32 = 55.0;
+const WM_MOUSELEAVE: u32 = 0x02A3;
+
+/// What a control does to the window itself or outside of it. Done once the window is not
+/// borrowed any more: Windows calls its procedure back from some of these.
+pub(super) enum After {
+    /// Starts the guard with this argument.
+    Guard(PathBuf, &'static str),
+    Chrome(Chrome),
+}
 
 impl Window {
     fn point(&self, lp: LPARAM) -> (f32, f32) {
@@ -13,7 +22,7 @@ impl Window {
         )
     }
 
-    fn hit(&self, x: f32, y: f32) -> Option<Hit> {
+    pub(super) fn hit(&self, x: f32, y: f32) -> Option<Hit> {
         self.hits.iter().rev().copied().find(|h| h.contains(x, y))
     }
 
@@ -25,16 +34,45 @@ impl Window {
         self.opacity(part, ((x - left) * 100.0 / room).round().clamp(0.0, 100.0) as u8);
     }
 
-    /// Does what a click or Enter on `action` asks for. Returns the guard's command to run.
-    fn activate(&mut self, action: Action) -> Option<(&'static str, PathBuf)> {
-        self.model.focused = Some(action);
+    /// Asks to be told when the pointer leaves the page, or the frame around it.
+    pub(super) fn track(&mut self, frame: bool) {
+        if !self.tracking {
+            let mut t = TRACKMOUSEEVENT {
+                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: if frame { TME_LEAVE | TME_NONCLIENT } else { TME_LEAVE },
+                hwndTrack: self.hwnd,
+                dwHoverTime: 0,
+            };
+            // SAFETY: a request about our own window.
+            self.tracking = unsafe { TrackMouseEvent(&mut t) }.is_ok();
+        }
+    }
+
+    pub(super) fn hover(&mut self, action: Option<Action>) {
+        if self.model.hovered != action {
+            self.model.hovered = action;
+            self.model.keyboard = false;
+            self.redraw();
+        }
+    }
+
+    /// The pointer left what it was tracked over.
+    pub(super) fn left(&mut self) {
+        self.tracking = false;
+        if matches!(self.model.pressed, Some(Action::Chrome(_))) {
+            self.model.pressed = None;
+        }
+        self.model.hovered = None;
+        self.redraw();
+    }
+
+    /// Does what a click or Enter on `action` asks for, and returns what is left to do after.
+    pub(super) fn activate(&mut self, action: Action) -> Option<After> {
+        if !matches!(action, Action::Chrome(_)) {
+            self.model.focused = Some(action);
+        }
         match action {
-            Action::Page(page) => {
-                self.model.page = page;
-                self.model.scroll = 0.0;
-                self.model.error = false;
-                self.model.undo = None;
-            }
+            Action::Page(_) => self.go(action.page()?),
             Action::Switch(id) => {
                 let item = TASKBAR.get(id as usize)?;
                 let raw = self.model.values.get(id as usize).copied().flatten();
@@ -78,8 +116,41 @@ impl Window {
                 }
                 return None;
             }
-            Action::Fallback => return Some(("--fallback", self.exe.with_file_name("explorust-guard.exe"))),
-            Action::Uninstall => return Some(("--uninstall", self.exe.with_file_name("explorust-guard.exe"))),
+            Action::Fallback => return Some(After::Guard(self.guard(), "--fallback")),
+            Action::Uninstall => return Some(After::Guard(self.guard(), "--uninstall")),
+            Action::Update => {
+                if let Update::Available { version, .. } | Update::Cancelled(version) = &self.model.update {
+                    let version = version.clone();
+                    update::install(self.hwnd, self.guard(), version.clone());
+                    self.model.update = Update::Working { version, step: settings::update::Step::Downloading, done: 0.0 };
+                }
+            }
+            Action::Check => {
+                update::check(self.hwnd, self.guard());
+                self.model.update = Update::Checking;
+            }
+            Action::Welcome => {
+                self.show_step(Some(Step::Look));
+                return None;
+            }
+            Action::Look(material) => {
+                self.commit(|doc| {
+                    view::surfaces().for_each(|part| {
+                        let style = doc.get(part);
+                        doc.set(part, Style { material, ..style });
+                    })
+                });
+                return None;
+            }
+            Action::Next | Action::Skip => {
+                let step = match self.model.page {
+                    Page::Welcome(step) if action == Action::Next => step.next(),
+                    _ => None,
+                };
+                return self.show_step(step).then_some(After::Chrome(Chrome::Close));
+            }
+            Action::Rehearse => self.rehearse(),
+            Action::Chrome(button) => return Some(After::Chrome(button)),
             Action::Material(..) | Action::Opacity(_) | Action::Stage => {}
         }
         self.redraw();
@@ -93,7 +164,7 @@ impl Window {
 
     /// The controls the keyboard reaches, in the order of the page.
     fn controls(&self) -> Vec<Hit> {
-        self.hits.iter().copied().filter(|h| h.action != Action::Stage).collect()
+        self.hits.iter().copied().filter(|h| !matches!(h.action, Action::Stage | Action::Chrome(_))).collect()
     }
 
     fn tab(&mut self, back: bool) {
@@ -101,7 +172,7 @@ impl Window {
         let Some(last) = controls.len().checked_sub(1) else { return };
         let next = match (controls.iter().position(|h| Some(h.action) == self.model.focused), back) {
             // The page shown comes first, then its settings.
-            (None, false) => controls.iter().position(|h| h.action == Action::Page(self.model.page)).unwrap_or(0),
+            (None, false) => controls.iter().position(|h| Some(h.action) == view::go_to(self.model.page)).unwrap_or(0),
             (None | Some(0), true) => last,
             (Some(i), true) => i - 1,
             (Some(i), false) => (i + 1) % controls.len(),
@@ -113,7 +184,7 @@ impl Window {
     /// or the choices of a row. False when the focus is on nothing of the kind.
     fn step(&mut self, back: bool) -> bool {
         let same = |a: Action, b: Action| match (a, b) {
-            (Action::Page(_), Action::Page(_)) | (Action::Material(..), Action::Material(..)) => true,
+            (Action::Page(_), Action::Page(_)) | (Action::Material(..), Action::Material(..)) | (Action::Look(_), Action::Look(_)) => true,
             (Action::Pick(row, _), Action::Pick(other, _)) => row == other,
             _ => false,
         };
@@ -143,7 +214,33 @@ impl Window {
         self.redraw();
     }
 
-    fn key(&mut self, key: VIRTUAL_KEY) -> Option<(&'static str, PathBuf)> {
+    /// The keys of the welcome: Enter goes on, Escape ends it, the arrows change the step.
+    fn welcome_key(&mut self, key: VIRTUAL_KEY, step: Step) -> Option<After> {
+        match key {
+            VK_ESCAPE => return self.activate(Action::Skip),
+            VK_RETURN if !self.model.keyboard || self.model.focused.is_none() => return self.activate(Action::Next),
+            VK_LEFT | VK_RIGHT => {
+                self.model.keyboard = true;
+                let back = key == VK_LEFT;
+                let to = if back { step.back() } else { step.next() };
+                if !self.step(back) && to.is_some() {
+                    self.show_step(to);
+                }
+            }
+            VK_TAB | VK_RETURN | VK_SPACE => return self.page_key(key),
+            _ => {}
+        }
+        None
+    }
+
+    fn key(&mut self, key: VIRTUAL_KEY) -> Option<After> {
+        match self.model.page {
+            Page::Welcome(step) => self.welcome_key(key, step),
+            _ => self.page_key(key),
+        }
+    }
+
+    fn page_key(&mut self, key: VIRTUAL_KEY) -> Option<After> {
         if matches!(key, VK_TAB | VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN | VK_RETURN | VK_SPACE) {
             self.model.keyboard = true;
         }
@@ -175,10 +272,23 @@ impl Window {
     }
 }
 
-fn launch(action: Option<(&'static str, PathBuf)>) {
-    if let Some((arg, path)) = action {
-        if let Err(e) = Command::new(path).arg(arg).spawn() {
-            report_error(&e.to_string());
+pub(super) fn run(hwnd: HWND, after: Option<After>) {
+    match after {
+        None => {}
+        Some(After::Guard(path, arg)) => {
+            if let Err(e) = Command::new(path).arg(arg).spawn() {
+                report_error(&e.to_string());
+            }
+        }
+        Some(After::Chrome(button)) => {
+            // SAFETY: our own window; the queue takes the close.
+            unsafe {
+                match button {
+                    Chrome::Minimize => _ = ShowWindow(hwnd, SW_MINIMIZE),
+                    Chrome::Maximize => _ = ShowWindow(hwnd, if IsZoomed(hwnd).as_bool() { SW_RESTORE } else { SW_MAXIMIZE }),
+                    Chrome::Close => _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)),
+                }
+            }
         }
     }
 }
@@ -190,6 +300,9 @@ pub(super) unsafe extern "system" fn window_proc(
     lp: LPARAM,
 ) -> LRESULT {
     unsafe {
+        if let Some(done) = frame::message(hwnd, msg, wp, lp) {
+            return done;
+        }
         match msg {
             WM_PAINT => {
                 let mut paint = PAINTSTRUCT::default();
@@ -223,34 +336,17 @@ pub(super) unsafe extern "system" fn window_proc(
             }
             WM_MOUSEMOVE => {
                 with(|ui| {
-                    if !ui.tracking {
-                        let mut t = TRACKMOUSEEVENT {
-                            cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
-                            dwFlags: TME_LEAVE,
-                            hwndTrack: hwnd,
-                            dwHoverTime: 0,
-                        };
-                        ui.tracking = TrackMouseEvent(&mut t).is_ok();
-                    }
+                    ui.track(false);
                     let (x, y) = ui.point(lp);
                     if let Some(hit) = ui.dragging {
                         ui.drag(x, hit);
                         return;
                     }
-                    let action = ui.hit(x, y).map(|hit| hit.action);
-                    if ui.model.hovered != action {
-                        ui.model.hovered = action;
-                        ui.model.keyboard = false;
-                        ui.redraw();
-                    }
+                    ui.hover(ui.hit(x, y).map(|hit| hit.action));
                 });
             }
             WM_MOUSELEAVE => {
-                with(|ui| {
-                    ui.tracking = false;
-                    ui.model.hovered = None;
-                    ui.redraw();
-                });
+                with(Window::left);
             }
             WM_MOUSEWHEEL => {
                 let delta = ((wp.0 >> 16) as i16) as f32;
@@ -262,7 +358,7 @@ pub(super) unsafe extern "system" fn window_proc(
                     let hit = ui.hit(x, y);
                     let Some(hit) = hit else { return false };
                     ui.model.keyboard = false;
-                    ui.pressed = Some(hit.action);
+                    ui.model.pressed = Some(hit.action);
                     ui.model.focused = Some(hit.action);
                     if matches!(hit.action, Action::Opacity(_)) {
                         ui.dragging = Some(hit);
@@ -278,35 +374,67 @@ pub(super) unsafe extern "system" fn window_proc(
             }
             WM_LBUTTONUP => {
                 let action = with(|ui| {
-                    let pressed = ui.pressed.take();
+                    let pressed = ui.model.pressed.take();
                     if ui.dragging.take().is_some() {
                         ui.flush_opacity();
                         return None;
                     }
                     let (x, y) = ui.point(lp);
                     let hit = ui.hit(x, y).map(|h| h.action);
-                    if pressed == hit {
-                        hit.and_then(|a| ui.activate(a))
-                    } else {
-                        None
-                    }
+                    let after = if pressed == hit { hit.and_then(|a| ui.activate(a)) } else { None };
+                    // The button comes back up, also when it did nothing.
+                    ui.redraw();
+                    after
                 })
                 .flatten();
                 if GetCapture() == hwnd {
                     let _ = ReleaseCapture();
                 }
-                launch(action);
+                run(hwnd, action);
             }
             WM_CAPTURECHANGED => {
                 with(|ui| {
-                    ui.pressed = None;
+                    ui.model.pressed = None;
                     if ui.dragging.take().is_some() {
                         ui.flush_opacity();
                     }
                 });
             }
             WM_KEYDOWN => {
-                launch(with(|ui| ui.key(VIRTUAL_KEY(wp.0 as u16))).flatten());
+                let key = VIRTUAL_KEY(wp.0 as u16);
+                // Held down, a button is pressed once.
+                if lp.0 & (1 << 30) != 0 && matches!(key, VK_RETURN | VK_SPACE) {
+                    return LRESULT(0);
+                }
+                run(hwnd, with(|ui| if ui.hold(key, true) { None } else { ui.key(key) }).flatten());
+            }
+            WM_SYSKEYDOWN if wp.0 as u16 == VK_F4.0 => run(hwnd, Some(After::Chrome(Chrome::Close))),
+            WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP => {
+                let down = msg == WM_SYSKEYDOWN;
+                if with(|ui| ui.hold(VIRTUAL_KEY(wp.0 as u16), down)) != Some(true) {
+                    return DefWindowProcW(hwnd, msg, wp, lp);
+                }
+            }
+            WM_ACTIVATE => {
+                with(|ui| ui.activated(wp.0 & 0xffff != WA_INACTIVE as usize));
+                return DefWindowProcW(hwnd, msg, wp, lp);
+            }
+            WM_START => {
+                let page = [Start::Welcome, Start::Explorust].into_iter().find(|&s| s as usize == wp.0).and_then(Start::page);
+                if let Some(page) = page {
+                    with(|ui| ui.asked(page));
+                }
+            }
+            WM_UPDATE => {
+                with(|ui| {
+                    if let Some(news) = update::take() {
+                        ui.model.update = news;
+                        ui.redraw();
+                    }
+                });
+            }
+            WM_PRACTICE => {
+                with(Window::rehearsed);
             }
             WM_PICTURES => {
                 with(Window::pictures);
@@ -326,6 +454,14 @@ pub(super) unsafe extern "system" fn window_proc(
             }
             WM_TIMER if wp.0 == TIMER_SAVE => {
                 with(Window::flush_opacity);
+            }
+            WM_CLOSE => {
+                with(|ui| {
+                    if matches!(ui.model.page, Page::Welcome(_)) {
+                        ui.welcome_seen();
+                    }
+                });
+                return DefWindowProcW(hwnd, msg, wp, lp);
             }
             WM_DESTROY => {
                 with(Window::flush_opacity);

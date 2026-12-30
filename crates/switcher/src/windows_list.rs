@@ -73,17 +73,26 @@ pub fn entry(hwnd: HWND, own: HWND) -> Option<Entry> {
     let title = title(hwnd);
     let pid = pid_of(hwnd);
     let exe = items::process_path(pid).unwrap_or_default();
+    // Avoid querying a hung window's property store; fall back to process AUMID or exe path.
+    // SAFETY: plain query on a window handle.
+    let hung = unsafe { windows::Win32::UI::WindowsAndMessaging::IsHungAppWindow(hwnd).as_bool() };
+    let win_aumid = || (!hung).then(|| items::window_app_id(hwnd)).flatten();
     let aumid = if class == "ApplicationFrameWindow" {
         if shelldata::app_views::is_dialog_frame(hwnd) {
             return None;
         }
-        // A frame shows its app's CoreWindow; with none it is an empty or suspended frame.
+        // A frame shows its app's CoreWindow; with none it is an empty or suspended frame, unless
+        // it hangs: its own id was not read then, and it keeps its process path.
         // SAFETY: a child lookup by class.
         let core = unsafe { FindWindowExW(Some(hwnd), None, w!("Windows.UI.Core.CoreWindow"), None) }.ok();
         let core_aumid = core.filter(|c| !c.is_invalid()).and_then(|c| items::process_app_id(pid_of(c)));
-        Some(items::window_app_id(hwnd).or(core_aumid)?)
+        let aumid = win_aumid().or(core_aumid);
+        if aumid.is_none() && !hung {
+            return None;
+        }
+        aumid
     } else {
-        items::window_app_id(hwnd)
+        win_aumid()
             .or_else(|| (class == FILES_CLASS).then(|| EXPLORER_ID.to_string()))
             .or_else(|| items::process_app_id(pid))
     };

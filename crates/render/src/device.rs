@@ -101,6 +101,16 @@ impl Graphics {
         drop(guard);
         self.check(result)
     }
+
+    fn trim(&self) {
+        let _ = self.with_dxgi(|| unsafe {
+            self.d2d.ClearResources(0);
+            if let Ok(dxgi3) = self.dxgi.cast::<IDXGIDevice3>() {
+                dxgi3.Trim();
+            }
+            Ok(())
+        });
+    }
 }
 
 struct D2dGuard<'a>(&'a ID2D1Multithread);
@@ -240,6 +250,19 @@ impl Device {
     pub fn check<T>(&self, result: Result<T>) -> Result<T> {
         self.graphics.check(result)
     }
+
+    /// Releases cached D2D resources and trims DXGI staging buffers on this device.
+    pub fn trim(&self) {
+        self.graphics.trim();
+    }
+
+    /// Releases cached D2D resources and trims DXGI staging buffers on the shared device if active.
+    pub fn trim_shared() {
+        let graphics = SHARED.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(g) = graphics {
+            g.trim();
+        }
+    }
 }
 
 /// One composition swap chain with its shared graphics device.
@@ -296,6 +319,10 @@ impl SwapChain {
         // thread that owns a swap-chain HWND while the shared D2D lock is held.
         self.graphics
             .with_dxgi(|| unsafe { self.chain.Present(1, DXGI_PRESENT(0)).ok() })
+    }
+
+    pub(crate) fn trim(&self) {
+        self.graphics.trim();
     }
 
     pub(crate) fn check<T>(&self, result: Result<T>) -> Result<T> {

@@ -4,11 +4,15 @@ A Windows 11 shell written in Rust that replaces explorer.exe: taskbar, Start an
 
 Status: experimental. Tested on Windows 11 builds 26200 and 26300.
 
+## Install
+
+Download `explorust-setup.exe` from the [latest release](https://github.com/klNuno/explorust/releases/latest) and run it: explorust takes over at once, without signing out. The installer adds the project's own certificate to the trusted roots of the PC, which `explorust-keys.exe` needs to run. Updates come from the settings window: it shows what is out, installs it and brings explorust back. Nothing is downloaded before you ask.
+
 ## Rollback first
 
 Winlogon starts `explorust-guard.exe`, never explorust itself. The guard brings explorer.exe back when explorust crashes twice, does not get ready in time, hangs, or fails its self-test after a Windows update. At any time:
 
-- Ctrl+Alt+Shift+F12 switches to explorer for the session;
+- Ctrl+Alt+Shift+F12 switches to explorer for the session (the welcome lets you rehearse it once);
 - the explorust tray icon offers "Back to Windows" and "Uninstall";
 - `explorust-guard --restore` removes the shell setting, so the next logon is plain Windows.
 
@@ -25,9 +29,13 @@ Winlogon starts `explorust-guard.exe`, never explorust itself. The guard brings 
 | `keys` | Signed uiAccess helper for global hotkeys over elevated windows |
 | `index` | MFT and USN journal file index service for instant search |
 | `render` | Direct2D, DirectWrite and DirectComposition drawing, shared styles |
-| `settings` | Appearance per surface (Windows, Acrylic, Transparent, Mica, OLED black) |
+| `settings` | Appearance per surface (Windows, Acrylic, Transparent, Mica, OLED black), updates and the welcome |
 | `viewer`, `taskman` | Default image viewer and task manager |
 | `setup` | One-file installer; the notices of the libraries it ships land beside the programs in `THIRD-PARTY-LICENSES.txt` |
+
+## With Smooth
+
+While [Smooth](https://github.com/fursonek/smooth) runs, explorust gives it the taskbar's place and the keys it answers, and keeps the desktop, File Explorer, context menus and notifications. Quit Smooth and explorust's own bar comes back.
 
 ## Build
 

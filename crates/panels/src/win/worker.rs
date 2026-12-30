@@ -9,6 +9,7 @@ use crate::clip::{self, Body, Entry};
 use crate::log;
 use crate::model::History;
 use crate::table;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -38,6 +39,8 @@ pub enum Job {
     Delete(String),
     Clear,
     Enable,
+    /// Write the updated recent emoji list off the UI thread.
+    SaveRecents(PathBuf, String),
     /// The panel closed: give the window the foreground back, type the keys it missed, and send on
     /// those held back.
     Back(Vec<INPUT>, isize),
@@ -267,6 +270,10 @@ fn work(panel: Panel, jobs: Jobs, rx: &Receiver<Job>, bell: &Bell) {
             Job::Enable => {
                 enable();
                 refresh(panel, &picks, &mut items);
+                Ok(())
+            }
+            Job::SaveRecents(path, contents) => {
+                let _ = std::fs::write(path, contents);
                 Ok(())
             }
         };

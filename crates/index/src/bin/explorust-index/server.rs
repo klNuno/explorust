@@ -179,30 +179,76 @@ fn links_later(letter: char, handle: volume::Volume, frns: Vec<u64>, vol: Arc<Vo
     });
 }
 
+fn query_volume(v: &Vol, fq: &str, max: usize, scope: Option<&str>) -> (usize, Vec<(SortKey, Hit)>, bool) {
+    let tb = v.table.read();
+    let names = tb.len();
+    let mut covered = false;
+    let found = if let Some(path) = scope {
+        let Some(found) = tb.query_scope(fq, max, &v.root, path) else {
+            return (names, Vec::new(), false);
+        };
+        covered = true;
+        found
+    } else {
+        // A few extra: some hits have no path (a folder of theirs is metadata).
+        tb.query(fq, max + 8)
+    };
+    let mut hits = Vec::with_capacity(found.len());
+    for f in found {
+        if let Some(path) = tb.path(f.rec, &v.root) {
+            hits.push((
+                f.key,
+                Hit {
+                    path,
+                    folder: tb.is_dir(f.rec),
+                    noisy: f.noisy(),
+                    rank: f.rank(),
+                    modified: f.modified(),
+                },
+            ));
+        }
+    }
+    (names, hits, covered)
+}
+
 fn answer(vols: &[Arc<Vol>], q: &str, max: u16, scope: Option<&str>) -> (Reply, bool) {
     let t = Instant::now();
     let fq = fold::fold(q.trim());
     let mut all: Vec<(SortKey, Hit)> = Vec::new();
     let mut names = 0;
     let mut covered = false;
-    for v in vols {
-        if scope.is_some_and(|path| !path.get(..3).is_some_and(|drive| drive.eq_ignore_ascii_case(&v.root))) {
-            continue;
+    if scope.is_none() && vols.len() > 1 {
+        let results: Vec<_> = std::thread::scope(|s| {
+            let handles: Vec<_> = vols
+                .iter()
+                .map(|v| {
+                    let fq = fq.as_str();
+                    s.spawn(move || query_volume(v, fq, max as usize, None))
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or((0, Vec::new(), false)))
+                .collect()
+        });
+        for (n, hits, _) in results {
+            names += n;
+            all.extend(hits);
         }
-        let tb = v.table.read();
-        names += tb.len();
-        let found = if let Some(path) = scope {
-            let Some(found) = tb.query_scope(&fq, max as usize, &v.root, path) else { break };
-            covered = true;
-            found
-        } else {
-            // A few extra: some hits have no path (a folder of theirs is metadata).
-            tb.query(&fq, max as usize + 8)
-        };
-        for f in found {
-            if let Some(path) = tb.path(f.rec, &v.root) {
-                all.push((f.key, Hit { path, folder: tb.is_dir(f.rec), noisy: f.noisy(), rank: f.rank(), modified: f.modified() }));
+    } else {
+        for v in vols {
+            if scope.is_some_and(|path| !path.get(..3).is_some_and(|drive| drive.eq_ignore_ascii_case(&v.root))) {
+                continue;
             }
+            let (n, hits, vol_covered) = query_volume(v, &fq, max as usize, scope);
+            names += n;
+            if scope.is_some() {
+                if !vol_covered {
+                    break;
+                }
+                covered = true;
+            }
+            all.extend(hits);
         }
     }
     all.sort_by_key(|(k, _)| *k);

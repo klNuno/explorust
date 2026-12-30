@@ -73,12 +73,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
-name = "base64"
-version = "0.23.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
-
-[[package]]
 name = "bitflags"
 version = "1.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -116,7 +110,7 @@ checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
 
 [[package]]
 name = "bus"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "windows",
 ]
@@ -291,7 +285,7 @@ checksum = "f27ae1dd37df86211c42e150270f82743308803d90a6f6e6651cd730d5e1732f"
 
 [[package]]
 name = "desktop"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "bus",
  "keys",
@@ -303,7 +297,7 @@ dependencies = [
 
 [[package]]
 name = "devkeys"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "windows",
 ]
@@ -512,7 +506,7 @@ dependencies = [
 
 [[package]]
 name = "explorer-proto"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "render",
  "shelldata",
@@ -523,7 +517,7 @@ dependencies = [
 
 [[package]]
 name = "explorust-switch"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "guard",
  "windows",
@@ -551,8 +545,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b97b65636e5b9ef369943878ac74335ba1c55c1cb6adbf1e2c293c624248d693"
 
 [[package]]
+name = "fetch"
+version = "0.2.4"
+dependencies = [
+ "windows",
+]
+
+[[package]]
 name = "files"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "bus",
  "fsindex",
@@ -628,7 +629,7 @@ checksum = "aa9a19cbb55df58761df49b23516a86d432839add4af60fc256da840f66ed35b"
 
 [[package]]
 name = "fsindex"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "bytemuck",
  "crc32fast",
@@ -664,17 +665,6 @@ dependencies = [
  "futures-task",
  "pin-project-lite",
  "slab",
-]
-
-[[package]]
-name = "getrandom"
-version = "0.2.17"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ff2abc00be7fca6ebc474524697ae276ad847ad0a6b3faa4bcb027e9a4614ad0"
-dependencies = [
- "cfg-if",
- "libc",
- "wasi",
 ]
 
 [[package]]
@@ -782,8 +772,9 @@ dependencies = [
 
 [[package]]
 name = "guard"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
+ "fetch",
  "logfile",
  "windows",
 ]
@@ -825,22 +816,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e17592d60ebacc7d5e169f4663c5f84f9161cc90328abcfe8456f41e4dfcb284"
 
 [[package]]
-name = "http"
-version = "1.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "918d3568bebf352712bc2ef3d46a8bcf1a75b373be6539de198e9105cbbf9ce0"
-dependencies = [
- "bytes",
- "itoa",
-]
-
-[[package]]
-name = "httparse"
-version = "1.10.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6dbf3de79e51f3d586ab4cb9d5c3e2c14aa28ed23d180cf89b4df0454a69cc87"
-
-[[package]]
 name = "image"
 version = "0.25.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -865,11 +840,18 @@ dependencies = [
 
 [[package]]
 name = "inject"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "logfile",
  "windows",
  "windows-core",
+]
+
+[[package]]
+name = "inject-dll"
+version = "0.2.4"
+dependencies = [
+ "inject",
 ]
 
 [[package]]
@@ -951,7 +933,7 @@ version = "0.1.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1c00acbd29eabad4a2392fa0e921c874934dbbf4194312ad20f04a0ed67a3cb3"
 dependencies = [
- "getrandom 0.4.3",
+ "getrandom",
  "libc",
 ]
 
@@ -968,7 +950,7 @@ dependencies = [
 
 [[package]]
 name = "keys"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "bus",
  "logfile",
@@ -1062,13 +1044,19 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "logfile"
-version = "0.2.3"
+version = "0.2.4"
 
 [[package]]
 name = "lz4_flex"
 version = "0.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6a027efd2ad3c4dbb4123b5c018e3efbe7f6236da7c7612f122dad030f5d2de5"
+
+[[package]]
+name = "lzma-rust2"
+version = "0.27.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "20067898f0c218545f6e00c366a15d9e266ef4214de13dd68923f4d57a62ce9f"
 
 [[package]]
 name = "memchr"
@@ -1087,7 +1075,7 @@ dependencies = [
 
 [[package]]
 name = "menu"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "logfile",
  "render",
@@ -1164,7 +1152,7 @@ checksum = "2bf50223579dc7cdcfb3bfcacf7069ff68243f8c363f62ffa99cf000a6b9c451"
 
 [[package]]
 name = "notify"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "bus",
  "logfile",
@@ -1472,9 +1460,7 @@ version = "0.36.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "62948e14d923ea95ea2c7c86c71013138b66525b86bdc08d2dcc262bdb497b87"
 dependencies = [
- "flate2",
  "memchr",
- "ruzstd",
 ]
 
 [[package]]
@@ -1495,7 +1481,7 @@ dependencies = [
 
 [[package]]
 name = "panels"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "bus",
  "logfile",
@@ -1718,26 +1704,12 @@ dependencies = [
 
 [[package]]
 name = "render"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "serde_json",
  "windows",
  "windows-core",
  "windows-numerics",
-]
-
-[[package]]
-name = "ring"
-version = "0.17.14"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a4689e6c2294d81e88dc6261c768b63bc4fcdb852be6d1352498b114f61383b7"
-dependencies = [
- "cc",
- "cfg-if",
- "getrandom 0.2.17",
- "libc",
- "untrusted",
- "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1776,54 +1748,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "rustls"
-version = "0.23.46"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf"
-dependencies = [
- "log",
- "once_cell",
- "ring",
- "rustls-pki-types",
- "rustls-webpki",
- "subtle",
- "zeroize",
-]
-
-[[package]]
-name = "rustls-pki-types"
-version = "1.16.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "102f35f7de7b06d8c61f1cff6592f5253e0dea431c74867aad5dfd70f44663fb"
-dependencies = [
- "zeroize",
-]
-
-[[package]]
-name = "rustls-webpki"
-version = "0.103.17"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e3a0760a887c14823fca5a1c970b01d47c328c696c0c64829d1df50e8f853fd5"
-dependencies = [
- "ring",
- "rustls-pki-types",
- "untrusted",
-]
-
-[[package]]
 name = "rustversion"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
-
-[[package]]
-name = "ruzstd"
-version = "0.7.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fad02996bfc73da3e301efe90b1837be9ed8f4a462b6ed410aa35d00381de89f"
-dependencies = [
- "twox-hash",
-]
 
 [[package]]
 name = "same-file"
@@ -1908,9 +1836,10 @@ dependencies = [
 
 [[package]]
 name = "settings"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "render",
+ "serde_json",
  "shelldata",
  "windows",
  "windows-core",
@@ -1919,14 +1848,15 @@ dependencies = [
 
 [[package]]
 name = "setup"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
+ "lzma-rust2",
  "windows",
 ]
 
 [[package]]
 name = "shell"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "bus",
  "desktop",
@@ -1947,7 +1877,7 @@ dependencies = [
 
 [[package]]
 name = "shelldata"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "windows",
  "windows-core",
@@ -2023,7 +1953,7 @@ dependencies = [
 
 [[package]]
 name = "start"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "bus",
  "fsindex",
@@ -2042,14 +1972,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
-name = "subtle"
-version = "2.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
-
-[[package]]
 name = "switcher"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "bus",
  "logfile",
@@ -2085,7 +2009,7 @@ dependencies = [
 
 [[package]]
 name = "taskbar"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "bus",
  "logfile",
@@ -2100,7 +2024,7 @@ dependencies = [
 
 [[package]]
 name = "taskbar-egui"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "eframe",
  "raw-window-handle",
@@ -2111,7 +2035,7 @@ dependencies = [
 
 [[package]]
 name = "taskbar-proto"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "render",
  "shelldata",
@@ -2121,7 +2045,7 @@ dependencies = [
 
 [[package]]
 name = "taskman"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "logfile",
  "render",
@@ -2227,16 +2151,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "db97caf9d906fbde555dd62fa95ddba9eecfd14cb388e4f491a66d74cd5fb79a"
 
 [[package]]
-name = "twox-hash"
-version = "1.6.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "97fee6b57c6a41524a810daee9286c02d7752c4253064d0b05472833a438f675"
-dependencies = [
- "cfg-if",
- "static_assertions",
-]
-
-[[package]]
 name = "unicode-general-category"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2261,47 +2175,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c6f5d3c3b1bf09027a88a6bc961fc00497d651009560b5463668dc81b0fa87a8"
 
 [[package]]
-name = "untrusted"
-version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
-
-[[package]]
-name = "ureq"
-version = "3.5.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3ac5cecf619ca81f66a96482db09687c9f7465af65f4300a8c30cca05bd5a59d"
-dependencies = [
- "base64",
- "flate2",
- "log",
- "percent-encoding",
- "rustls",
- "rustls-pki-types",
- "ureq-proto",
- "utf8-zero",
- "webpki-roots",
-]
-
-[[package]]
-name = "ureq-proto"
-version = "0.7.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "622dce33c252115466d83f63e9744a18f12b4406aae51a01c15ad8fcf1185eb3"
-dependencies = [
- "base64",
- "http",
- "httparse",
- "log",
-]
-
-[[package]]
-name = "utf8-zero"
-version = "0.8.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b8c0a043c9540bae7c578c88f91dda8bd82e59ae27c21baca69c8b191aaf5a6e"
-
-[[package]]
 name = "uuid"
 version = "1.29.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2316,11 +2189,11 @@ name = "uwp-host"
 version = "0.2.0"
 dependencies = [
  "bus",
+ "fetch",
  "libloading",
  "logfile",
  "object",
  "pdb",
- "ureq",
  "windows",
  "windows-core",
 ]
@@ -2360,7 +2233,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "viewer"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "logfile",
  "render",
@@ -2378,12 +2251,6 @@ dependencies = [
  "same-file",
  "winapi-util",
 ]
-
-[[package]]
-name = "wasi"
-version = "0.11.1+wasi-snapshot-preview1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ccf3ec651a847eb01de73ccad15eb7d99f80485de043efb2f370cd654f4ea44b"
 
 [[package]]
 name = "wasm-bindgen"
@@ -2458,15 +2325,6 @@ checksum = "5a6580f308b1fad9207618087a65c04e7a10bc77e02c8e84e9b00dd4b12fa0bb"
 dependencies = [
  "js-sys",
  "wasm-bindgen",
-]
-
-[[package]]
-name = "webpki-roots"
-version = "1.0.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7265c9301c16a8711c992c2d8da90ee77ef54b1ed51482d6dfeb00dc756b1297"
-dependencies = [
- "rustls-pki-types",
 ]
 
 [[package]]
@@ -2772,12 +2630,6 @@ dependencies = [
  "quote",
  "syn 2.0.119",
 ]
-
-[[package]]
-name = "zeroize"
-version = "1.9.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
 
 [[package]]
 name = "zlib-rs"

@@ -19,15 +19,15 @@ struct Sink {
 }
 
 impl Sink {
-    fn post(&self, msg: u32) {
+    fn post(&self, msg: u32, wp: usize) {
         // SAFETY: posts a value-only message to the bar from the audio thread.
-        let _ = unsafe { PostMessageW(Some(HWND(self.hwnd as _)), msg, WPARAM(0), LPARAM(0)) };
+        let _ = unsafe { PostMessageW(Some(HWND(self.hwnd as _)), msg, WPARAM(wp), LPARAM(0)) };
     }
 }
 
 impl IAudioEndpointVolumeCallback_Impl for Sink_Impl {
     fn OnNotify(&self, _: *mut AUDIO_VOLUME_NOTIFICATION_DATA) -> Result<()> {
-        self.post(self.volume_msg);
+        self.post(self.volume_msg, super::status::STATUS_AUDIO);
         Ok(())
     }
 }
@@ -35,7 +35,7 @@ impl IAudioEndpointVolumeCallback_Impl for Sink_Impl {
 impl IMMNotificationClient_Impl for Sink_Impl {
     fn OnDefaultDeviceChanged(&self, flow: EDataFlow, role: ERole, _: &PCWSTR) -> Result<()> {
         if flow == eRender && role == eConsole {
-            self.post(self.output_msg);
+            self.post(self.output_msg, 0);
         }
         Ok(())
     }

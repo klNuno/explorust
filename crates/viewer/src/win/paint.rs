@@ -34,17 +34,44 @@ fn rect(l: f32, t: f32, r: f32, b: f32) -> D2D_RECT_F {
     D2D_RECT_F { left: l, top: t, right: r, bottom: b }
 }
 
+pub struct Brushes {
+    light: bool,
+    black: ID2D1SolidColorBrush,
+    text: ID2D1SolidColorBrush,
+    dim: ID2D1SolidColorBrush,
+    hover: ID2D1SolidColorBrush,
+    press: ID2D1SolidColorBrush,
+    plate: ID2D1SolidColorBrush,
+}
+
+impl Brushes {
+    fn new(surface: &render::Surface, light: bool) -> windows_core::Result<Self> {
+        let p = theme::palette(light);
+        Ok(Self {
+            light,
+            black: surface.brush(render::rgba(0, 0, 0, 1.0))?,
+            text: surface.brush(p.text)?,
+            dim: surface.brush(p.dim)?,
+            hover: surface.brush(p.hover)?,
+            press: surface.brush(p.press)?,
+            plate: surface.brush(p.plate)?,
+        })
+    }
+}
+
 impl App {
     /// Buttons and their rectangles: the bar's buttons right-aligned, the arrows mid-height.
-    fn buttons(&self) -> Vec<(Button, char, D2D_RECT_F)> {
+    fn buttons(&self) -> ([(Button, char, D2D_RECT_F); 9], usize) {
         let k = self.k;
-        let (w, h) = (self.size.0 as f32, self.size.1 as f32);
-        let mut out = Vec::new();
+        let w = self.size.0 as f32;
+        let mut out = [(Button::ZoomIn, '\0', rect(0.0, 0.0, 0.0, 0.0)); 9];
+        let mut len = 0usize;
         if !self.fullscreen() {
             let (bw, top) = (40.0 * k, 6.0 * k);
             let mut x = w - 12.0 * k - bw * BAR.len() as f32;
             for (b, g) in BAR {
-                out.push((b, g, rect(x, top, x + bw, top + 36.0 * k)));
+                out[len] = (b, g, rect(x, top, x + bw, top + 36.0 * k));
+                len += 1;
                 x += bw;
             }
         }
@@ -52,27 +79,32 @@ impl App {
             let (bw, bh) = (40.0 * k, 64.0 * k);
             let a = self.area();
             let cy = a.1 + a.3 / 2.0;
-            out.push((Button::Prev, '\u{E76B}', rect(12.0 * k, cy - bh / 2.0, 12.0 * k + bw, cy + bh / 2.0)));
-            out.push((Button::Next, '\u{E76C}', rect(w - 12.0 * k - bw, cy - bh / 2.0, w - 12.0 * k, cy + bh / 2.0)));
+            out[len] = (Button::Prev, '\u{E76B}', rect(12.0 * k, cy - bh / 2.0, 12.0 * k + bw, cy + bh / 2.0));
+            out[len + 1] = (Button::Next, '\u{E76C}', rect(w - 12.0 * k - bw, cy - bh / 2.0, w - 12.0 * k, cy + bh / 2.0));
+            len += 2;
         }
-        let _ = h;
-        out
+        (out, len)
     }
 
     pub fn hit(&self, x: f32, y: f32) -> Option<Button> {
-        self.buttons().into_iter().find(|(_, _, r)| x >= r.left && x < r.right && y >= r.top && y < r.bottom).map(|(b, _, _)| b)
+        let (buttons, len) = self.buttons();
+        buttons[..len].iter().find(|(_, _, r)| x >= r.left && x < r.right && y >= r.top && y < r.bottom).map(|(b, _, _)| *b)
     }
 
     pub fn paint(&mut self) {
-        let p = theme::palette(self.light);
+        if self.brushes.as_ref().is_none_or(|b| b.light != self.light) {
+            self.brushes = Brushes::new(&self.surface, self.light).ok();
+        }
+        let Some(brushes) = self.brushes.as_ref() else { return };
+        let (buttons, button_len) = self.buttons();
+        let area = self.area();
+        let fullscreen = self.fullscreen();
         let s = &self.surface;
         let ctx = &s.ctx;
         s.begin();
         unsafe {
-            if self.fullscreen() {
-                if let Ok(b) = s.brush(render::rgba(0, 0, 0, 1.0)) {
-                    ctx.FillRectangle(&rect(0.0, 0.0, self.size.0 as f32, self.size.1 as f32), &b);
-                }
+            if fullscreen {
+                ctx.FillRectangle(&rect(0.0, 0.0, self.size.0 as f32, self.size.1 as f32), &brushes.black);
             }
             if let Some((bmp, _)) = self.frames.get(self.frame) {
                 let (w, h) = self.img;
@@ -93,8 +125,7 @@ impl App {
                     M32: cy - w / 2.0 * m12 - h / 2.0 * m22,
                 };
                 // The image stays under the command bar, as in Photos.
-                let a = self.area();
-                ctx.PushAxisAlignedClip(&rect(a.0, a.1, a.0 + a.2, a.1 + a.3), D2D1_ANTIALIAS_MODE_ALIASED);
+                ctx.PushAxisAlignedClip(&rect(area.0, area.1, area.0 + area.2, area.1 + area.3), D2D1_ANTIALIAS_MODE_ALIASED);
                 ctx.SetTransform(&m);
                 let mode = if scale < 1.0 { D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC } else if scale >= 3.0 { D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR } else { D2D1_INTERPOLATION_MODE_LINEAR };
                 ctx.DrawBitmap(bmp, Some(&rect(0.0, 0.0, w, h)), 1.0, mode, None, None);
@@ -102,40 +133,40 @@ impl App {
                 ctx.PopAxisAlignedClip();
             }
             let k = self.k;
-            let (Ok(text), Ok(dim), Ok(hover), Ok(press), Ok(plate)) =
-                (s.brush(p.text), s.brush(p.dim), s.brush(p.hover), s.brush(p.press), s.brush(p.plate))
-            else {
-                let _ = s.end();
-                return;
-            };
             if let Some(e) = &self.error {
-                let a = self.area();
-                render::text::draw(ctx, &self.text, &self.ui, e, a.0 + 24.0 * k, a.2 - 24.0 * k, a.1 + a.3 / 2.0, &dim, false);
+                render::text::draw(ctx, &self.text, &self.ui, e, area.0 + 24.0 * k, area.2 - 24.0 * k, area.1 + area.3 / 2.0, &brushes.dim, false);
             }
-            if !self.fullscreen() {
+            if !fullscreen {
                 let name = self.path.rsplit('\\').next().unwrap_or("");
-                let label = if self.list.len() > 1 { format!("{name}    {}/{}", self.at + 1, self.list.len()) } else { name.to_string() };
-                render::text::draw(ctx, &self.text, &self.ui, &label, 16.0 * k, self.size.0 as f32 - 380.0 * k, 29.0 * k, &text, false);
+                let owned;
+                let label = if self.list.len() > 1 {
+                    owned = format!("{name}    {}/{}", self.at + 1, self.list.len());
+                    owned.as_str()
+                } else {
+                    name
+                };
+                render::text::draw(ctx, &self.text, &self.ui, label, 16.0 * k, self.size.0 as f32 - 380.0 * k, 29.0 * k, &brushes.text, false);
                 if !self.frames.is_empty() {
                     let zx = self.size.0 as f32 - 12.0 * k - 40.0 * k * BAR.len() as f32 - 70.0 * k;
-                    render::text::draw(ctx, &self.text, &self.ui, &percent(self.view.scale), zx, zx + 64.0 * k, 29.0 * k, &dim, true);
+                    render::text::draw(ctx, &self.text, &self.ui, &percent(self.view.scale), zx, zx + 64.0 * k, 29.0 * k, &brushes.dim, true);
                 }
             }
-            for (b, g, r) in self.buttons() {
+            let mut glyph_buf = [0u8; 4];
+            for &(b, g, r) in &buttons[..button_len] {
                 let side = matches!(b, Button::Prev | Button::Next);
                 let rr = D2D1_ROUNDED_RECT { rect: r, radiusX: 4.0 * k, radiusY: 4.0 * k };
                 if side {
-                    ctx.FillRoundedRectangle(&rr, &plate);
+                    ctx.FillRoundedRectangle(&rr, &brushes.plate);
                 }
                 if self.pressed == Some(b) {
-                    ctx.FillRoundedRectangle(&rr, &press);
+                    ctx.FillRoundedRectangle(&rr, &brushes.press);
                 } else if self.hover == Some(b) {
-                    ctx.FillRoundedRectangle(&rr, &hover);
+                    ctx.FillRoundedRectangle(&rr, &brushes.hover);
                 }
-                let glyph = if b == Button::Full && self.fullscreen() { '\u{E73F}' } else { g };
-                let brush = if self.pressed == Some(b) { &dim } else { &text };
+                let glyph = if b == Button::Full && fullscreen { '\u{E73F}' } else { g };
+                let brush = if self.pressed == Some(b) { &brushes.dim } else { &brushes.text };
                 let mid = (r.top + r.bottom) / 2.0 + 6.0 * k;
-                render::text::draw(ctx, &self.text, &self.glyphs, &glyph.to_string(), r.left, r.right, mid, brush, false);
+                render::text::draw(ctx, &self.text, &self.glyphs, glyph.encode_utf8(&mut glyph_buf), r.left, r.right, mid, brush, false);
             }
         }
         let _ = s.end();

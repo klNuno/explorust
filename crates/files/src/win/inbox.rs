@@ -24,13 +24,17 @@ impl<T> Default for Inbox<T> {
 
 impl<T> Inbox<T> {
     pub fn send(&self, job: T) -> bool {
+        self.try_send(job).is_ok()
+    }
+
+    pub fn try_send(&self, job: T) -> Result<(), T> {
         let mut state = self.0.lock().unwrap();
         if state.closed {
-            return false;
+            return Err(job);
         }
         state.jobs.push_back(job);
         state.wake();
-        true
+        Ok(())
     }
 
     pub fn replace_pending(&self, job: T) {

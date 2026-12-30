@@ -8,12 +8,12 @@ use windows::Win32::Graphics::Gdi::{
     MonitorFromPoint, MonitorFromWindow,
 };
 use windows::Win32::UI::HiDpi::{
-    DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow,
-    SetThreadDpiAwarenessContext,
+    DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, GetDpiForWindow,
+    MDT_EFFECTIVE_DPI, SetThreadDpiAwarenessContext,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, FindWindowExW, FindWindowW, GetWindowRect, PostMessageW, SWP_NOACTIVATE, SWP_NOZORDER,
-    SetWindowPos, WINDOW_EX_STYLE, WM_APP, WS_POPUP,
+    FindWindowExW, FindWindowW, GetWindowRect, PostMessageW, SWP_NOACTIVATE, SWP_NOZORDER,
+    SetWindowPos, WM_APP,
 };
 use windows_core::w;
 
@@ -44,7 +44,9 @@ fn monitor_info(monitor: HMONITOR) -> Option<MONITORINFO> {
 
 fn bounds(info: MONITORINFO, scale: f32) -> L::Placement {
     let work = info.rcWork;
-    let bottom = L::start_bottom(work.bottom, info.rcMonitor.bottom, taskbar_height(info.rcMonitor));
+    // A visible bottom taskbar already shrinks `rcWork.bottom`; only auto-hide needs the bar rect.
+    let bar = (work.bottom >= info.rcMonitor.bottom).then(|| taskbar_height(info.rcMonitor)).flatten();
+    let bottom = L::start_bottom(work.bottom, info.rcMonitor.bottom, bar);
     let pins = with(|s| s.pinned().len()).unwrap_or(0);
     L::fit_work_area(work.left, work.top, work.right, bottom, scale, L::rows_for(pins))
 }
@@ -73,20 +75,13 @@ fn taskbar_height(monitor: RECT) -> Option<i32> {
     None
 }
 
-fn monitor_scale(rect: RECT, fallback: f32) -> f32 {
-    let x = rect.left + (rect.right - rect.left) / 2;
-    let y = rect.top + (rect.bottom - rect.top) / 2;
-    // The resident HWND can retain its old DPI after a display scale change. A new, invisible
-    // per-monitor-aware HWND takes the effective DPI of its monitor at creation.
-    // SAFETY: creates and destroys a private window on the Start thread.
-    unsafe {
-        let Ok(probe) = CreateWindowExW(
-            WINDOW_EX_STYLE(0), w!("STATIC"), w!(""), WS_POPUP, x, y, 1, 1,
-            None, None, None, None,
-        ) else { return fallback };
-        let scale = window_scale(probe, fallback);
-        let _ = DestroyWindow(probe);
-        scale
+fn monitor_scale(monitor: HMONITOR, fallback: f32) -> f32 {
+    let (mut dpi_x, mut dpi_y) = (0u32, 0u32);
+    // SAFETY: queries the effective DPI of `monitor` without creating a probe window.
+    if unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) }.is_ok() {
+        L::scale_for_dpi(dpi_x, fallback)
+    } else {
+        fallback
     }
 }
 
@@ -94,18 +89,24 @@ fn monitor_scale(rect: RECT, fallback: f32) -> f32 {
 pub(super) fn initial(hwnd: HWND, scale: f32) -> Option<L::Placement> {
     // SAFETY: reads work-area geometry for our own window.
     let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
-    Some(bounds(monitor_info(monitor)?, scale))
+    Some(bounds(monitor_info(monitor)?, monitor_scale(monitor, scale)))
 }
 
 /// Where to open: on `asked`, the monitor of the Start button that was clicked, else on the
 /// primary one, where Windows opens it from the keyboard whatever the pointer or the focus.
 pub(super) fn prepare_open(hwnd: HWND, asked: isize) -> Option<L::Placement> {
-    let asked = (asked != 0).then(|| monitor_info(HMONITOR(asked as _))).flatten();
-    // SAFETY: a plain query; the primary monitor holds the origin.
-    let primary = unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) };
-    let info = asked.or_else(|| monitor_info(primary))?;
+    let asked_mon = (asked != 0).then_some(HMONITOR(asked as _));
+    let asked_info = asked_mon.and_then(|m| monitor_info(m).map(|info| (m, info)));
+    let (monitor, info) = match asked_info {
+        Some(pair) => pair,
+        None => {
+            // SAFETY: a plain query; the primary monitor holds the origin.
+            let primary = unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) };
+            (primary, monitor_info(primary)?)
+        }
+    };
     let current_scale = with(|s| s.scale)?;
-    Some(bounds(info, monitor_scale(info.rcMonitor, window_scale(hwnd, current_scale))))
+    Some(bounds(info, monitor_scale(monitor, window_scale(hwnd, current_scale))))
 }
 
 pub(super) fn queue_rescale(hwnd: HWND) {
@@ -115,9 +116,10 @@ pub(super) fn queue_rescale(hwnd: HWND) {
 
 pub(super) fn rescale(hwnd: HWND) {
     // SAFETY: queries the monitor that now contains this window.
-    let Some(info) = monitor_info(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) }) else { return };
+    let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    let Some(info) = monitor_info(monitor) else { return };
     let Some(current_scale) = with(|s| s.shown.then_some(s.scale)).flatten() else { return };
-    let next = bounds(info, monitor_scale(info.rcMonitor, window_scale(hwnd, current_scale)));
+    let next = bounds(info, monitor_scale(monitor, window_scale(hwnd, current_scale)));
     let (x, y, w, h) = next.pixels;
     let mut current = RECT::default();
     // SAFETY: reads our window's screen coordinates.

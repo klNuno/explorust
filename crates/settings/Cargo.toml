@@ -13,6 +13,8 @@ path = "src/main.rs"
 
 [dependencies]
 render = { path = "../render" }
+# In the program already, through render: it reads the guard's answers.
+serde_json = "1.0"
 
 [target.'cfg(windows)'.dependencies]
 shelldata = { path = "../shelldata" }
@@ -21,6 +23,6 @@ windows-numerics = "0.3.1"
 windows = { workspace = true, features = [
   "Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Direct2D", "Win32_Graphics_Direct2D_Common",
   "Win32_Graphics_DirectWrite", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Graphics_Imaging", "Win32_System_Com",
-  "Win32_System_LibraryLoader", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging",
+  "Win32_System_LibraryLoader", "Win32_UI_Controls", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging",
   "Win32_Security", "Win32_System_Threading", "Win32_System_Registry", "Win32_Storage_Xps",
 ] }

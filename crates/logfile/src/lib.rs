@@ -55,12 +55,16 @@ fn append_at(path: &Path, text: &[u8], cap: u64, now: Instant) {
         return;
     }
     let lost = dropped::take(path);
-    let mut line = Vec::with_capacity(text.len() + 80);
-    if lost > 0 {
-        line.extend_from_slice(dropped::report(lost).as_bytes());
-    }
-    line.extend_from_slice(text);
-    if roll::write(path, &line, cap).is_err() {
+    let written = if lost == 0 {
+        roll::write(path, text, cap)
+    } else {
+        let report = dropped::report(lost);
+        let mut line = Vec::with_capacity(report.len() + text.len());
+        line.extend_from_slice(report.as_bytes());
+        line.extend_from_slice(text);
+        roll::write(path, &line, cap)
+    };
+    if written.is_err() {
         backoff::block(path, now);
         dropped::add(path, lost + 1);
     }

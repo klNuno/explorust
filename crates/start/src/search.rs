@@ -266,23 +266,60 @@ pub enum Row {
 /// How many items each group shows under the best match.
 pub const GROUP_MAX: usize = 5;
 
-/// The best match and the groups below it, as rows. The calculator wins when present; otherwise the
-/// best scored app or setting; files only when nothing else matches. Groups follow Windows' order.
-pub fn rows(calc: bool, apps: &[(usize, u32)], settings: &[(usize, u32)], folders: &[usize], files: &[usize]) -> Vec<Row> {
-    let mut best;
-    if calc {
-        best = Some(Hit { kind: Kind::Calc, index: 0, score: u32::MAX });
-    } else {
-        let a = apps.first().map(|&(i, s)| Hit { kind: Kind::App, index: i, score: s });
-        let st = settings.first().map(|&(i, s)| Hit { kind: Kind::Setting, index: i, score: s });
-        best = match (a, st) {
-            (Some(a), Some(s)) => Some(if s.score > a.score { s } else { a }),
-            (a, s) => a.or(s),
-        };
-        if best.is_none() {
-            best = folders.first().map(|&i| Hit { kind: Kind::Folder, index: i, score: 0 }).or(files.first().map(|&i| Hit { kind: Kind::File, index: i, score: 0 }));
-        }
+/// Score of a folder or file name for a query, on the same scale as `score`.
+/// Clean whole-name and prefix matches outrank fuzzy, substring and keyword matches of settings,
+/// while their exact, prefix and word-prefix matches still win. Noisy places
+/// (AppData, Windows) score 0 so they never displace an app or setting.
+pub fn file_score(name: &str, query: &str, noisy: bool) -> u32 {
+    if noisy {
+        return 0;
     }
+    let (n, q) = (fold(name), fold(query.trim()));
+    if q.is_empty() {
+        return 0;
+    }
+    let exact = n == q || n.strip_prefix(&q).is_some_and(|rest| rest.starts_with('.'));
+    let s = if exact {
+        800
+    } else if n.starts_with(&q) {
+        725
+    } else if n.split(is_sep).any(|w| w.starts_with(&q)) {
+        550
+    } else if n.contains(&q) {
+        400
+    } else {
+        return 0;
+    };
+    s * 4 + (60 - n.chars().count().min(60) as u32) / 4
+}
+
+/// The best match and the groups below it, as rows. The calculator wins when present; otherwise the
+/// highest-scoring app, setting, folder or file (ties follow Windows' kind order). Folders and files
+/// are left out when an app matches: they come from the index after it, and would take the row Enter
+/// is about to open.
+pub fn rows(
+    calc: bool,
+    apps: &[(usize, u32)],
+    settings: &[(usize, u32)],
+    folders: &[(usize, u32)],
+    files: &[(usize, u32)],
+) -> Vec<Row> {
+    let best = if calc {
+        Some(Hit { kind: Kind::Calc, index: 0, score: u32::MAX })
+    } else {
+        let pick = |kind: Kind, list: &[(usize, u32)]| {
+            list.iter()
+                .copied()
+                .reduce(|best, cand| if cand.1 > best.1 { cand } else { best })
+                .map(|(index, score)| Hit { kind, index, score })
+        };
+        let late = if apps.is_empty() { [pick(Kind::Folder, folders), pick(Kind::File, files)] } else { [None; 2] };
+        [pick(Kind::App, apps), pick(Kind::Setting, settings)]
+            .into_iter()
+            .chain(late)
+            .flatten()
+            .reduce(|best, cand| if cand.score > best.score { cand } else { best })
+    };
     let mut out = Vec::new();
     if let Some(b) = best {
         out.push(Row::BestHeader);
@@ -297,8 +334,8 @@ pub fn rows(calc: bool, apps: &[(usize, u32)], settings: &[(usize, u32)], folder
     };
     group(Kind::App, apps.iter().map(|&(i, s)| Hit { kind: Kind::App, index: i, score: s }).collect());
     group(Kind::Setting, settings.iter().map(|&(i, s)| Hit { kind: Kind::Setting, index: i, score: s }).collect());
-    group(Kind::Folder, folders.iter().map(|&i| Hit { kind: Kind::Folder, index: i, score: 0 }).collect());
-    group(Kind::File, files.iter().map(|&i| Hit { kind: Kind::File, index: i, score: 0 }).collect());
+    group(Kind::Folder, folders.iter().map(|&(i, s)| Hit { kind: Kind::Folder, index: i, score: s }).collect());
+    group(Kind::File, files.iter().map(|&(i, s)| Hit { kind: Kind::File, index: i, score: s }).collect());
     out
 }
 
@@ -474,7 +511,7 @@ mod tests {
 
     #[test]
     fn rows_put_best_first_and_group() {
-        let r = rows(false, &[(3, 4000), (1, 3000)], &[(7, 3500)], &[], &[2]);
+        let r = rows(false, &[(3, 4000), (1, 3000)], &[(7, 3500)], &[], &[(2, 0)]);
         assert_eq!(r[0], Row::BestHeader);
         assert_eq!(r[1], Row::Item(Hit { kind: Kind::App, index: 3, score: 4000 }));
         assert_eq!(r[2], Row::Header(Kind::App));
@@ -488,7 +525,7 @@ mod tests {
         assert_eq!(next_item(&r, Some(3), 1), Some(3));
         assert_eq!(next_item(&r, Some(3), -1), Some(1));
         assert_eq!(next_item(&r, None, 1), Some(1));
-        let r = rows(false, &[], &[], &[], &[4, 5]);
+        let r = rows(false, &[], &[], &[], &[(4, 0), (5, 0)]);
         assert_eq!(r[1], Row::Item(Hit { kind: Kind::File, index: 4, score: 0 }));
         assert_eq!(r.len(), 4);
     }
@@ -500,5 +537,132 @@ mod tests {
         let sql = index_sql("rep 'x", 20).unwrap();
         assert!(sql.contains("CONTAINS(System.ItemNameDisplay, '\"rep*\"') AND CONTAINS(System.ItemNameDisplay, '\"x*\"')"), "{sql}");
         assert!(index_sql("  ", 20).is_none());
+    }
+
+    #[test]
+    fn a_late_file_leaves_the_first_row_to_an_app() {
+        let apps = rank(&entries(&["Windows Terminal"]), |_| 0, "wt", 12);
+        let file = (0, file_score("wt.log", "wt", false));
+        assert!(file.1 > apps[0].1);
+        let r = rows(false, &apps, &[], &[file], &[file]);
+        assert_eq!(r[1], Row::Item(Hit { kind: Kind::App, index: 0, score: apps[0].1 }));
+        assert_eq!(r[3], Row::Item(Hit { kind: Kind::Folder, index: 0, score: file.1 }));
+    }
+
+    #[test]
+    fn whole_and_prefix_folder_beats_fuzzy_and_scattered_setting() {
+        let settings_entries = vec![
+            Entry::new("Links & buttons", &[]),
+            Entry::new("Time zone", &["lisbon".into()]),
+            Entry::new("Sublisbon options", &[]),
+            Entry::new("Display", &[]),
+        ];
+
+        // Typing "lisbon": folder "Lisbon" beats fuzzy, substring and keyword settings.
+        let lisbon_folder = (0, file_score("Lisbon", "lisbon", false));
+        let fuzzy_setting = rank(&settings_entries[..1], |_| 0, "lisbon", 12);
+        assert_eq!(fuzzy_setting.len(), 1);
+        let r = rows(false, &[], &fuzzy_setting, &[lisbon_folder], &[]);
+        assert_eq!(r[1], Row::Item(Hit { kind: Kind::Folder, index: 0, score: lisbon_folder.1 }));
+
+        let kw_and_sub = rank(&settings_entries[..3], |_| 0, "lisbon", 12);
+        assert_eq!(kw_and_sub.len(), 3);
+        let r = rows(false, &[], &kw_and_sub, &[lisbon_folder], &[]);
+        assert_eq!(r[1], Row::Item(Hit { kind: Kind::Folder, index: 0, score: lisbon_folder.1 }));
+
+        // Prefix match ("lisb") on folder "Lisbon" and exact stem file "Lisbon.pdf" also beat weak settings.
+        let prefix_folder = (0, file_score("Lisbon", "lisb", false));
+        let weak_prefix = rank(&settings_entries[..3], |_| 0, "lisb", 12);
+        let r = rows(false, &[], &weak_prefix, &[prefix_folder], &[]);
+        assert_eq!(r[1], Row::Item(Hit { kind: Kind::Folder, index: 0, score: prefix_folder.1 }));
+
+        let exact_file = (0, file_score("Lisbon.pdf", "lisbon", false));
+        let r = rows(false, &[], &kw_and_sub, &[], &[exact_file]);
+        assert_eq!(r[1], Row::Item(Hit { kind: Kind::File, index: 0, score: exact_file.1 }));
+
+        // Noisy places (AppData/Windows) never displace a setting.
+        let noisy_folder = (0, file_score("Lisbon", "lisbon", true));
+        assert_eq!(noisy_folder.1, 0);
+        let r = rows(false, &[], &fuzzy_setting, &[noisy_folder], &[]);
+        assert_eq!(r[1], Row::Item(Hit { kind: Kind::Setting, index: 0, score: fuzzy_setting[0].1 }));
+
+        // An exact or prefix setting still beats a folder with the same name.
+        let display_setting = rank(&settings_entries, |_| 0, "display", 12);
+        let display_folder = (0, file_score("Display", "display", false));
+        let r = rows(false, &[], &display_setting, &[display_folder], &[]);
+        assert_eq!(r[1], Row::Item(Hit { kind: Kind::Setting, index: 3, score: display_setting[0].1 }));
+
+        // Exact folder beats a newer prefix folder in the same list.
+        let prefix_trip = (0, file_score("Lisbon trip", "lisbon", false));
+        let exact_lisbon = (1, file_score("Lisbon", "lisbon", false));
+        let r = rows(false, &[], &fuzzy_setting, &[prefix_trip, exact_lisbon], &[]);
+        assert_eq!(r[1], Row::Item(Hit { kind: Kind::Folder, index: 1, score: exact_lisbon.1 }));
+
+        // Learned order for apps (use_bonus) still puts the previously chosen app first.
+        let app_entries = entries(&["Paint", "Paint 3D"]);
+        let apps = rank(&app_entries, |i| if i == 1 { use_bonus(5) } else { 0 }, "pa", 12);
+        let paint_folder = (0, file_score("Paint", "pa", false));
+        let r = rows(false, &apps, &[], &[paint_folder], &[]);
+        assert_eq!(r[1], Row::Item(Hit { kind: Kind::App, index: 1, score: apps[0].1 }));
+    }
+
+    #[test]
+    #[ignore = "release benchmark for Start per-keystroke ranking (300 apps, 200 settings, 24 files)"]
+    fn typing_rank_benchmark() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let prefixes = ["Windows", "Microsoft", "Visual", "Adobe", "System", "Media", "Network", "Power", "File", "Code"];
+        let nouns = ["Terminal", "Editor", "Player", "Manager", "Viewer", "Studio", "Settings", "Helper", "Monitor", "Notes"];
+        let apps: Vec<Entry> = (0..300)
+            .map(|i| Entry::new(&format!("{} {} {}", prefixes[i % 10], nouns[(i / 10) % 10], i), &[]))
+            .collect();
+        let settings: Vec<Entry> = (0..200)
+            .map(|i| {
+                Entry::new(
+                    &format!("{} {} options {}", prefixes[i % 10], nouns[(i / 10) % 10], i),
+                    &[format!("keyword{}", i % 30), format!("topic{}", i % 50)],
+                )
+            })
+            .collect();
+        let file_names: Vec<String> = (0..24)
+            .map(|i| if i == 0 { "Lisbon".to_string() } else { format!("Lisbon_report_{i}.pdf") })
+            .collect();
+        let queries = ["l", "li", "lis", "lisb", "lisbo", "lisbon", "term", "wt", "2+3*4"];
+
+        let mut samples_us = Vec::with_capacity(200);
+        for iter in 0..220 {
+            let t0 = Instant::now();
+            let mut total_rows = 0usize;
+            for q in queries {
+                let a = rank(&apps, |i| use_bonus((i % 5) as u32), black_box(q), 12);
+                let s = rank(&settings, |_| 0, black_box(q), 12);
+                let folders: Vec<(usize, u32)> = file_names[..4]
+                    .iter()
+                    .enumerate()
+                    .map(|(i, n)| (i, file_score(n, q, false)))
+                    .collect();
+                let files: Vec<(usize, u32)> = file_names[4..]
+                    .iter()
+                    .enumerate()
+                    .map(|(i, n)| (i + 4, file_score(n, q, false)))
+                    .collect();
+                let r = rows(calc(q).is_some(), &a, &s, &folders, &files);
+                total_rows += r.len();
+            }
+            black_box(total_rows);
+            let per_key_us = t0.elapsed().as_secs_f64() * 1e6 / queries.len() as f64;
+            if iter >= 20 {
+                samples_us.push(per_key_us);
+            }
+        }
+        samples_us.sort_by(|a, b| a.total_cmp(b));
+        let p50 = (samples_us[99] + samples_us[100]) / 2.0;
+        let p95 = samples_us[189];
+        eprintln!(
+            "start_rank_per_key p50_us={p50:.1} p95_us={p95:.1} min_us={:.1} max_us={:.1}",
+            samples_us[0],
+            samples_us[199]
+        );
     }
 }

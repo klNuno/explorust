@@ -97,22 +97,23 @@ impl Start {
                 }
             }
         }
-        let resolved = |c| self.paint.surface.resolved_brush(c).ok();
-        if let (false, Some(brush)) = (bands.is_empty(), resolved(fill)) {
+        if !bands.is_empty() {
+            let brush = self.paint.raw_color(fill);
             for band in &bands {
                 // SAFETY: within BeginDraw.
-                unsafe { ctx.FillRectangle(band, &brush) };
+                unsafe { ctx.FillRectangle(band, brush) };
             }
         }
         let origin = Vector2 { X: left, Y: BASELINE - lines[0].baseline };
         // SAFETY: lifetime of layout and brush cover this draw.
         unsafe { ctx.DrawTextLayout(origin, &layout, self.paint.color(TEXT), D2D1_DRAW_TEXT_OPTIONS_NONE) };
-        if let (false, Some(brush)) = (bands.is_empty(), resolved(selected)) {
+        if !bands.is_empty() {
+            let brush = self.paint.raw_color(selected);
             for band in &bands {
                 // SAFETY: the selected glyphs again, clipped to their band, in the selected text colour.
                 unsafe {
                     ctx.PushAxisAlignedClip(band, D2D1_ANTIALIAS_MODE_ALIASED);
-                    ctx.DrawTextLayout(origin, &layout, &brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
+                    ctx.DrawTextLayout(origin, &layout, brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
                     ctx.PopAxisAlignedClip();
                 }
             }

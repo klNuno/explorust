@@ -4,7 +4,7 @@
 use super::Arena;
 use std::{io, path::Path};
 
-const GROUP: usize = 64;
+pub(super) const GROUP: usize = 64;
 const SPLIT: u32 = 1 << 16;
 const UNSET: u32 = u32::MAX;
 
@@ -25,8 +25,24 @@ pub(super) struct HalvesRef<'a, const MISSING: bool> {
 
 impl<const MISSING: bool> HalvesRef<'_, MISSING> {
     #[inline]
-    pub fn at(self, i: usize) -> usize {
-        let head = self.heads[i / GROUP];
+    pub fn head(self, group: usize) -> u32 {
+        self.heads[group]
+    }
+
+    /// Upper bound on any stored value in a group that shares one high word, or `None` if split.
+    #[inline]
+    pub fn group_max_raw(head: u32) -> Option<u32> {
+        if head == UNSET {
+            Some(1)
+        } else if head < SPLIT {
+            Some((head << 16) | 0xffff)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub fn at_in_group(self, i: usize, head: u32) -> u32 {
         let low = self.lows[i];
         let high = if head == UNSET || (MISSING && head < SPLIT && low <= 1) {
             0
@@ -35,7 +51,12 @@ impl<const MISSING: bool> HalvesRef<'_, MISSING> {
         } else {
             u32::from(self.highs[(head - SPLIT) as usize][i % GROUP])
         };
-        ((high << 16) | u32::from(low)) as usize
+        (high << 16) | u32::from(low)
+    }
+
+    #[inline]
+    pub fn at(self, i: usize) -> usize {
+        self.at_in_group(i, self.heads[i / GROUP]) as usize
     }
 }
 

@@ -494,7 +494,7 @@ fn apply(effect: Effect) {
             }
             with(|p| {
                 recents::push(&mut p.model.recents, &text);
-                let _ = std::fs::write(recents_file(), p.model.recents.join("\n"));
+                p.jobs.send(Job::SaveRecents(recents_file(), p.model.recents.join("\n")));
             });
         }
         Effect::Delete(id) => {

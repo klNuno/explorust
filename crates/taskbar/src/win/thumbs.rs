@@ -11,7 +11,10 @@ use render::text::{Align, Text};
 use render::{Surface, rgba};
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
-use windows::Win32::Graphics::Direct2D::{D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_ROUNDED_RECT, ID2D1Bitmap1};
+use windows::Win32::Graphics::Direct2D::{
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_ROUNDED_RECT, ID2D1Bitmap1,
+    ID2D1SolidColorBrush,
+};
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
     IDWriteTextFormat,
@@ -35,6 +38,8 @@ pub struct ThumbFlyout {
     pub presses: Presses,
     wheel: Wheel,
     surface: Surface,
+    brush: ID2D1SolidColorBrush,
+    tint_abgr: u32,
     text: Text,
     title_fmt: IDWriteTextFormat,
     glyph_fmt: IDWriteTextFormat,
@@ -120,6 +125,68 @@ impl ThumbFlyout {
     pub fn open(slot: usize, wins: Vec<HWND>, bars: Vec<Option<ThumbBar>>, icon: Option<shelldata::Image>, anchor_x: i32, bar_top: i32, scale: f32, theme: &Theme) -> Result<ThumbFlyout> {
         // SAFETY: window creation, DWM thumbnails and drawing on this thread's own windows.
         unsafe {
+            let text = Text::new()?;
+            let title_fmt = text.format("Segoe UI Variable Text", 12.0, DWRITE_FONT_WEIGHT_NORMAL, Align::Leading)?;
+            let _ = title_fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            let trim = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 };
+            let _ = title_fmt.SetTrimming(&trim, None);
+            let glyph_fmt = text.format("Segoe Fluent Icons", 10.0, DWRITE_FONT_WEIGHT_NORMAL, Align::Center)?;
+            let inst = GetModuleHandleW(None)?;
+            let ex = WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP | WS_EX_NOACTIVATE;
+            let hwnd = CreateWindowExW(ex, super::popup::CLASS, w!(""), WS_POPUP, 0, 0, 1, 1, None, None, Some(inst.into()), None)?;
+            super::peek::keep(hwnd);
+            render::backdrop::apply(hwnd, render::backdrop::Backdrop::Acrylic { tint_abgr: theme.tint_abgr });
+            let round = DWMWCP_ROUND.0;
+            let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &round as *const _ as _, 4);
+            let surface = Surface::with_buffers(hwnd, 1, 1, 3).inspect_err(|_| {
+                let _ = DestroyWindow(hwnd);
+            })?;
+            let brush = surface.brush(rgba(255, 255, 255, 1.0)).inspect_err(|_| {
+                let _ = DestroyWindow(hwnd);
+            })?;
+            let mut f = ThumbFlyout {
+                hwnd,
+                slot,
+                wins: Vec::new(),
+                hover: None,
+                presses: Presses::default(),
+                wheel: Wheel::default(),
+                surface,
+                brush,
+                tint_abgr: theme.tint_abgr,
+                text,
+                title_fmt,
+                glyph_fmt,
+                titles: Vec::new(),
+                icon: None,
+                thumbs: Vec::new(),
+                layout: T::layout_with(&[], &[], (T::CARD_MIN_W, T::TITLE_H + 2.0 * T::GAP)),
+                scale,
+                peeking: false,
+                bars: Vec::new(),
+                button_hover: None,
+                button_press: None,
+                tip: None,
+                monitor: RECT::default(),
+            };
+            f.reopen(slot, wins, bars, icon, anchor_x, bar_top, scale, theme)?;
+            Ok(f)
+        }
+    }
+
+    /// Reconfigures an existing hidden or open flyout window in place, avoiding HWND, D2D, and swap-chain churn.
+    #[allow(clippy::too_many_arguments)]
+    pub fn reopen(&mut self, slot: usize, wins: Vec<HWND>, bars: Vec<Option<ThumbBar>>, icon: Option<shelldata::Image>, anchor_x: i32, bar_top: i32, scale: f32, theme: &Theme) -> Result<()> {
+        self.end_peek();
+        unregister(&mut self.thumbs);
+        self.tip = None;
+        self.hover = None;
+        self.button_hover = None;
+        self.button_press = None;
+        self.presses.cancel();
+        self.wheel = Wheel::default();
+        // SAFETY: window positioning, DWM thumbnails and drawing on this thread's own window.
+        unsafe {
             let monitor = MonitorFromPoint(POINT { x: anchor_x, y: bar_top }, MONITOR_DEFAULTTONEAREST);
             let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
             GetMonitorInfoW(monitor, &mut info).ok()?;
@@ -132,55 +199,72 @@ impl ThumbFlyout {
             if available.0 < T::CARD_MIN_W || available.1 < T::TITLE_H + 2.0 * T::GAP {
                 return Err(windows_core::Error::from_hresult(windows::Win32::Foundation::E_INVALIDARG));
             }
-            let text = Text::new()?;
-            let title_fmt = text.format("Segoe UI Variable Text", 12.0, DWRITE_FONT_WEIGHT_NORMAL, Align::Leading)?;
-            let _ = title_fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-            let trim = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 };
-            let _ = title_fmt.SetTrimming(&trim, None);
-            let glyph_fmt = text.format("Segoe Fluent Icons", 10.0, DWRITE_FONT_WEIGHT_NORMAL, Align::Center)?;
-            let inst = GetModuleHandleW(None)?;
-            let ex = WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP | WS_EX_NOACTIVATE;
-            let hwnd = CreateWindowExW(ex, super::popup::CLASS, w!(""), WS_POPUP, 0, 0, 1, 1, None, None, Some(inst.into()), None)?;
-            super::peek::keep(hwnd);
-            let mut thumbs = Vec::new();
-            let mut sizes = Vec::new();
+            let mut sizes = Vec::with_capacity(wins.len());
+            self.thumbs.reserve(wins.len());
             for h in &wins {
-                let (id, sz) = match DwmRegisterThumbnail(hwnd, *h) {
+                let (id, sz) = match DwmRegisterThumbnail(self.hwnd, *h) {
                     Ok(id) => (id, DwmQueryThumbnailSourceSize(id).unwrap_or_default()),
                     Err(_) => (0, Default::default()),
                 };
-                thumbs.push(id);
+                self.thumbs.push(id);
                 sizes.push((sz.cx as f32, sz.cy as f32));
             }
             let counts: Vec<usize> = bars.iter().map(|b| shown_count(b.as_ref())).collect();
             let layout = T::layout_with(&sizes, &counts, available);
             if layout.cards.iter().all(|c| c.thumb.is_none()) {
-                unregister(&mut thumbs);
+                unregister(&mut self.thumbs);
             }
-            let (w, h) = ((layout.w * scale).round() as i32, (layout.h * scale).round() as i32);
+            let (w, h) = ((layout.w * scale).round().max(1.0) as i32, (layout.h * scale).round().max(1.0) as i32);
             let x = T::place_x(anchor_x as f32, w as f32, left as f32, right as f32) as i32;
             let y = bottom - h;
-            let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE);
-            render::backdrop::apply(hwnd, render::backdrop::Backdrop::Acrylic { tint_abgr: theme.tint_abgr });
-            let round = DWMWCP_ROUND.0;
-            let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &round as *const _ as _, 4);
-            let surface = Surface::new(hwnd, w as u32, h as u32).inspect_err(|_| {
-                unregister(&mut thumbs);
-                let _ = DestroyWindow(hwnd);
+            if self.tint_abgr != theme.tint_abgr {
+                render::backdrop::apply(self.hwnd, render::backdrop::Backdrop::Acrylic { tint_abgr: theme.tint_abgr });
+                self.tint_abgr = theme.tint_abgr;
+            }
+            let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE);
+            self.surface.resize(w as u32, h as u32).inspect_err(|_| {
+                unregister(&mut self.thumbs);
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
             })?;
-            let icon = icon.and_then(|i| surface.bitmap(i.width, i.height, &i.to_premultiplied_bgra()).ok());
-            let titles = wins.iter().map(|h| title_of(*h)).collect();
-            let mut f = ThumbFlyout {
-                hwnd, slot, wins, hover: None, presses: Presses::default(), wheel: Wheel::default(), surface, text, title_fmt,
-                glyph_fmt, titles, icon, thumbs, layout, scale, peeking: false, bars: Vec::new(), button_hover: None,
-                button_press: None, tip: None, monitor: info.rcMonitor,
-            };
-            f.bars = bars.iter().map(|b| f.bar_buttons(b.as_ref())).collect();
-            f.place_thumbs();
-            f.draw(theme);
-            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            Ok(f)
+            self.slot = slot;
+            self.scale = scale;
+            self.monitor = info.rcMonitor;
+            self.layout = layout;
+            self.icon = icon.and_then(|i| self.surface.bitmap(i.width, i.height, &i.to_premultiplied_bgra()).ok());
+            self.titles = wins.iter().map(|h| title_of(*h)).collect();
+            self.wins = wins;
+            self.bars = bars.iter().map(|b| self.bar_buttons(b.as_ref())).collect();
+            self.place_thumbs();
+            self.draw(theme);
+            let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+            Ok(())
         }
+    }
+
+    /// Hides the flyout, releases DWM thumbnails and bitmaps, and shrinks the swap chain to 1x1 while keeping the HWND warm.
+    pub fn park(&mut self) {
+        self.end_peek();
+        unregister(&mut self.thumbs);
+        self.tip = None;
+        self.hover = None;
+        self.button_hover = None;
+        self.button_press = None;
+        self.presses.cancel();
+        self.icon = None;
+        self.bars.clear();
+        self.wins.clear();
+        self.titles.clear();
+        // SAFETY: hides our own popup window before shrinking its swap chain.
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_HIDE);
+        }
+        let _ = self.surface.resize(1, 1);
+    }
+
+    fn set_brush(&self, (r, g, b, a): (u8, u8, u8, f32)) -> &ID2D1SolidColorBrush {
+        // SAFETY: updates the color of this thread's own solid brush.
+        unsafe { self.brush.SetColor(&self.surface.ink(rgba(r, g, b, a))) };
+        &self.brush
     }
 
     fn bar_buttons(&self, bar: Option<&ThumbBar>) -> Vec<BarButton> {
@@ -357,16 +441,13 @@ impl ThumbFlyout {
         unsafe {
             let ctx = &s.ctx;
             ctx.SetTransform(&Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: 0.0, M32: 0.0 });
-            let ink = s.brush(rgba(fg.0, fg.1, fg.2, fg.3));
             for (row, c) in self.layout.cards.iter().enumerate() {
                 let i = self.layout.first + row;
                 let hovered = self.hover.map(|h| h.0) == Some(i);
                 if hovered {
-                    if let Ok(b) = s.brush(rgba(card_hover.0, card_hover.1, card_hover.2, card_hover.3)) {
-                        let r = c.card;
-                        let rr = D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: r.x, top: r.y, right: r.x + r.w, bottom: r.y + r.h }, radiusX: T::RADIUS, radiusY: T::RADIUS };
-                        ctx.FillRoundedRectangle(&rr, &b);
-                    }
+                    let r = c.card;
+                    let rr = D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: r.x, top: r.y, right: r.x + r.w, bottom: r.y + r.h }, radiusX: T::RADIUS, radiusY: T::RADIUS };
+                    ctx.FillRoundedRectangle(&rr, self.set_brush(card_hover));
                 }
                 let t = c.title;
                 let mut text_x = t.x + T::PAD;
@@ -377,11 +458,11 @@ impl ThumbFlyout {
                     text_x += T::ICON + 8.0;
                 }
                 let text_right = if hovered { c.close.x - 2.0 } else { t.x + t.w - T::PAD };
-                if let (Ok(b), Some(title)) = (&ink, self.titles.get(i)) {
+                if let Some(title) = self.titles.get(i) {
                     let wt: Vec<u16> = title.encode_utf16().collect();
                     if let Ok(l) = self.text.factory.CreateTextLayout(&wt, &self.title_fmt, (text_right - text_x).max(1.0), t.h) {
                         let top = t.y + (t.h - 16.0) / 2.0;
-                        ctx.DrawTextLayout(Vector2 { X: text_x, Y: top }, &l, b, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                        ctx.DrawTextLayout(Vector2 { X: text_x, Y: top }, &l, self.set_brush(fg), D2D1_DRAW_TEXT_OPTIONS_CLIP);
                     }
                 }
                 if let Some(bar) = self.bars.get(i) {
@@ -390,10 +471,8 @@ impl ThumbFlyout {
                         let pressed = lit && self.button_press.is_some_and(|p| p.at == (i, b) && p.id == bb.button.id);
                         if lit {
                             let a = if pressed { card_hover.3 * 0.6 } else { card_hover.3 * 2.0 };
-                            if let Ok(br) = s.brush(rgba(card_hover.0, card_hover.1, card_hover.2, a)) {
-                                let rr = D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: r.x, top: r.y, right: r.x + r.w, bottom: r.y + r.h }, radiusX: T::RADIUS, radiusY: T::RADIUS };
-                                ctx.FillRoundedRectangle(&rr, &br);
-                            }
+                            let rr = D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: r.x, top: r.y, right: r.x + r.w, bottom: r.y + r.h }, radiusX: T::RADIUS, radiusY: T::RADIUS };
+                            ctx.FillRoundedRectangle(&rr, self.set_brush((card_hover.0, card_hover.1, card_hover.2, a)));
                         }
                         if let Some(bmp) = &bb.image {
                             let (x, y) = (r.x + (r.w - TB::ICON) / 2.0, r.y + (r.h - TB::ICON) / 2.0);
@@ -407,10 +486,8 @@ impl ThumbFlyout {
                     let cr = c.close;
                     let on_close = self.hover == Some((i, true));
                     if on_close {
-                        if let Ok(b) = s.brush(rgba(close_hover.0, close_hover.1, close_hover.2, close_hover.3)) {
-                            let rr = D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: cr.x, top: cr.y, right: cr.x + cr.w, bottom: cr.y + cr.h }, radiusX: T::RADIUS, radiusY: T::RADIUS };
-                            ctx.FillRoundedRectangle(&rr, &b);
-                        }
+                        let rr = D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: cr.x, top: cr.y, right: cr.x + cr.w, bottom: cr.y + cr.h }, radiusX: T::RADIUS, radiusY: T::RADIUS };
+                        ctx.FillRoundedRectangle(&rr, self.set_brush(close_hover));
                     }
                     self.draw_glyph(cr, 0xE8BB, if on_close { (255, 255, 255, 1.0) } else { fg });
                 }
@@ -425,13 +502,13 @@ impl ThumbFlyout {
         let _ = s.end();
     }
 
-    fn draw_glyph(&self, rect: R, glyph: u16, (r, g, b, a): (u8, u8, u8, f32)) {
-        let Ok(brush) = self.surface.brush(rgba(r, g, b, a)) else { return };
+    fn draw_glyph(&self, rect: R, glyph: u16, color: (u8, u8, u8, f32)) {
+        let brush = self.set_brush(color);
         // SAFETY: the caller draws into this surface between BeginDraw and EndDraw.
         unsafe {
             if let Ok(l) = self.text.factory.CreateTextLayout(&[glyph], &self.glyph_fmt, rect.w, rect.h) {
                 self.surface.ctx.DrawTextLayout(
-                    Vector2 { X: rect.x, Y: rect.y + (rect.h - 13.0) / 2.0 }, &l, &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    Vector2 { X: rect.x, Y: rect.y + (rect.h - 13.0) / 2.0 }, &l, brush, D2D1_DRAW_TEXT_OPTIONS_CLIP,
                 );
             }
         }

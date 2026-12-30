@@ -14,6 +14,7 @@
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
+use std::time::{Duration, Instant};
 use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, WPARAM},
@@ -72,23 +73,29 @@ const WINDOW_MESSAGE_SERVICE: GUID = GUID::from_u128(0xfc62ce95_8396_401a_b74f_8
 /// twinui's private `IObjectWithWindow` (SetWindow at slot 3, GetWindow at slot 4).
 const OBJECT_WITH_WINDOW: GUID = GUID::from_u128(0xb482cd93_28d0_4f19_b018_d0bd02102dcc);
 
-/// Registers the window message service's window once it exists. `tick` is called from the host
-/// timer until it succeeds or gives up.
+/// How long the controller has to publish the service.
+const LIMIT: Duration = Duration::from_secs(10);
+
+/// Registers the window message service's window once it exists. `tick` is called on each pass of
+/// the host loop until it succeeds or gives up.
 pub(crate) struct ShellHookBridge {
-    window: Option<usize>,
+    /// When it gives up; `None` once it is done.
+    until: Option<Instant>,
     tries: u32,
 }
 
 impl ShellHookBridge {
     pub(crate) fn new() -> Self {
-        Self { window: None, tries: 0 }
+        Self { until: Some(Instant::now() + LIMIT), tries: 0 }
+    }
+
+    pub(crate) fn active(&self) -> bool {
+        self.until.is_some()
     }
 
     pub(crate) fn tick(&mut self) {
-        // 40 tries at the host's 250 ms timer: 10 s for the controller to publish the service.
-        if self.window.is_some() || self.tries >= 40 {
-            return;
-        }
+        let Some(until) = self.until else { return };
+        let last = Instant::now() >= until;
         self.tries += 1;
         match message_window() {
             Ok(hwnd) => {
@@ -102,16 +109,19 @@ impl ShellHookBridge {
                     self.tries
                 );
                 if ok {
-                    self.window = Some(hwnd);
+                    self.until = None;
                     bus::shell_hook_sink::set(hwnd as isize);
                     watch(HWND(hwnd as *mut c_void));
                 }
             }
             Err(error) => {
-                if self.tries == 1 || self.tries == 40 {
+                if self.tries == 1 || last {
                     hlog!("phase=shell-hook try={} error={error}", self.tries);
                 }
             }
+        }
+        if last {
+            self.until = None;
         }
     }
 }

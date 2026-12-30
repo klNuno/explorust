@@ -226,7 +226,12 @@ fn snap_to(h: HWND, zone: Zone, work: RECT) -> String {
     let (l, t, r, b) = S::zone_px(zone, (work.left, work.top, work.right, work.bottom));
     // SAFETY: window placement calls on another process's top-level window.
     unsafe {
+        // The calls below wait for the window: one that hangs stays where it is.
+        if IsHungAppWindow(h).as_bool() {
+            return "not responding, left in place".into();
+        }
         if IsZoomed(h).as_bool() || IsIconic(h).as_bool() {
+            // Restored before its rect is read: a queued restore would undo the placement.
             let _ = ShowWindow(h, SW_RESTORE);
         }
         let mut win = RECT::default();
@@ -249,12 +254,17 @@ fn apply(layout: usize, zone: usize) {
     let Some((target, rect, work)) = with(|s| (s.target, s.layouts[layout][zone], s.work)) else { return };
     hide(false);
     let t = Instant::now();
-    let how = snap_to(target, rect, work);
-    let fg = activate::activate(target);
-    log::line(&format!(
-        "snap: {:?} to layout {} zone {} ({rect:?}): {how} in {:.1} ms, focus via {fg}",
-        wl::title(target), layout + 1, zone + 1, t.elapsed().as_secs_f32() * 1000.0
-    ));
+    let raw = target.0 as isize;
+    // Placing a window waits for its program: one that just froze must not hold Alt+Tab.
+    let _ = std::thread::Builder::new().name("switcher-snap".into()).spawn(move || {
+        let target = HWND(raw as _);
+        let how = snap_to(target, rect, work);
+        let fg = activate::activate(target);
+        log::line(&format!(
+            "snap: {:?} to layout {} zone {} ({rect:?}): {how} in {:.1} ms, focus via {fg}",
+            wl::title(target), layout + 1, zone + 1, t.elapsed().as_secs_f32() * 1000.0
+        ));
+    });
 }
 
 fn keyboard(key: VIRTUAL_KEY, repeated: bool) -> bool {

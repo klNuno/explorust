@@ -28,11 +28,14 @@ use windows_core::{HSTRING, w};
 
 const CLASS: windows_core::PCWSTR = w!("explorust.Viewer");
 const WM_DECODED: u32 = WM_APP + 1;
+const WM_FOLDER: u32 = WM_APP + 2;
 const TIMER_ANIM: usize = 1;
 pub const BAR_H: f32 = 48.0;
 
 /// A full decode handed from the worker thread to the UI thread.
 type Slot = Arc<Mutex<Option<(u64, Decoded)>>>;
+/// Folder image list handed from the background STA enumerator to the UI thread.
+type FolderSlot = Arc<Mutex<Option<(String, Vec<String>)>>>;
 /// Scaled decodes of the neighbours, made after the current image is complete.
 type Cache = Arc<Mutex<Vec<(String, Decoded)>>>;
 
@@ -53,6 +56,7 @@ fn worker(f: impl FnOnce(&IWICImagingFactory) + Send + 'static) {
 pub struct App {
     pub hwnd: HWND,
     pub surface: render::Surface,
+    pub brushes: Option<paint::Brushes>,
     pub text: render::text::Text,
     pub ui: windows::Win32::Graphics::DirectWrite::IDWriteTextFormat,
     pub glyphs: windows::Win32::Graphics::DirectWrite::IDWriteTextFormat,
@@ -61,6 +65,10 @@ pub struct App {
     pub path: String,
     list: Vec<String>,
     at: usize,
+    /// The folder list arrived.
+    listed: bool,
+    /// Delete was asked before the folder list, which tells the image to show next.
+    delete_asked: bool,
     /// Full image size and the frames (one, or a composed animation) as D2D bitmaps.
     pub img: (f32, f32),
     pub frames: Vec<(ID2D1Bitmap1, u32)>,
@@ -73,12 +81,14 @@ pub struct App {
     drag: Option<(i32, i32, f32, f32)>,
     epoch: u64,
     slot: Slot,
+    folder_slot: FolderSlot,
     pinch: f64,
     first_frame: bool,
     /// The first decode, started at process start while the window and the device are made.
     early: Option<std::sync::mpsc::Receiver<windows_core::Result<Decoded>>>,
     cache: Cache,
     pending_full: bool,
+    tracking: bool,
     pub size: (u32, u32),
     pub k: f32,
 }
@@ -219,7 +229,7 @@ fn window(path: Option<String>, dev: std::sync::mpsc::Receiver<windows_core::Res
             Err(_) => return 1,
         };
         log::mark("device");
-        let surface = match render::Surface::on(&dev, hwnd, size.0, size.1, 2) {
+        let surface = match render::Surface::on(&dev, hwnd, size.0, size.1, 3) {
             Ok(s) => s,
             Err(e) => {
                 log::line(&format!("surface failed: {e:?}"));
@@ -238,6 +248,7 @@ fn window(path: Option<String>, dev: std::sync::mpsc::Receiver<windows_core::Res
         let app = App {
             hwnd,
             surface,
+            brushes: None,
             text,
             ui,
             glyphs,
@@ -246,6 +257,8 @@ fn window(path: Option<String>, dev: std::sync::mpsc::Receiver<windows_core::Res
             path: path.clone().unwrap_or_default(),
             list: Vec::new(),
             at: 0,
+            listed: false,
+            delete_asked: false,
             img: (0.0, 0.0),
             frames: Vec::new(),
             frame: 0,
@@ -257,11 +270,13 @@ fn window(path: Option<String>, dev: std::sync::mpsc::Receiver<windows_core::Res
             drag: None,
             epoch: 0,
             slot: Arc::new(Mutex::new(None)),
+            folder_slot: Arc::new(Mutex::new(None)),
             pinch: 0.0,
             first_frame: true,
             early,
             cache: Arc::new(Mutex::new(Vec::new())),
             pending_full: false,
+            tracking: false,
             size,
             k,
         };
@@ -279,12 +294,20 @@ fn window(path: Option<String>, dev: std::sync::mpsc::Receiver<windows_core::Res
         with(|a| {
             let dir = a.path.rsplit_once('\\').map(|(d, _)| d.to_string()).unwrap_or_default();
             if !dir.is_empty() {
-                a.list = folder::images(a.hwnd, &dir);
-                a.at = a.list.iter().position(|p| p.eq_ignore_ascii_case(&a.path)).unwrap_or(0);
-                log::line(&format!("folder {dir}: {} images, at {}, {:.1} ms since start", a.list.len(), a.at, log::since_start()));
-            }
-            if !a.pending_full {
-                a.prefetch();
+                let slot = a.folder_slot.clone();
+                let target = a.hwnd.0 as usize;
+                let started = std::thread::Builder::new().name("viewer-folder".into()).spawn(move || {
+                    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+                    let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+                    // Pass a null HWND from the background STA so shell enumeration never attempts cross-thread UI.
+                    let list = folder::images(HWND::default(), &dir);
+                    if com {
+                        CoUninitialize();
+                    }
+                    *slot.lock().unwrap() = Some((dir, list));
+                    let _ = PostMessageW(Some(HWND(target as _)), WM_FOLDER, WPARAM(0), LPARAM(0));
+                });
+                a.listed = started.is_err();
             }
         });
         let mut msg = MSG::default();
@@ -497,7 +520,50 @@ impl App {
         self.paint();
     }
 
+    /// Takes the full image its thread left, if it is there and still the one on screen.
+    fn take_decoded(&mut self) {
+        let got = self.slot.lock().unwrap().take();
+        let Some((_, decoded)) = got.filter(|(epoch, _)| *epoch == self.epoch) else { return };
+        let view = self.view;
+        self.take(decoded);
+        if !view.fit {
+            self.view = view;
+        }
+        self.paint();
+        self.pending_full = false;
+        self.prefetch();
+    }
+
+    /// What came while a dialog was open: its loop dispatches WM_DECODED and WM_FOLDER while this App
+    /// is borrowed, and they are dropped.
+    fn after_dialog(&mut self) {
+        self.take_decoded();
+        self.take_folder();
+    }
+
+    /// Takes the folder list its thread left, if it is there.
+    fn take_folder(&mut self) {
+        let Some((dir, list)) = self.folder_slot.lock().unwrap().take() else { return };
+        self.list = list;
+        self.listed = true;
+        self.at = self.list.iter().position(|p| p.eq_ignore_ascii_case(&self.path)).unwrap_or(0);
+        log::line(&format!("folder {dir}: {} images, at {}, {:.1} ms since start", self.list.len(), self.at, log::since_start()));
+        if self.list.len() > 1 {
+            self.paint();
+        }
+        if !self.pending_full {
+            self.prefetch();
+        }
+        if std::mem::take(&mut self.delete_asked) {
+            self.delete();
+        }
+    }
+
     fn delete(&mut self) {
+        if !self.listed {
+            self.delete_asked = true;
+            return;
+        }
         if self.path.is_empty() || !actions::recycle(self.hwnd, &self.path) {
             return;
         }
@@ -531,6 +597,7 @@ impl App {
             Prev => self.browse(false),
             Next => self.browse(true),
         }
+        self.after_dialog();
     }
 }
 
@@ -577,22 +644,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 LRESULT(0)
             }
             WM_DECODED => {
-                with(|a| {
-                    let got = a.slot.lock().unwrap().take();
-                    if let Some((epoch, d)) = got {
-                        if epoch == a.epoch {
-                            let fit = a.view.fit;
-                            let v = a.view;
-                            a.take(d);
-                            if !fit {
-                                a.view = v;
-                            }
-                            a.paint();
-                            a.pending_full = false;
-                            a.prefetch();
-                        }
-                    }
-                });
+                with(App::take_decoded);
+                LRESULT(0)
+            }
+            WM_FOLDER => {
+                with(App::take_folder);
                 LRESULT(0)
             }
             WM_TIMER if wp.0 == TIMER_ANIM => {
@@ -641,7 +697,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     match key {
                         VK_LEFT => a.browse(false),
                         VK_RIGHT => a.browse(true),
-                        VK_DELETE => a.delete(),
+                        VK_DELETE => a.act(paint::Button::Delete),
                         VK_F11 => a.toggle_full(),
                         VK_ESCAPE if a.fullscreen() => a.toggle_full(),
                         VK_ADD | VK_OEM_PLUS => a.zoom(1.25, cx, cy),
@@ -651,9 +707,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                             a.paint();
                         }
                         VK_R if ctrl => a.rotate(GetKeyState(VK_SHIFT.0 as i32) >= 0),
-                        VK_C if ctrl => {
-                            actions::copy(&a.path);
-                        }
+                        VK_C if ctrl => a.act(paint::Button::Copy),
                         _ => return false,
                     }
                     true
@@ -675,14 +729,19 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         a.hover = h;
                         a.paint();
                     }
-                    let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
-                    let _ = TrackMouseEvent(&mut tme);
+                    if !a.tracking {
+                        let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
+                        if TrackMouseEvent(&mut tme).is_ok() {
+                            a.tracking = true;
+                        }
+                    }
                 });
                 LRESULT(0)
             }
             0x02A3 => {
                 // WM_MOUSELEAVE
                 with(|a| {
+                    a.tracking = false;
                     if a.hover.take().is_some() {
                         a.paint();
                     }
@@ -696,24 +755,30 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     if a.pressed.is_none() {
                         a.drag = Some((x, y, a.view.cx, a.view.cy));
                         SetCapture(hwnd);
+                    } else {
+                        a.paint();
                     }
-                    a.paint();
                 });
                 LRESULT(0)
             }
             WM_LBUTTONUP => {
                 let (x, y) = xy(lp);
                 let _ = ReleaseCapture();
-                let b = with(|a| {
+                let (had_pressed, clicked) = with(|a| {
                     a.drag = None;
                     let p = a.pressed.take();
-                    if p.is_some() && p == a.hit(x as f32, y as f32) { p } else { None }
+                    let hit = if p.is_some() && p == a.hit(x as f32, y as f32) { p } else { None };
+                    (p.is_some(), hit)
                 })
-                .flatten();
-                if let Some(b) = b {
+                .unwrap_or((false, None));
+                if let Some(b) = clicked {
                     with(|a| a.act(b));
+                    if matches!(b, paint::Button::Copy | paint::Button::OpenWith | paint::Button::Delete) {
+                        with(|a| a.paint());
+                    }
+                } else if had_pressed {
+                    with(|a| a.paint());
                 }
-                with(|a| a.paint());
                 LRESULT(0)
             }
             WM_LBUTTONDBLCLK => {
@@ -728,6 +793,15 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         let dark: i32 = (!l) as i32;
                         let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as _, 4);
                         a.paint();
+                    }
+                });
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+            WM_CLOSE => {
+                // A Delete that still waits for the folder's list is not lost with the window.
+                with(|a| {
+                    if std::mem::take(&mut a.delete_asked) {
+                        actions::recycle(a.hwnd, &a.path);
                     }
                 });
                 DefWindowProcW(hwnd, msg, wp, lp)

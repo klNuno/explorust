@@ -40,9 +40,32 @@ mod win {
     /// the keys typed there from a program without its rights, so explorust answers them. That
     /// program has the taskbar's rights, while the caller may have UI access.
     pub fn wants(keys: u32) -> bool {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        // Packs `(pid as u64) | ((level as u64) << 32)` for the live taskbar process; a token's
+        // integrity level never changes while the process runs, and `pid` changes if it restarts.
+        static TASKBAR_LEVEL: AtomicU64 = AtomicU64::new(0);
+
         let Some(taskbar) = crate::target(crate::Owner::Taskbar) else { return false };
         // SAFETY: reads a number and the window in front.
         let left = unsafe { GetPropW(taskbar, PROP) }.0 as usize as u32;
-        left & keys != 0 && !crate::win::above(unsafe { GetForegroundWindow() }, crate::win::process_of(taskbar))
+        if left & keys == 0 {
+            return false;
+        }
+        let pid = crate::win::process_of(taskbar);
+        if pid == 0 {
+            return false;
+        }
+        let cached = TASKBAR_LEVEL.load(Relaxed);
+        let level = if cached != 0 && (cached as u32) == pid {
+            Some((cached >> 32) as u32)
+        } else {
+            let level = crate::win::level_of(pid);
+            if let Some(l) = level {
+                TASKBAR_LEVEL.store(u64::from(pid) | (u64::from(l) << 32), Relaxed);
+            }
+            level
+        };
+        // SAFETY: reads the foreground window handle.
+        !crate::win::above_level(unsafe { GetForegroundWindow() }, pid, level)
     }
 }

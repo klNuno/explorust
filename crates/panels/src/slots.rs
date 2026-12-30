@@ -1,6 +1,7 @@
 //! Which place of a bitmap holds which drawing. The oldest drawing gives its place to a new one,
 //! never one the frame being made shows.
 
+use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::hash::Hash;
 
@@ -21,7 +22,10 @@ impl<K: Clone + Eq + Hash> Slots<K> {
     }
 
     /// The place of a drawing this frame shows.
-    pub fn find(&mut self, key: &K) -> Option<usize> {
+    pub fn find<Q: ?Sized + Eq + Hash>(&mut self, key: &Q) -> Option<usize>
+    where
+        K: Borrow<Q>,
+    {
         let place = *self.held.get(key)?;
         self.places[place].1 = self.frame;
         Some(place)
@@ -42,7 +46,10 @@ impl<K: Clone + Eq + Hash> Slots<K> {
     }
 
     /// Forgets a drawing that could not be made.
-    pub fn free(&mut self, key: &K) {
+    pub fn free<Q: ?Sized + Eq + Hash>(&mut self, key: &Q)
+    where
+        K: Borrow<Q>,
+    {
         if let Some(place) = self.held.remove(key) {
             self.places[place] = (None, 0);
         }

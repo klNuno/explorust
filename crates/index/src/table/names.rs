@@ -91,20 +91,90 @@ impl Names {
             return None;
         }
         let mut packed = Self::default();
-        let mut scratch = Vec::new();
         let mut substrings = (self.len() >= SUBSTRING_MIN_BYTES).then(Substrings::new);
         let reader = starts.reader();
-        for next in (ROWS..=starts.len()).step_by(ROWS) {
-            let end = if next == starts.len() {
-                self.len()
+        let total_blocks = starts.len() / ROWS;
+        let workers = if total_blocks >= 64 {
+            std::thread::available_parallelism()
+                .map_or(1, usize::from)
+                .min(8)
+        } else {
+            1
+        };
+        if workers <= 1 {
+            let mut scratch = Vec::new();
+            for next in (ROWS..=starts.len()).step_by(ROWS) {
+                let end = if next == starts.len() {
+                    self.len()
+                } else {
+                    reader.at(next)
+                };
+                packed.seal(
+                    &self.tail[packed.tail_start..end],
+                    &mut scratch,
+                    substrings.as_mut(),
+                );
+            }
+        } else {
+            let starts_len = starts.len();
+            let total_len = self.len();
+            let raw_all: &[u8] = &self.tail;
+            let atomic_substrings = substrings.as_mut().map(Substrings::as_atomic_slice);
+            let per_worker = total_blocks.div_ceil(workers);
+            let parts: Vec<_> = std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(workers);
+                for worker in 0..workers {
+                    let start_b = worker * per_worker;
+                    if start_b >= total_blocks {
+                        break;
+                    }
+                    let end_b = (start_b + per_worker).min(total_blocks);
+                    handles.push(scope.spawn(move || {
+                        let mut data = Vec::new();
+                        let mut blocks = Vec::with_capacity(end_b - start_b);
+                        let mut scratch = Vec::new();
+                        for b in start_b..end_b {
+                            let raw_start = if b == 0 { 0 } else { reader.at(b * ROWS) };
+                            let raw_end = if (b + 1) * ROWS == starts_len {
+                                total_len
+                            } else {
+                                reader.at((b + 1) * ROWS)
+                            };
+                            let raw = &raw_all[raw_start..raw_end];
+                            scratch.resize(get_maximum_output_size(raw.len()), 0);
+                            let size =
+                                compress_into(raw, &mut scratch).expect("LZ4 maximum output size");
+                            let bytes = if size < raw.len() {
+                                &scratch[..size]
+                            } else {
+                                raw
+                            };
+                            let filter = Filter::new_atomic(raw, atomic_substrings);
+                            columns::push_local(
+                                &mut data,
+                                &mut blocks,
+                                raw_start,
+                                raw.len(),
+                                bytes,
+                                filter,
+                            );
+                        }
+                        (data, blocks)
+                    }));
+                }
+                handles
+                    .into_iter()
+                    .map(|handle| handle.join().expect("name pack worker"))
+                    .collect()
+            });
+            for (data, blocks) in parts {
+                packed.columns.append_worker(data, blocks);
+            }
+            packed.tail_start = if total_blocks * ROWS == starts_len {
+                total_len
             } else {
-                reader.at(next)
+                reader.at(total_blocks * ROWS)
             };
-            packed.seal(
-                &self.tail[packed.tail_start..end],
-                &mut scratch,
-                substrings.as_mut(),
-            );
         }
         packed.tail = self.tail[packed.tail_start..].to_owned().into();
         packed.packed = true;

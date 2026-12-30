@@ -102,8 +102,7 @@ fn worker(rx: Receiver<(u64, String)>, hwnd: HWND, icon_px: i32) {
     let mut db: Option<Db> = open().ok();
     log::line(&format!("index: provider ready {} in {:.0} ms", db.is_some(), t.elapsed().as_secs_f32() * 1000.0));
     let mut pending: Option<(u64, String)> = None;
-    loop {
-        let Some(mut job) = pending.take().or_else(|| rx.recv().ok()) else { break };
+    while let Some(mut job) = pending.take().or_else(|| rx.recv().ok()) {
         // Only the newest query matters.
         while let Ok(j) = rx.try_recv() {
             job = j;
@@ -206,6 +205,10 @@ fn run_query(d: &Db, q: &str, generation: u64, hwnd: HWND, icon_px: i32, rx: &Re
         let mut first = true;
         let mut newer = None;
         'rows: loop {
+            if let Ok(next) = rx.try_recv() {
+                newer = Some(next);
+                break 'rows;
+            }
             let mut handles = [0usize; 8];
             let mut ptr = handles.as_mut_ptr();
             let mut got = 0usize;
@@ -215,6 +218,10 @@ fn run_query(d: &Db, q: &str, generation: u64, hwnd: HWND, icon_px: i32, rx: &Re
             }
             let mut hits = Vec::new();
             for &h in &handles[..got] {
+                if let Ok(next) = rx.try_recv() {
+                    newer = Some(next);
+                    break;
+                }
                 if rowset.GetData(h, hacc, cells.as_mut_ptr().cast()).is_err() {
                     continue;
                 }
@@ -240,20 +247,20 @@ fn run_query(d: &Db, q: &str, generation: u64, hwnd: HWND, icon_px: i32, rx: &Re
                 hits.push(FileHit { name, type_text: col(&cells[3]), path, folder, icon, rank, modified });
             }
             let _ = rowset.ReleaseRows(got, handles.as_ptr(), std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut());
+            if newer.is_some() {
+                break 'rows;
+            }
             total += hits.len();
             if first {
                 log::line(&format!("index: first {} rows at {:.1} ms", hits.len(), t.elapsed().as_secs_f32() * 1000.0));
                 first = false;
             }
             post(hwnd, Batch { source: "index", generation, hits, done: false, ms: t.elapsed().as_secs_f32() * 1000.0 });
-            // A newer query is waiting: stop streaming this one.
-            if let Ok(next) = rx.try_recv() {
-                newer = Some(next);
-                break 'rows;
-            }
         }
         let _ = acc.ReleaseAccessor(hacc, None);
-        post(hwnd, Batch { source: "index", generation, hits: Vec::new(), done: true, ms: t.elapsed().as_secs_f32() * 1000.0 });
+        if newer.is_none() {
+            post(hwnd, Batch { source: "index", generation, hits: Vec::new(), done: true, ms: t.elapsed().as_secs_f32() * 1000.0 });
+        }
         Ok((total, newer))
     }
 }

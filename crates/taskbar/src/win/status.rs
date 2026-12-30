@@ -61,6 +61,9 @@ impl Status {
     }
 }
 
+pub const STATUS_AUDIO: usize = 1;
+pub const STATUS_NET: usize = 2;
+
 #[implement(INetworkListManagerEvents)]
 struct NetSink {
     hwnd: isize,
@@ -70,7 +73,7 @@ struct NetSink {
 impl INetworkListManagerEvents_Impl for NetSink_Impl {
     fn ConnectivityChanged(&self, _: NLM_CONNECTIVITY) -> windows_core::Result<()> {
         // SAFETY: posts to the bar.
-        let _ = unsafe { PostMessageW(Some(HWND(self.hwnd as _)), self.msg, WPARAM(0), LPARAM(0)) };
+        let _ = unsafe { PostMessageW(Some(HWND(self.hwnd as _)), self.msg, WPARAM(STATUS_NET), LPARAM(0)) };
         Ok(())
     }
 }
@@ -104,26 +107,38 @@ impl Watch {
         }
     }
 
-    pub fn read(&self) -> Status {
-        // SAFETY: COM reads on this thread and a plain power query.
+    pub fn read_volume(&self) -> Option<(f32, bool)> {
+        self.audio.as_ref().and_then(Audio::read)
+    }
+
+    pub fn read_net(&self) -> Net {
+        // SAFETY: COM query on this thread and a local adapter walk.
         unsafe {
-            let volume = self.audio.as_ref().and_then(Audio::read);
             let conn = self.nlm.as_ref().and_then(|n| n.GetConnectivity().ok()).unwrap_or_default();
             let internet = conn.0 & (NLM_CONNECTIVITY_IPV4_INTERNET.0 | NLM_CONNECTIVITY_IPV6_INTERNET.0) != 0;
             let (wired, wifi) = adapters_up();
-            let net = match (internet, wifi && !wired, wired || wifi) {
+            match (internet, wifi && !wired, wired || wifi) {
                 (true, true, _) => Net::Wifi,
                 (true, false, _) => Net::Wired,
                 (false, w, true) => Net::Limited(!w),
                 (false, _, false) => Net::Offline,
-            };
+            }
+        }
+    }
+
+    pub fn read_battery(&self) -> Option<(u8, bool)> {
+        // SAFETY: plain power status query into a local struct.
+        unsafe {
             let mut ps = SYSTEM_POWER_STATUS::default();
-            let battery = GetSystemPowerStatus(&mut ps)
+            GetSystemPowerStatus(&mut ps)
                 .ok()
                 .filter(|_| ps.BatteryFlag & 128 == 0 && ps.BatteryFlag != 255 && ps.BatteryLifePercent <= 100)
-                .map(|_| (ps.BatteryLifePercent, ps.ACLineStatus == 1));
-            Status { volume, net, battery }
+                .map(|_| (ps.BatteryLifePercent, ps.ACLineStatus == 1))
         }
+    }
+
+    pub fn read(&self) -> Status {
+        Status { volume: self.read_volume(), net: self.read_net(), battery: self.read_battery() }
     }
 }
 

@@ -647,13 +647,84 @@ impl Table {
                 self.compact();
             }
         }
-        for r in 0..self.slots.len() as u32 {
+        let slots_len = self.slots.len();
+        // 2 bits per slot: 0 unknown, 1 clean, 2 noisy.
+        let mut noisy_cache = vec![0u64; slots_len.div_ceil(32)];
+        let get_cache = |cache: &[u64], rec: usize| -> u8 {
+            if rec >= slots_len {
+                return 0;
+            }
+            ((cache[rec >> 5] >> ((rec & 31) << 1)) & 3) as u8
+        };
+        let set_cache = |cache: &mut [u64], rec: usize, state: u8| {
+            if rec < slots_len {
+                let shift = (rec & 31) << 1;
+                let word = &mut cache[rec >> 5];
+                *word = (*word & !(3u64 << shift)) | (u64::from(state) << shift);
+            }
+        };
+        for r in 0..slots_len as u32 {
             let slot = self.slots.at(r as usize);
             if slot.name == NONE {
                 continue;
             }
-            let u = self.walk_noisy(r);
-            self.meta.set_noisy((slot.name & IDX) as usize, u);
+            let u = if slot.name & NOISY != 0 {
+                if slot.name & DIR != 0 {
+                    set_cache(&mut noisy_cache, r as usize, 2);
+                }
+                true
+            } else if r == ROOT || slot.parent == r {
+                if slot.name & DIR != 0 {
+                    set_cache(&mut noisy_cache, r as usize, 1);
+                }
+                false
+            } else {
+                match get_cache(&noisy_cache, slot.parent as usize) {
+                    1 => false,
+                    2 => true,
+                    _ => {
+                        let mut cur = slot.parent;
+                        let mut path = [0usize; 64];
+                        let mut depth = 0usize;
+                        let mut found = false;
+                        for _ in 0..64 {
+                            match get_cache(&noisy_cache, cur as usize) {
+                                1 => break,
+                                2 => {
+                                    found = true;
+                                    break;
+                                }
+                                _ => {}
+                            }
+                            let Some(s) = self.slots.get(cur as usize) else { break };
+                            if s.name == NONE {
+                                break;
+                            }
+                            if s.name & NOISY != 0 {
+                                found = true;
+                                path[depth] = cur as usize;
+                                depth += 1;
+                                break;
+                            }
+                            path[depth] = cur as usize;
+                            depth += 1;
+                            if cur == ROOT || s.parent == cur {
+                                break;
+                            }
+                            cur = s.parent;
+                        }
+                        let state = 1 + u8::from(found);
+                        for &node in &path[..depth] {
+                            set_cache(&mut noisy_cache, node, state);
+                        }
+                        found
+                    }
+                }
+            };
+            let idx = (slot.name & IDX) as usize;
+            if self.meta.noisy(idx) != u {
+                self.meta.set_noisy(idx, u);
+            }
         }
         pruned
     }
@@ -771,30 +842,6 @@ impl Table {
         }
     }
 
-    fn scoped_ancestry(&self, ancestor: u32) -> impl Fn(u32) -> (bool, bool) + '_ {
-        let slot_at = self.slots.reader();
-        move |mut parent| {
-            let mut directories_only = true;
-            // The caller already consumed the file's first parent link.
-            for _ in 0..255 {
-                if parent == ROOT {
-                    break;
-                }
-                let Some(slot) = slot_at(parent as usize).filter(|s| s.name != NONE) else {
-                    // A path observed during catch-up can have a missing or non-directory link.
-                    // Do not cache a result that a later file update could change.
-                    return (false, false);
-                };
-                directories_only &= slot.name & DIR != 0;
-                parent = slot.parent;
-                if parent == ancestor {
-                    return (true, directories_only);
-                }
-            }
-            (false, directories_only)
-        }
-    }
-
     fn query_where(&self, q: &str, max: usize, scope: Option<u32>) -> Vec<Found> {
         let q = q.as_bytes();
         if q.is_empty() || q.contains(&SEP) || max == 0 {
@@ -817,31 +864,104 @@ impl Table {
             self.prefixes.get(word).is_some_and(|mask| mask & bit != 0)
         });
         if prefix_possible {
+            let no_outliers = self.meta.outliers.is_empty();
+            let meta_words = self.meta.words.reader();
+            let mut clean_cutoff = None::<(u32, u32)>;
             for names in &indices {
-                let mut chunk_start = names.end;
-                let mut might_match = true;
-                // Inserts tend to be recent. Walk backwards so a good cutoff is found early.
-                for offset in memrchr_iter(q0, &self.initials[names.clone()]) {
-                    let i = names.start + offset;
-                    let key = meta_key(meta(i), 0);
-                    if !top.can_offer(key) {
-                        continue;
-                    }
-                    let rec = records(i);
-                    if rec == NONE || scope.is_some_and(|ancestor| !self.descends_from(rec, ancestor)) {
-                        continue;
-                    }
-                    if !tail.is_empty() {
-                        if i < chunk_start {
-                            let chunk = self.name_chunk(i, names.clone());
-                            chunk_start = chunk.rows.start;
-                            might_match = chunk.might_match(&needle);
-                        }
-                        if !might_match || !self.folded_at(i, &mut decoder).starts_with(q) {
+                // Inserts tend to be recent. Walk backwards so a strong cutoff is found early.
+                let mut end = names.end;
+                let mut chunk_start = end;
+                let mut chunk_might_match = true;
+                while end > names.start {
+                    if let Some((cutoff_raw, _)) = clean_cutoff {
+                        let group = (end - 1) / halves::GROUP;
+                        let g_start = names.start.max(group * halves::GROUP);
+                        let head = meta_words.head(group);
+                        if HalvesRef::<true>::group_max_raw(head).is_some_and(|max_raw| max_raw < cutoff_raw) {
+                            end = g_start;
                             continue;
                         }
+                        for offset in memrchr_iter(q0, &self.initials[g_start..end]) {
+                            let i = g_start + offset;
+                            let (cutoff_raw, worst_rec) = clean_cutoff.unwrap();
+                            let raw = meta_words.at_in_group(i, head);
+                            if raw & 1 != 0 || raw < cutoff_raw {
+                                continue;
+                            }
+                            let rec = records(i);
+                            if rec == NONE || (raw == cutoff_raw && rec >= worst_rec) {
+                                continue;
+                            }
+                            if scope.is_some_and(|ancestor| !self.descends_from(rec, ancestor)) {
+                                continue;
+                            }
+                            if !tail.is_empty() {
+                                if i < chunk_start {
+                                    let chunk = self.name_chunk(i, names.clone());
+                                    chunk_start = chunk.rows.start;
+                                    chunk_might_match = chunk.might_match(&needle);
+                                }
+                                if !chunk_might_match || !self.folded_at(i, &mut decoder).starts_with(q) {
+                                    continue;
+                                }
+                            }
+                            top.offer((0, Reverse(Metadata::decode_clean_raw(raw))), rec);
+                            clean_cutoff = top.clean_cutoff();
+                        }
+                        end = g_start;
+                    } else if !tail.is_empty() {
+                        let chunk = self.name_chunk(end - 1, names.start..end);
+                        let chunk_rows = chunk.rows.clone();
+                        end = chunk_rows.start;
+                        if !chunk.might_match(&needle) {
+                            continue;
+                        }
+                        for offset in memrchr_iter(q0, &self.initials[chunk_rows.clone()]) {
+                            let i = chunk_rows.start + offset;
+                            let key = meta_key(meta(i), 0);
+                            if !top.can_offer(key) {
+                                continue;
+                            }
+                            let rec = records(i);
+                            if rec == NONE || scope.is_some_and(|ancestor| !self.descends_from(rec, ancestor)) {
+                                continue;
+                            }
+                            if !self.folded_at(i, &mut decoder).starts_with(q) {
+                                continue;
+                            }
+                            top.offer(key, rec);
+                            if no_outliers && let Some(c) = top.clean_cutoff() {
+                                clean_cutoff = Some(c);
+                                end = i;
+                                chunk_start = chunk_rows.start;
+                                chunk_might_match = true;
+                                break;
+                            }
+                        }
+                    } else {
+                        let mut switched = false;
+                        for offset in memrchr_iter(q0, &self.initials[names.start..end]) {
+                            let i = names.start + offset;
+                            let key = meta_key(meta(i), 0);
+                            if !top.can_offer(key) {
+                                continue;
+                            }
+                            let rec = records(i);
+                            if rec == NONE || scope.is_some_and(|ancestor| !self.descends_from(rec, ancestor)) {
+                                continue;
+                            }
+                            top.offer(key, rec);
+                            if no_outliers && let Some(c) = top.clean_cutoff() {
+                                clean_cutoff = Some(c);
+                                end = i;
+                                switched = true;
+                                break;
+                            }
+                        }
+                        if !switched {
+                            break;
+                        }
                     }
-                    top.offer(key, rec);
                 }
             }
         }
@@ -1022,6 +1142,18 @@ impl Top {
     /// Full of keys all better than `k`.
     fn full_below(&self, k: SortKey) -> bool {
         self.heap.len() >= self.max && self.heap.peek().is_some_and(|w| w.0 < k)
+    }
+
+    /// When full of clean rank-0 matches, returns `(cutoff_raw, worst_rec)` for raw pruning.
+    fn clean_cutoff(&self) -> Option<(u32, u32)> {
+        if self.heap.len() < self.max {
+            return None;
+        }
+        let &((rank, Reverse(modified)), rec) = self.heap.peek()?;
+        if rank != 0 {
+            return None;
+        }
+        Some((Metadata::clean_raw_for_modified(modified)?, rec))
     }
 }
 

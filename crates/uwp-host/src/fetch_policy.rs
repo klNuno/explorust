@@ -14,15 +14,11 @@ use std::time::Duration;
 pub enum Failure {
     /// The server answered with this HTTP status.
     Status(u16),
-    /// A socket or DNS error, with the OS code when there is one (WSA codes on Windows).
+    /// A socket, DNS or WinHTTP error, with the OS code when there is one.
     Io { kind: ErrorKind, os: Option<i32> },
     /// A connect, resolve or read deadline passed.
     Timeout,
-    /// The name resolved to no address.
-    HostNotFound,
-    /// No connection could be made, reason unknown.
-    ConnectionFailed,
-    /// Anything else: TLS, protocol, a PDB that does not match, the local disk.
+    /// Anything else: a PDB that does not match, the local disk.
     Other,
 }
 
@@ -53,7 +49,7 @@ pub fn classify(failure: Failure) -> Class {
                 | ErrorKind::Interrupted
                 | ErrorKind::WouldBlock
         ),
-        Failure::Timeout | Failure::HostNotFound | Failure::ConnectionFailed => true,
+        Failure::Timeout => true,
         Failure::Other => false,
     };
     if transient { Class::Transient } else { Class::Definite }
@@ -61,8 +57,11 @@ pub fn classify(failure: Failure) -> Class {
 
 /// Winsock codes of a network that is not there (yet): DNS (11001 host not found, 11002 try
 /// again, 11003 no recovery, 11004 no data), and the socket ones std does not map to a kind.
+/// Then WinHTTP's: no such name, no connection, a connection lost, no sense in the answer, and a
+/// proxy that Windows cannot find yet (its script, its service, its detection).
 fn network_code(code: i32) -> bool {
     matches!(code, 11001..=11004 | 10050..=10054 | 10057 | 10060 | 10061 | 10064 | 10065 | 10091)
+        || matches!(code, 12007 | 12029 | 12030 | 12152 | 12167 | 12178 | 12180)
 }
 
 const FIRST_RETRY: Duration = Duration::from_secs(1);
@@ -105,7 +104,7 @@ pub fn background_after(attempt: u32) -> Duration {
 /// Whether background try `attempt` goes to the log: the first few, then one in ten, so a PC
 /// that stays offline for hours does not fill it.
 pub fn logs_background(attempt: u32) -> bool {
-    attempt <= 5 || attempt % 10 == 0
+    attempt <= 5 || attempt.is_multiple_of(10)
 }
 
 #[cfg(test)]
@@ -123,7 +122,6 @@ mod tests {
         for code in [11001, 11002, 11003] {
             assert_eq!(classify(io(ErrorKind::Other, Some(code))), Class::Transient, "{code}");
         }
-        assert_eq!(classify(Failure::HostNotFound), Class::Transient);
     }
 
     #[test]
@@ -144,7 +142,15 @@ mod tests {
             assert_eq!(classify(io(ErrorKind::Other, Some(code))), Class::Transient, "{code}");
         }
         assert_eq!(classify(Failure::Timeout), Class::Transient);
-        assert_eq!(classify(Failure::ConnectionFailed), Class::Transient);
+    }
+
+    #[test]
+    fn winhttp_without_a_network_or_its_proxy_is_transient() {
+        for code in [12007, 12029, 12030, 12152, 12167, 12178, 12180] {
+            assert_eq!(classify(io(ErrorKind::Other, Some(code))), Class::Transient, "{code}");
+        }
+        // The certificate of the server is refused.
+        assert_eq!(classify(io(ErrorKind::Other, Some(12175))), Class::Definite);
     }
 
     #[test]

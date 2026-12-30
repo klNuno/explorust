@@ -21,6 +21,18 @@ impl Sources {
         self.watch.read()
     }
 
+    pub fn read_volume(&self) -> Option<(f32, bool)> {
+        self.watch.read_volume()
+    }
+
+    pub fn read_net(&self) -> super::status::Net {
+        self.watch.read_net()
+    }
+
+    pub fn read_battery(&self) -> Option<(u8, bool)> {
+        self.watch.read_battery()
+    }
+
     pub fn output_changed(&mut self) {
         self.wheel = Default::default();
         if let Some(audio) = self.watch.audio.as_mut() {

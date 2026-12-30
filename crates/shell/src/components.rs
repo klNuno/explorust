@@ -51,28 +51,27 @@ pub(crate) fn parts_off() -> Vec<String> {
 }
 
 /// Notification Center initializes the immersive shell's readiness signal, so start it only once
-/// the host publishes its services. The other parts can create their UI immediately.
+/// the host publishes its services. Non-critical parts (`Panels`, `inject`) are started by
+/// `spawn_deferred` right after the native desktop is painted so they do not contend with the
+/// first frame.
 pub fn spawn_parts(host_ready: bool) {
     let off = parts_off();
     for (owner, run) in PARTS {
-        if (owner == bus::Owner::Notify) != host_ready {
+        if !critical(owner) || (owner == bus::Owner::Notify) != host_ready {
             continue;
         }
-        let name = owner.name();
-        if off.iter().any(|o| o == name) {
-            log::line(&format!("{name}: off (parts-off.txt)"));
-            continue;
-        }
-        let spawned = std::thread::Builder::new().name(name.into()).spawn(move || supervise(name, run, critical(owner)));
-        if let Err(e) = spawned {
-            log::line(&format!("{name}: thread not started: {e}"));
-            if critical(owner) {
-                problem::report(format!("the {name} part did not start: {e}"));
-            }
-        }
+        spawn_part(owner, run, &off);
     }
-    if host_ready {
-        return;
+}
+
+/// Starts non-critical parts (`Panels` and `inject`) once the native desktop is ready.
+pub fn spawn_deferred() {
+    let off = parts_off();
+    for (owner, run) in PARTS {
+        if critical(owner) {
+            continue;
+        }
+        spawn_part(owner, run, &off);
     }
     // The injector has no bus owner: it answers no hotkey, only window shows of other apps.
     if off.iter().any(|o| o == "inject") {
@@ -81,6 +80,21 @@ pub fn spawn_parts(host_ready: bool) {
         let _ = std::thread::Builder::new().name("inject-undo".into()).spawn(explorust_inject::undo_settings);
     } else if let Err(e) = std::thread::Builder::new().name("inject".into()).spawn(|| supervise("inject", explorust_inject::run, false)) {
         log::line(&format!("inject: thread not started: {e}"));
+    }
+}
+
+fn spawn_part(owner: bus::Owner, run: fn(), off: &[String]) {
+    let name = owner.name();
+    if off.iter().any(|o| o == name) {
+        log::line(&format!("{name}: off (parts-off.txt)"));
+        return;
+    }
+    let spawned = std::thread::Builder::new().name(name.into()).spawn(move || supervise(name, run, critical(owner)));
+    if let Err(e) = spawned {
+        log::line(&format!("{name}: thread not started: {e}"));
+        if critical(owner) {
+            problem::report(format!("the {name} part did not start: {e}"));
+        }
     }
 }
 
@@ -187,6 +201,125 @@ fn shown_or_painted(window: windows::Win32::Foundation::HWND, taskbar: bool) -> 
     }
 }
 
+struct WatchdogState {
+    started: bool,
+    parts: Vec<(usize, bus::Owner)>,
+}
+
+static WATCHDOG: std::sync::Mutex<WatchdogState> = std::sync::Mutex::new(WatchdogState {
+    started: false,
+    parts: Vec::new(),
+});
+static WATCHDOG_WAKE: std::sync::Condvar = std::sync::Condvar::new();
+
+/// Every `problem::PROBE`, each running part's command window must answer within 2 s; one silent
+/// for `problem::HUNG_FOR` is a problem, and so is a part whose window is gone that long. Parts off
+/// in parts-off.txt are skipped. Native and immersive parts share one watchdog thread.
+pub fn spawn_watchdog(immersive: bool) {
+    let added = enabled(immersive);
+    if added.is_empty() {
+        return;
+    }
+    let start = {
+        let mut state = WATCHDOG.lock().unwrap_or_else(|e| e.into_inner());
+        for part in added {
+            if !state.parts.iter().any(|(i, _)| *i == part.0) {
+                state.parts.push(part);
+            }
+        }
+        let need_start = !state.started;
+        state.started = true;
+        need_start
+    };
+    if !start {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("watchdog".into())
+        .stack_size(256 * 1024)
+        .spawn(|| {
+            use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+            use windows::Win32::UI::WindowsAndMessaging::{
+                SMTO_ABORTIFHUNG, SMTO_BLOCK, SendMessageTimeoutW, WM_NULL,
+            };
+            let probe = |h: HWND| -> bool {
+                let mut out = 0usize;
+                // SAFETY: a bounded send to a window that may be gone (then it fails).
+                unsafe {
+                    SendMessageTimeoutW(
+                        h,
+                        WM_NULL,
+                        WPARAM(0),
+                        LPARAM(0),
+                        SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                        2000,
+                        Some(&mut out),
+                    )
+                }
+                .0 != 0
+            };
+            let mut hung = problem::Hung::new(PARTS.len());
+            let mut cached: [Option<HWND>; PARTS.len()] = [None; PARTS.len()];
+            let t0 = Instant::now();
+            loop {
+                let guard = WATCHDOG.lock().unwrap_or_else(|e| e.into_inner());
+                let (guard, _) = WATCHDOG_WAKE
+                    .wait_timeout_while(guard, problem::PROBE, |_| !STOPPING.load(Ordering::SeqCst))
+                    .unwrap_or_else(|e| e.into_inner());
+                if STOPPING.load(Ordering::SeqCst) {
+                    return;
+                }
+                let parts = guard.parts.clone();
+                drop(guard);
+                for (i, owner) in parts {
+                    let answered = if let Some(h) = cached[i] {
+                        if probe(h) {
+                            true
+                        } else {
+                            let fresh = own_window(owner);
+                            cached[i] = fresh;
+                            fresh.is_some_and(|next| next != h && probe(next))
+                        }
+                    } else {
+                        let fresh = own_window(owner);
+                        cached[i] = fresh;
+                        fresh.is_some_and(probe)
+                    };
+                    if hung.probe(i, answered, t0.elapsed()) {
+                        problem::report(format!(
+                            "the {} part has not answered for {} s",
+                            owner.name(),
+                            problem::HUNG_FOR.as_secs()
+                        ));
+                        return;
+                    }
+                }
+            }
+        });
+}
+
+/// Asks every part to close its windows, and gives them a moment to do it.
+pub fn shutdown_all() {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+    STOPPING.store(true, Ordering::SeqCst);
+    WATCHDOG_WAKE.notify_all();
+    explorust_inject::shutdown();
+    let mut asked = 0;
+    for (owner, _) in PARTS {
+        if let Some(window) = own_window(owner)
+            && unsafe {
+                PostMessageW(Some(window), bus::MSG_COMMAND, WPARAM(bus::Command::Shutdown as usize), LPARAM(0))
+            }.is_ok()
+        {
+            asked += 1;
+        }
+    }
+    if asked > 0 {
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{find_window_for_pid, ready};
@@ -285,56 +418,5 @@ mod tests {
         let (pid, second, found) = checked.expect("both fixture processes must create a window");
         assert!(pid == child_pid || pid == std::process::id());
         assert_eq!(found, Some(second));
-    }
-}
-
-/// Every `problem::PROBE`, each running part's command window must answer within 2 s; one silent
-/// for `problem::HUNG_FOR` is a problem, and so is a part whose window is gone that long. Parts off
-/// in parts-off.txt are skipped.
-pub fn spawn_watchdog(immersive: bool) {
-    let _ = std::thread::Builder::new().name("watchdog".into()).spawn(move || {
-        use windows::Win32::Foundation::{LPARAM, WPARAM};
-        use windows::Win32::UI::WindowsAndMessaging::{SMTO_ABORTIFHUNG, SMTO_BLOCK, SendMessageTimeoutW, WM_NULL};
-        let parts = enabled(immersive);
-        let mut hung = problem::Hung::new(PARTS.len());
-        let t0 = Instant::now();
-        loop {
-            std::thread::sleep(problem::PROBE);
-            if STOPPING.load(Ordering::SeqCst) {
-                return;
-            }
-            for (i, owner) in &parts {
-                let answered = own_window(*owner).is_some_and(|h| {
-                    let mut out = 0usize;
-                    // SAFETY: a bounded send to a window that may be gone (then it fails).
-                    unsafe { SendMessageTimeoutW(h, WM_NULL, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG | SMTO_BLOCK, 2000, Some(&mut out)) }.0 != 0
-                });
-                if hung.probe(*i, answered, t0.elapsed()) {
-                    problem::report(format!("the {} part has not answered for {} s", owner.name(), problem::HUNG_FOR.as_secs()));
-                    return;
-                }
-            }
-        }
-    });
-}
-
-/// Asks every part to close its windows, and gives them a moment to do it.
-pub fn shutdown_all() {
-    use windows::Win32::Foundation::{LPARAM, WPARAM};
-    use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
-    STOPPING.store(true, Ordering::SeqCst);
-    explorust_inject::shutdown();
-    let mut asked = 0;
-    for (owner, _) in PARTS {
-        if let Some(window) = own_window(owner)
-            && unsafe {
-                PostMessageW(Some(window), bus::MSG_COMMAND, WPARAM(bus::Command::Shutdown as usize), LPARAM(0))
-            }.is_ok()
-        {
-            asked += 1;
-        }
-    }
-    if asked > 0 {
-        std::thread::sleep(Duration::from_millis(500));
     }
 }

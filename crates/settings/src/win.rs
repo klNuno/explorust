@@ -1,15 +1,20 @@
+use crate::paint::Paint;
 use crate::pictures;
-use crate::view::{self, Action, Ground, Hit, Model, Page, Scene, tr};
 use render::kit;
-use render::style::{self, Document, Part, Style};
+use render::style::{self, Document, Material, Part, Style};
+use settings::glass::{self, Under};
 use settings::layout::{MIN_H, MIN_W, START_H, START_W};
 use settings::options::TASKBAR;
+use settings::update::Update;
+use settings::view::{self, Action, Chrome, Ground, Hit, Model, Page, Rehearsal, Scene, Step, tr};
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::Instant;
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Dwm::{DWMWA_COLOR_DEFAULT, DWMWCP_ROUND};
+use windows::Win32::Graphics::Dwm::{
+    DWMWA_COLOR_DEFAULT, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWCP_ROUND, DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
+};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, EndPaint, GetMonitorInfoW, InvalidateRect, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
     PAINTSTRUCT,
@@ -17,23 +22,64 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_core::{HSTRING, PCWSTR, Result, w};
 
+mod frame;
 mod input;
+mod practice;
 mod registry;
+mod update;
+mod welcome;
 use input::window_proc;
 
 const CLASS: PCWSTR = w!("explorust.Settings");
 const TIMER_SAVE: usize = 1;
-const WM_MOUSELEAVE: u32 = 0x02A3;
 /// The thread of [`pictures`] read something.
 pub const WM_PICTURES: u32 = WM_APP + 1;
+/// Another start of the program asks this window for a page: a [`Start`].
+const WM_START: u32 = WM_APP + 2;
+/// The threads of [`update`] have news.
+const WM_UPDATE: u32 = WM_APP + 3;
+/// The rehearsal of the way out is over ([`practice`]).
+const WM_PRACTICE: u32 = WM_APP + 4;
 
 thread_local! {
     static UI: RefCell<Option<Window>> = const { RefCell::new(None) };
+}
+
+/// What the command line asks for.
+#[derive(Clone, Copy, PartialEq)]
+enum Start {
+    Settings,
+    /// `--welcome`: the first run.
+    Welcome,
+    /// `--update`, from the guard: the page of explorust itself.
+    Explorust,
+}
+
+impl Start {
+    fn read() -> Self {
+        let asked = |name: &str| std::env::args().skip(1).any(|a| a == name);
+        if asked("--welcome") {
+            Self::Welcome
+        } else if asked("--update") {
+            Self::Explorust
+        } else {
+            Self::Settings
+        }
+    }
+
+    fn page(self) -> Option<Page> {
+        match self {
+            Self::Settings => None,
+            Self::Welcome => Some(Page::Welcome(Step::Look)),
+            Self::Explorust => Some(Page::Explorust),
+        }
+    }
 }
 
 struct Window {
@@ -41,37 +87,53 @@ struct Window {
     scale: f32,
     px: SIZE,
     model: Model,
+    paint: Paint,
     scene: Scene,
     hits: Vec<Hit>,
     /// The scroll `hits` were placed with.
     drawn_scroll: f32,
-    pressed: Option<Action>,
     dragging: Option<Hit>,
     pending_opacity: Option<(Part, u8)>,
     tracking: bool,
+    active: bool,
     exe: PathBuf,
     /// The width the wallpaper was last read at.
     picture_width: u32,
     /// When the last frame was drawn, while something moves.
     last: Option<Instant>,
-    /// The opaque fill under the layers while no material is drawn ([`settings::backdrop::fill`]).
-    base: Option<[f32; 4]>,
+    under: Under,
+    /// Opened for the welcome alone: it closes with it.
+    first_run: bool,
+    practice: Option<practice::Practice>,
+    armed: Option<welcome::Armed>,
+    /// When the guard last heard the way out rehearsed.
+    heard: Option<Instant>,
 }
 
-/// Settings' own material (Mica with the shell popups' rules) in Windows' state now, and the
-/// fill it paints under its layers when DWM draws none. Called again when that state changes.
-fn apply_material(hwnd: HWND) -> Option<[f32; 4]> {
+/// Windows' acrylic behind the whole window, in Windows' state now, or what stands for it. Called
+/// again when that state changes.
+fn apply_material(hwnd: HWND) -> Under {
     let plan = style::apply(
         hwnd,
         style::WindowStyle {
-            native: style::Native::Mica,
+            native: style::Native::Acrylic(0),
             border: DWMWA_COLOR_DEFAULT,
             corner: DWMWCP_ROUND,
-            popup: true,
+            popup: false,
         },
-        Part::Files.defaults(),
+        Style { material: Material::Acrylic, opacity: 0 },
     );
-    settings::backdrop::fill(&plan)
+    let under = glass::under(&plan);
+    let all = if under == Under::Backdrop { -1 } else { 0 };
+    let margins = MARGINS { cxLeftWidth: all, cxRightWidth: all, cyTopHeight: all, cyBottomHeight: all };
+    // The window has light ink in both of Windows' themes: never the light acrylic.
+    let dark = 1i32;
+    // SAFETY: attributes of our own window, copied by the calls.
+    unsafe {
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, (&raw const dark).cast(), 4);
+        let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+    }
+    under
 }
 
 fn with<R>(f: impl FnOnce(&mut Window) -> R) -> Option<R> {
@@ -113,8 +175,10 @@ pub fn run() -> Result<()> {
         let mutex = CreateMutexW(None, false, w!(r"Local\explorust-settings"))?;
         let duplicate = GetLastError() == ERROR_ALREADY_EXISTS;
         let _session = Session(mutex);
+        let start = Start::read();
         if duplicate {
             if let Ok(existing) = FindWindowW(CLASS, None) {
+                let _ = PostMessageW(Some(existing), WM_START, WPARAM(start as usize), LPARAM(0));
                 if IsIconic(existing).as_bool() {
                     let _ = ShowWindow(existing, SW_RESTORE);
                 }
@@ -128,7 +192,7 @@ pub fn run() -> Result<()> {
         let fr = french();
         let exe = std::env::current_exe()?;
         let instance = GetModuleHandleW(None)?;
-        let icon_id = PCWSTR(1usize as *const u16);
+        let icon_id = PCWSTR(std::ptr::without_provenance(1));
         let large = LoadIconW(Some(instance.into()), icon_id).unwrap_or_default();
         let small = LoadImageW(
             Some(instance.into()),
@@ -153,7 +217,8 @@ pub fn run() -> Result<()> {
             WS_EX_NOREDIRECTIONBITMAP,
             CLASS,
             &title,
-            WS_OVERLAPPEDWINDOW,
+            // With WS_SYSMENU, Windows draws its own buttons under ours.
+            WS_OVERLAPPEDWINDOW & !WS_SYSMENU,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             START_W as i32,
@@ -190,19 +255,27 @@ pub fn run() -> Result<()> {
                 y,
                 width,
                 height,
-                SWP_NOZORDER | SWP_NOACTIVATE,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
             );
         }
-        let base = apply_material(hwnd);
+        let under = apply_material(hwnd);
         let scale = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
         let px = client_size(hwnd);
         let surface = render::Surface::new(hwnd, px.cx.max(1) as u32, px.cy.max(1) as u32)?;
         surface.ctx.SetDpi(96.0 * scale, 96.0 * scale);
-        let scene = Scene::new(surface, &exe.to_string_lossy())?;
+        let paint = Paint::new(surface, &exe.to_string_lossy())?;
         let doc = Document::load();
+        // The first run ends with the window: nothing to ask the network for.
+        let update = if start == Start::Welcome { Update::Checking } else { update::opened(hwnd, &exe) };
+        let page = match (start.page(), &update) {
+            (Some(page), _) => page,
+            (None, Update::Updated(_) | Update::Working { .. }) => Page::Explorust,
+            _ => Page::ALL[0],
+        };
         let model = Model {
-            page: Page::ALL[0],
+            page,
             hovered: None,
+            pressed: None,
             focused: None,
             keyboard: false,
             accent: kit::accent(),
@@ -213,24 +286,34 @@ pub fn run() -> Result<()> {
             fr,
             error: doc.is_err(),
             doc: doc.unwrap_or_default(),
+            zoomed: false,
+            update,
+            rehearsal: Rehearsal::None,
+            held: [false; 4],
+            clock: shelldata::clock::now(),
         };
         UI.with(|slot| {
             *slot.borrow_mut() = Some(Window {
                 hwnd,
                 model,
-                scene,
+                paint,
+                scene: Scene::default(),
                 scale,
                 px,
                 hits: Vec::new(),
                 drawn_scroll: 0.0,
-                pressed: None,
                 dragging: None,
                 pending_opacity: None,
                 tracking: false,
+                active: false,
                 exe,
                 picture_width: 0,
                 last: None,
-                base,
+                under,
+                first_run: start == Start::Welcome,
+                practice: None,
+                armed: None,
+                heard: None,
             })
         });
         with(Window::redraw);
@@ -242,6 +325,8 @@ pub fn run() -> Result<()> {
                 -1 => return Err(windows_core::Error::from_thread()),
                 0 => break,
                 _ => {
+                    // For the characters of Alt+Space, which opens the window's menu.
+                    let _ = TranslateMessage(&message);
                     DispatchMessageW(&message);
                 }
             }
@@ -277,13 +362,14 @@ impl Window {
         if self.px.cx <= 0 || self.px.cy <= 0 {
             return;
         }
-        // A resize or a reload can shorten the page: clamp against the layout drawn now.
-        self.model.scroll = self.scene.clamp_scroll(&self.model, self.width(), self.height());
         let now = Instant::now();
         // The first frame of a movement counts as one of a 60 Hz screen.
         let dt = self.last.map_or(1.0 / 60.0, |last| (now - last).as_secs_f32());
-        let ground = Ground { w: self.width(), h: self.height(), base: self.base, dt, animate: kit::animations() };
-        let Ok(frame) = self.scene.draw(&self.model, ground) else { return };
+        let ground = Ground { w: self.width(), h: self.height(), under: self.under, dt, animate: kit::animations() };
+        // A resize or a reload can shorten the page: clamp against the layout drawn now.
+        self.model.scroll = self.scene.clamp_scroll(&self.paint, &self.model, ground);
+        let (scene, model) = (&self.scene, &self.model);
+        let Ok(frame) = self.paint.frame(|canvas| scene.draw(canvas, model, ground)) else { return };
         self.hits = frame.hits;
         self.drawn_scroll = frame.scroll;
         self.last = frame.moving.then_some(now);
@@ -292,6 +378,38 @@ impl Window {
             // SAFETY: the window this thread owns.
             let _ = unsafe { InvalidateRect(Some(self.hwnd), None, false) };
         }
+    }
+
+    /// Shows `page` from its top.
+    fn go(&mut self, page: Page) {
+        self.model.page = page;
+        self.model.scroll = 0.0;
+        self.model.error = false;
+        self.model.undo = None;
+    }
+
+    /// The program was started again, for `page`.
+    fn asked(&mut self, page: Page) {
+        match page {
+            Page::Welcome(step) => _ = self.show_step(Some(step)),
+            _ => {
+                if matches!(self.model.page, Page::Welcome(_)) {
+                    self.welcome_seen();
+                }
+                if std::mem::take(&mut self.first_run) {
+                    self.model.update = update::opened(self.hwnd, &self.exe);
+                } else if !matches!(self.model.update, Update::Checking | Update::Working { .. }) {
+                    self.activate(Action::Check);
+                }
+                self.model.focused = None;
+                self.go(page);
+                self.redraw();
+            }
+        }
+    }
+
+    fn guard(&self) -> PathBuf {
+        self.exe.with_file_name("explorust-guard.exe")
     }
 
     /// Reads the wallpaper as wide as the window, so that the miniature stays sharp.
@@ -303,19 +421,21 @@ impl Window {
     /// The wallpaper or the icons were read.
     fn pictures(&mut self) {
         let ready = pictures::take();
-        if let Some(wallpaper) = &ready.wallpaper {
-            self.scene.set_wallpaper(wallpaper);
+        if let Some(wallpaper) = &ready.wallpaper
+            && self.paint.set_wallpaper(wallpaper)
+        {
+            self.scene.wallpaper_arrived();
         }
         if let Some(icons) = &ready.icons {
-            self.scene.set_icons(icons);
+            self.paint.set_icons(icons);
         }
         self.redraw();
     }
 
     /// Transparency, energy saver, High Contrast, the theme or composition changed: the
-    /// material is applied again and the window repainted with its new fill.
+    /// material is applied again and the window repainted over it.
     fn restyle(&mut self) {
-        self.base = apply_material(self.hwnd);
+        self.under = apply_material(self.hwnd);
         self.model.accent = kit::accent();
         self.model.light = registry::light_theme();
         self.redraw();
@@ -328,18 +448,14 @@ impl Window {
         }
         let scale = unsafe { GetDpiForWindow(self.hwnd) }.max(96) as f32 / 96.0;
         if self.px != px {
-            if self
-                .scene
-                .surface
-                .resize(px.cx as u32, px.cy as u32)
-                .is_err()
-            {
+            if self.paint.surface.resize(px.cx as u32, px.cy as u32).is_err() {
                 return;
             }
             self.px = px;
         }
         self.scale = scale;
-        unsafe { self.scene.surface.ctx.SetDpi(96.0 * scale, 96.0 * scale) };
+        self.model.zoomed = unsafe { IsZoomed(self.hwnd) }.as_bool();
+        unsafe { self.paint.surface.ctx.SetDpi(96.0 * scale, 96.0 * scale) };
         // Clearly wider than the picture, not at each step of a border being dragged.
         if self.px.cx.min(3840) as u32 > self.picture_width / 4 * 5 {
             self.read_pictures(false);
@@ -380,9 +496,10 @@ impl Window {
 
     /// Windows' values changed (here or elsewhere): show them again.
     fn reload_values(&mut self) {
-        let values = read_values();
-        if values != self.model.values {
+        let (values, clock) = (read_values(), shelldata::clock::now());
+        if values != self.model.values || clock != self.model.clock {
             self.model.values = values;
+            self.model.clock = clock;
             self.redraw();
         }
     }

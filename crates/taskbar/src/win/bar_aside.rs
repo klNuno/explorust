@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::appbar::Rect;
-use crate::win::{presence::monitors, workarea};
+use crate::win::{own_icon, presence::monitors, workarea};
 
 /// Windows' settings for the bar, set aside while Smooth has its place.
 pub(super) fn settings(smooth: &Smooth) -> Settings {
@@ -32,6 +32,8 @@ impl Bar {
         self.publish_keys(unsafe { GetForegroundWindow() });
         self.reload_settings();
         let back = was && !self.settings.aside;
+        // Before `TakeTray` asks every app for its icon.
+        own_icon::show(self.settings.aside);
         if back {
             for view in &self.views {
                 // Smooth hides the taskbars it knows, and shows them again only when it can.

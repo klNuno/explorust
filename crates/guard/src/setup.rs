@@ -11,6 +11,7 @@ use crate::launch_timing::{
 use crate::manage::OTHER_ACCOUNT;
 use crate::proc::Event;
 use crate::setup_mode::{self, Mode, Restart, RestartProgress};
+use crate::update::{self, release};
 use crate::{account, explorer_launch, install, log, switch_events::SWITCH_EXE, taskbar};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -21,11 +22,16 @@ const SIGN_OUT: i32 = 10;
 const LATER: i32 = 11;
 
 pub fn run() -> u32 {
+    let quiet = std::env::args().any(|arg| arg == update::QUIET);
     if !install::elevated() {
-        return crate::uninstall::elevated_again("--setup").unwrap_or(1);
+        let args = if quiet { "--setup --update" } else { "--setup" };
+        return crate::uninstall::elevated_again(args).unwrap_or(1);
     }
     if !account::is_session_user() {
         log::line("setup: cannot switch the session under another account");
+        if quiet {
+            return OTHER_ACCOUNT;
+        }
         ui::tell(
             Icon::Warning,
             tr("Installez explorust depuis un compte administrateur", "Install explorust from an administrator account"),
@@ -39,6 +45,9 @@ pub fn run() -> u32 {
     }
     let exe = install::dir().join("explorust.exe");
     let (mode, needs_sign_in) = install_mode(&exe);
+    if quiet {
+        return update_installed(&exe, mode);
+    }
     let go = match mode {
         Mode::UpdateLive { preserves_files: true, .. } => tr(
             "Mettre à jour\nRedémarre explorust en quelques secondes, sans fermer la session.",
@@ -140,6 +149,23 @@ pub fn run() -> u32 {
         }
     }
     0
+}
+
+/// An update the settings window asked for and shows: no question and no dialog, the exit code says
+/// how it went. A session that fell back to Explorer stays there, with the new version in place.
+fn update_installed(exe: &Path, mode: Mode) -> u32 {
+    log::line(&format!("setup: update, {mode:?}"));
+    let code = crate::manage::install();
+    let Mode::UpdateLive { pid, .. } = mode else { return code };
+    if code != 0 {
+        return code;
+    }
+    match reload(exe, pid) {
+        Restart::Updated(_) => 0,
+        Restart::Deferred | Restart::Postponed => release::RESTARTS_LATER,
+        Restart::Windows(_) => release::WINDOWS_TOOK_OVER,
+        Restart::Unconfirmed => release::NOT_CONFIRMED,
+    }
 }
 
 fn install_mode(exe: &Path) -> (Mode, bool) {

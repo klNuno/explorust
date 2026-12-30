@@ -43,11 +43,56 @@ enum Fate {
 }
 
 /// The keys the panel got and that are still down: the app must not see them come up, nor repeat
-/// once the panel is closed.
-#[derive(Default)]
-struct Down(Vec<u32>);
+/// once the panel is closed. Stored as a 256-bit mask (Windows virtual keys are 0..=255) so the
+/// low-level keyboard hook never allocates or scans a heap vector.
+#[derive(Clone, Copy, Default)]
+struct Down {
+    bits: [u64; 4],
+    count: u16,
+}
 
 impl Down {
+    const fn new() -> Self {
+        Self { bits: [0; 4], count: 0 }
+    }
+
+    #[cfg(any(windows, test))]
+    fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    #[cfg(windows)]
+    fn clear(&mut self) {
+        self.bits = [0; 4];
+        self.count = 0;
+    }
+
+    fn contains(&self, vk: u32) -> bool {
+        vk < 256 && (self.bits[(vk >> 6) as usize] & (1u64 << (vk & 63))) != 0
+    }
+
+    fn insert(&mut self, vk: u32) {
+        if vk < 256 {
+            let slot = &mut self.bits[(vk >> 6) as usize];
+            let mask = 1u64 << (vk & 63);
+            if *slot & mask == 0 {
+                *slot |= mask;
+                self.count += 1;
+            }
+        }
+    }
+
+    fn remove(&mut self, vk: u32) {
+        if vk < 256 {
+            let slot = &mut self.bits[(vk >> 6) as usize];
+            let mask = 1u64 << (vk & 63);
+            if *slot & mask != 0 {
+                *slot &= !mask;
+                self.count -= 1;
+            }
+        }
+    }
+
     fn fate(&mut self, vk: u32, down: bool, held: Held, lent: bool) -> Fate {
         if vk == VK_PACKET {
             // A character a program typed: one down and one up each, all with this key.
@@ -57,16 +102,16 @@ impl Down {
                 (false, _) => Fate::On,
             };
         }
-        let known = self.0.contains(&vk);
+        let known = self.contains(vk);
         match (down, known) {
             (false, true) => {
-                self.0.retain(|k| *k != vk);
+                self.remove(vk);
                 Fate::Nobody
             }
             (false, false) => Fate::On,
             (true, _) if lent && ours(vk, held) => {
                 if !known {
-                    self.0.push(vk);
+                    self.insert(vk);
                 }
                 Fate::Panel { repeat: known }
             }
@@ -92,7 +137,9 @@ mod win {
     thread_local! {
         /// The window that gets the keys, 0 when none does.
         static WINDOW: Cell<isize> = const { Cell::new(0) };
-        static DOWN: RefCell<Down> = RefCell::default();
+        /// True while at least one lent key is still physically down.
+        static HAS_DOWN: Cell<bool> = const { Cell::new(false) };
+        static DOWN: RefCell<Down> = const { RefCell::new(Down::new()) };
     }
 
     fn post(window: isize, msg: u32, (wparam, lparam): (usize, isize)) -> bool {
@@ -117,7 +164,16 @@ mod win {
     /// Keeps the key from the app in front when it is the panel's.
     pub fn take(kb: &KBDLLHOOKSTRUCT, down: bool, held: Held) -> bool {
         let window = WINDOW.get();
-        let fate = DOWN.with(|d| d.borrow_mut().fate(kb.vkCode, down, held, window != 0));
+        // Common path across every program: nothing is lent and no lent key is still held down.
+        if window == 0 && !HAS_DOWN.get() {
+            return false;
+        }
+        let fate = DOWN.with(|d| {
+            let mut d = d.borrow_mut();
+            let fate = d.fate(kb.vkCode, down, held, window != 0);
+            HAS_DOWN.set(!d.is_empty());
+            fate
+        });
         let Fate::Panel { repeat } = fate else { return fate == Fate::Nobody };
         let key = LentKey {
             vk: kb.vkCode as u16,
@@ -131,9 +187,10 @@ mod win {
         if post(window, bus::MSG_LENT_KEY, key.pack()) {
             return true;
         }
-        crate::hook::log_line("lent keys: the window is gone or does not answer, they go on");
+        crate::activate::log_lent_window_gone();
         WINDOW.set(0);
-        DOWN.with(|d| *d.borrow_mut() = Down::default());
+        HAS_DOWN.set(false);
+        DOWN.with(|d| d.borrow_mut().clear());
         false
     }
 }
@@ -201,5 +258,25 @@ mod tests {
         }
         assert_eq!(d.fate(VK_PACKET, false, NONE, true), Fate::Nobody);
         assert_eq!(d.fate(VK_PACKET, true, NONE, false), Fate::On);
+    }
+
+    #[test]
+    fn bitset_tracks_multiple_keys_across_words() {
+        let mut d = Down::new();
+        assert!(d.is_empty());
+        // Keys spread across all four u64 words (0..63, 64..127, 128..191, 192..255).
+        let vks = [0x08u32, 0x30, 0x41, 0x60, 0xBA, 0xBE, 0xC0, 0xFE];
+        for &vk in &vks {
+            assert_eq!(d.fate(vk, true, NONE, true), Fate::Panel { repeat: false });
+            assert_eq!(d.fate(vk, true, NONE, true), Fate::Panel { repeat: true });
+        }
+        assert!(!d.is_empty());
+        for &vk in &vks {
+            assert_eq!(d.fate(vk, false, NONE, false), Fate::Nobody);
+        }
+        assert!(d.is_empty());
+        // Out-of-range virtual key never panics or corrupts state.
+        assert_eq!(d.fate(300, true, NONE, true), Fate::Panel { repeat: false });
+        assert!(d.is_empty());
     }
 }

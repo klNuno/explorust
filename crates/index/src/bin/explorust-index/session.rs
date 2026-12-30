@@ -19,15 +19,17 @@ use windows::Win32::System::JobObjects::{
 use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::Win32::System::Threading::{
     CREATE_NO_WINDOW, CreateEventW, CreateProcessW, DeleteProcThreadAttributeList,
-    EXTENDED_STARTUPINFO_PRESENT, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
-    OpenEventW, OpenProcess, PROC_THREAD_ATTRIBUTE_JOB_LIST, PROCESS_INFORMATION,
-    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
-    STARTUPINFOEXW, SYNCHRONIZATION_ACCESS_RIGHTS, SetEvent, UpdateProcThreadAttribute,
-    WaitForSingleObject,
+    EXTENDED_STARTUPINFO_PRESENT, INFINITE, InitializeProcThreadAttributeList,
+    LPPROC_THREAD_ATTRIBUTE_LIST, OpenEventW, OpenProcess, PROC_THREAD_ATTRIBUTE_JOB_LIST,
+    PROCESS_INFORMATION, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW, STARTUPINFOEXW, SYNCHRONIZATION_ACCESS_RIGHTS,
+    SetEvent, UpdateProcThreadAttribute, WaitForMultipleObjects, WaitForSingleObject,
 };
 use windows_core::{HSTRING, PCWSTR, PWSTR};
 
-const POLL_MS: u32 = 750;
+/// Polling cadence only when waiting for a shell to appear or return during a reload.
+const ABSENT_POLL_MS: u32 = 2000;
+const GRACE_POLL_MS: u32 = 500;
 const RELOAD_GRACE: Duration = Duration::from_secs(6);
 const RETRY: Duration = Duration::from_secs(5);
 const SYNC: SYNCHRONIZATION_ACCESS_RIGHTS = SYNCHRONIZATION_ACCESS_RIGHTS(0x0010_0000);
@@ -65,6 +67,7 @@ impl Event {
 
 pub struct Notices {
     pub stop: Event,
+    pub wake: Event,
     pub session: Event,
     pub volume: Event,
 }
@@ -73,6 +76,7 @@ impl Notices {
     pub fn new() -> windows_core::Result<Self> {
         Ok(Self {
             stop: Event::create(PCWSTR::null())?,
+            wake: Event::create(PCWSTR::null())?,
             session: Event::create(SESSION_CHANGE)?,
             volume: Event::create(VOLUME_CHANGE)?,
         })
@@ -112,9 +116,16 @@ pub fn run_worker() -> u32 {
     0
 }
 
+fn process_alive(handle: &OwnedHandle) -> bool {
+    // SAFETY: a zero-time wait on a live process handle we own.
+    unsafe { WaitForSingleObject(raw(handle), 0) == WAIT_TIMEOUT }
+}
+
 /// Toolhelp enumerates all user sessions, including disconnected sessions with a live shell.
 /// Check the image path to distinguish the installed shell from another copy with the same name.
-fn shell_running(path: &Path) -> windows_core::Result<bool> {
+/// Returns a SYNCHRONIZE handle to a live shell process so the supervisor can sleep until it exits
+/// instead of rescanning the OS process table.
+fn find_shell(path: &Path) -> windows_core::Result<Option<OwnedHandle>> {
     // SAFETY: the snapshot and each process handle are local and closed on every exit path.
     unsafe {
         let snapshot = owned(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)?);
@@ -135,7 +146,7 @@ fn shell_running(path: &Path) -> windows_core::Result<bool> {
                 && ProcessIdToSessionId(entry.th32ProcessID, &mut session).is_ok()
                 && session != 0
                 && let Ok(process) = OpenProcess(
-                    PROCESS_QUERY_LIMITED_INFORMATION,
+                    PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
                     false,
                     entry.th32ProcessID,
                 )
@@ -153,13 +164,14 @@ fn shell_running(path: &Path) -> windows_core::Result<bool> {
                     && std::ffi::OsString::from_wide(&image[..len as usize])
                         .to_string_lossy()
                         .eq_ignore_ascii_case(&path.to_string_lossy())
+                    && process_alive(&process)
                 {
-                    return Ok(true);
+                    return Ok(Some(process));
                 }
             }
             if let Err(e) = Process32NextW(raw(&snapshot), &mut entry) {
                 return if e.code() == windows::Win32::Foundation::ERROR_NO_MORE_FILES.to_hresult() {
-                    Ok(false)
+                    Ok(None)
                 } else {
                     Err(e)
                 };
@@ -245,8 +257,7 @@ impl Worker {
     }
 
     fn running(&self) -> bool {
-        // SAFETY: a zero-time wait on the process handle retained above.
-        unsafe { WaitForSingleObject(raw(&self.process), 0) == WAIT_TIMEOUT }
+        process_alive(&self.process)
     }
 }
 
@@ -262,10 +273,11 @@ impl Drop for Worker {
     }
 }
 
-pub fn supervise(stop: &Event, stopping: &AtomicBool) -> io::Result<()> {
+pub fn supervise(notices: &Notices, stopping: &AtomicBool) -> io::Result<()> {
     let exe = std::env::current_exe()?;
     let shell = exe.with_file_name("explorust.exe");
     let mut worker: Option<Worker> = None;
+    let mut shell_proc: Option<OwnedHandle> = None;
     let mut absent_since: Option<Instant> = None;
     let mut retry_at = Instant::now();
     while !stopping.load(Ordering::Acquire) {
@@ -275,33 +287,78 @@ pub fn supervise(stop: &Event, stopping: &AtomicBool) -> io::Result<()> {
             retry_at = now + RETRY;
             log::line("index: worker exited; will restart if the shell is running");
         }
-        match shell_running(&shell) {
-            Ok(true) => {
-                absent_since = None;
-                if worker.is_none() && now >= retry_at {
-                    match Worker::start(&exe) {
-                        Ok(w) => {
-                            log::line("index: explorust shell detected, worker started");
-                            worker = Some(w);
-                        }
-                        Err(e) => {
-                            log::line(&format!("index: failed to start worker: {e}"));
-                            retry_at = now + RETRY;
-                        }
+        if shell_proc.as_ref().is_some_and(|p| !process_alive(p)) {
+            shell_proc = None;
+        }
+        if shell_proc.is_none() {
+            match find_shell(&shell) {
+                Ok(found) => shell_proc = found,
+                Err(e) => {
+                    log::line(&format!("index: process scan failed: {e}"));
+                }
+            }
+        }
+        if shell_proc.is_some() {
+            absent_since = None;
+            if worker.is_none() && now >= retry_at {
+                match Worker::start(&exe) {
+                    Ok(w) => {
+                        log::line("index: explorust shell detected, worker started");
+                        worker = Some(w);
+                    }
+                    Err(e) => {
+                        log::line(&format!("index: failed to start worker: {e}"));
+                        retry_at = now + RETRY;
                     }
                 }
             }
-            Ok(false) if worker.is_some() => {
-                let absent = absent_since.get_or_insert(now);
-                if now.duration_since(*absent) >= RELOAD_GRACE {
-                    worker = None;
-                    log::line("index: no explorust shell remains, worker stopped");
-                }
+        } else if worker.is_some() {
+            let absent = absent_since.get_or_insert(now);
+            if now.duration_since(*absent) >= RELOAD_GRACE {
+                worker = None;
+                absent_since = None;
+                log::line("index: no explorust shell remains, worker stopped");
             }
-            _ => {}
         }
-        // SAFETY: the stop event is owned by the service and outlives this loop.
-        if unsafe { WaitForSingleObject(raw(&stop.0), POLL_MS) } == WAIT_OBJECT_0 {
+
+        // Steady state (both shell and worker live): block on [stop, shell, worker] with INFINITE
+        // timeout so the supervisor wakes 0 times while idle.
+        let mut handles = [raw(&notices.stop.0), HANDLE::default(), HANDLE::default(), HANDLE::default()];
+        let mut count = 1usize;
+        let timeout_ms = match (&shell_proc, &worker) {
+            (Some(sp), Some(w)) => {
+                handles[count] = raw(sp);
+                count += 1;
+                handles[count] = raw(&w.process);
+                count += 1;
+                INFINITE
+            }
+            (Some(sp), None) => {
+                // Waiting for `retry_at` to restart a crashed worker; wake early if the shell exits.
+                handles[count] = raw(sp);
+                count += 1;
+                retry_at.saturating_duration_since(Instant::now()).as_millis().min(u32::MAX as u128) as u32
+            }
+            (None, Some(w)) => {
+                // Reload grace window: wake if a session changes, the worker exits, or grace expires.
+                handles[count] = raw(&notices.wake.0);
+                count += 1;
+                handles[count] = raw(&w.process);
+                count += 1;
+                let left = RELOAD_GRACE.saturating_sub(absent_since.map_or(Duration::ZERO, |t| t.elapsed()));
+                (left.as_millis().min(GRACE_POLL_MS as u128) as u32).max(1)
+            }
+            (None, None) => {
+                // No shell running yet: wake immediately on session logon/change or check every 2 s.
+                handles[count] = raw(&notices.wake.0);
+                count += 1;
+                ABSENT_POLL_MS
+            }
+        };
+        // SAFETY: every handle in `handles[..count]` is owned by `notices`, `shell_proc`, or `worker`
+        // and stays valid for the duration of the wait.
+        let wait = unsafe { WaitForMultipleObjects(&handles[..count], false, timeout_ms) };
+        if wait == WAIT_OBJECT_0 {
             break;
         }
     }
