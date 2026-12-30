@@ -679,9 +679,7 @@ pub fn show(hwnd: HWND) -> Shown {
 /// Puts a window on screen in the shell's window list.
 pub fn list(hwnd: HWND, place: &Pidl) {
     let listing = shellwindows::register(hwnd, place);
-    if with(hwnd, |f| f.listing = listing).is_none() && let Some(listing) = listing {
-        listing.revoke();
-    }
+    with(hwnd, |f| f.listing = listing);
 }
 
 /// Lays the window out, and paints it when it comes back from minimized. False when its frame is
@@ -988,13 +986,13 @@ impl Frame {
     /// The window list follows the active tab.
     fn tell_list(&self) {
         // Results are not the folder: a program that opens it gets a window that shows it.
-        if let Some(listing) = self.listing && self.tab().is_some_and(|t| !t.query.is_empty()) {
+        if let Some(listing) = &self.listing && self.tab().is_some_and(|t| !t.query.is_empty()) {
             if let Some(results) = Pidl::parse("search-ms:") {
                 listing.navigate(&results);
             }
             return;
         }
-        if let (Some(listing), Some(p)) = (self.listing, self.tab().and_then(|t| t.history.current())) {
+        if let (Some(listing), Some(p)) = (&self.listing, self.tab().and_then(|t| t.history.current())) {
             listing.navigate(p);
         }
     }
@@ -2427,18 +2425,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     return DefWindowProcW(hwnd, msg, wp, lp);
                 }
                 let active = (wp.0 & 0xffff) != 0;
-                let listing = with(hwnd, |f| {
+                with(hwnd, |f| {
                     let changed = f.window_active != active;
                     f.window_active = active;
                     f.hide_tip();
                     if changed {
                         f.draw();
                     }
-                    f.listing
+                    if let Some(listing) = &f.listing {
+                        listing.activated(active);
+                    }
                 });
-                if let Some(Some(listing)) = listing {
-                    listing.activated(active);
-                }
                 DefWindowProcW(hwnd, msg, wp, lp)
             }
             // A minimized window has no client area: panes laid out in it come back white until they
@@ -2619,9 +2616,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 if msg == WM_CLOSE || wp.0 & 0xfff0 == SC_CLOSE as usize => {
                 let _ = ShowWindow(hwnd, SW_HIDE);
                 // No program finds the window while it closes.
-                if let Some(Some(listing)) = with(hwnd, |f| f.listing.take()) {
-                    listing.revoke();
-                }
+                with(hwnd, |f| f.listing.take());
                 PostQuitMessage(0);
                 LRESULT(0)
             }
@@ -2631,7 +2626,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let _ = windows::Win32::System::DataExchange::RemoveClipboardFormatListener(hwnd);
                 BROWSES.with(|pending| pending.borrow_mut().retain(|(window, _, _)| *window != hwnd));
                 NAVIGATION.with(|pending| pending.borrow_mut().retain(|(window, _, _)| *window != hwnd));
-                if let Some(Some(listing)) = with(hwnd, |f| {
+                with(hwnd, |f| {
                     f.new_tabs.close();
                     f.operations.take();
                     f.search_worker.take();
@@ -2646,10 +2641,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     f.icon_cache.clear();
                     f.tabs.clear();
                     f.reload_folder.lock().unwrap().take();
-                    f.listing.take()
-                }) {
-                    listing.revoke();
-                }
+                    f.listing.take();
+                });
                 FRAMES.with(|f| f.borrow_mut().retain(|(h, _)| *h != hwnd));
                 PostQuitMessage(0);
                 LRESULT(0)

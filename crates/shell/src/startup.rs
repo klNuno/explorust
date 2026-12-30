@@ -57,8 +57,20 @@ pub fn run(ack: Option<&str>) -> i32 {
     0
 }
 
-/// What the startup apps, when they are still to come, will add to the desktop's look.
+/// What the startup apps, when they are still to come, will add to the desktop's look. A program on
+/// a network that is away answers after many seconds: the desktop does not wait for that.
 pub fn awaited() -> Awaited {
+    let (tx, rx) = mpsc::sync_channel(1);
+    if let Err(e) = thread::Builder::new().name("startup-look".into()).spawn(move || tx.send(look_for_awaited())) {
+        log::line(&format!("startup: no thread to look for Smooth and live wallpapers: {e}"));
+    }
+    rx.recv_timeout(LOOK_LIMIT).unwrap_or_else(|e| {
+        log::line(&format!("startup: Smooth and live wallpapers not looked for in time: {e}"));
+        Awaited::default()
+    })
+}
+
+fn look_for_awaited() -> Awaited {
     let mut awaited = Awaited::default();
     if registry::claimed() {
         return awaited;
@@ -73,6 +85,7 @@ pub fn awaited() -> Awaited {
     awaited
 }
 
+const LOOK_LIMIT: Duration = Duration::from_secs(1);
 const LAUNCH_GRACE: Duration = Duration::from_secs(2);
 /// A little more than the shell gives the first ones to show.
 const WELCOME_LIMIT: Duration = Duration::from_secs(7);
@@ -126,7 +139,7 @@ fn launch_all() {
         }
     }
     let (first, others): (Vec<_>, Vec<_>) =
-        run_entries(safe_mode).into_iter().partition(|entry| entry.draws_the_desktop().is_some());
+        run_entries(safe_mode).into_iter().partition(Entry::names_a_desktop_program);
     for entry in first {
         entry.launch(&mut batch, profile.as_deref());
     }
@@ -197,11 +210,15 @@ fn entries(root: HKEY, subkey: &str, view: registry::View, once: bool, safe_mode
 }
 
 impl Entry {
+    /// By the text of its command alone, without a look at any file.
+    fn names_a_desktop_program(&self) -> bool {
+        startup_rules::names_a_desktop_program(&String::from_utf16_lossy(&self.command))
+    }
+
     /// The program its command names, when it is one of those that draw the desktop. The text
-    /// decides first: finding the program in an unquoted command looks for files, and one on a
-    /// network that is away would hold the Welcome screen and all the other entries.
+    /// decides first: finding the program in an unquoted command looks for files.
     fn draws_the_desktop(&self) -> Option<String> {
-        if !startup_rules::names_a_desktop_program(&String::from_utf16_lossy(&self.command)) {
+        if !self.names_a_desktop_program() {
             return None;
         }
         let program = String::from_utf16_lossy(split_command(trim_spaces(&self.command)).0);
