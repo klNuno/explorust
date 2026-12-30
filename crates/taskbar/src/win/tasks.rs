@@ -7,7 +7,7 @@ use shelldata::items;
 use windows::Win32::Foundation::{HWND, LPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowExW, GA_ROOT, GW_OWNER, GWL_EXSTYLE, GetAncestor, GetClassNameW, GetWindow, GetWindowLongW,
-    GetWindowThreadProcessId, IsWindowVisible, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    GetWindowThreadProcessId, IsHungAppWindow, IsWindowVisible, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 use windows_core::{BOOL, w};
 
@@ -149,11 +149,16 @@ impl Window {
             return None;
         }
         let app_pid = if app_frame { self.core_pid } else { Some(self.pid) };
-        let id = items::window_app_id(hwnd).or_else(|| {
-            let pid = app_pid?;
-            resolver.and_then(|r| r.explicit_id(pid, (!app_frame).then_some(hwnd)))
-                .or_else(|| items::process_app_id(pid))
-        });
+        // SAFETY: reads the window's hung flag without sending messages to its thread.
+        let hung = unsafe { IsHungAppWindow(hwnd).as_bool() };
+        let id = (!hung)
+            .then(|| items::window_app_id(hwnd))
+            .flatten()
+            .or_else(|| {
+                let pid = app_pid?;
+                resolver.and_then(|r| r.explicit_id(pid, (!app_frame && !hung).then_some(hwnd)))
+                    .or_else(|| items::process_app_id(pid))
+            });
         // An empty UWP frame should never get a button for ApplicationFrameHost.exe.
         let id = id.or_else(|| (!app_frame && !exe.is_empty()).then(|| exe.clone()))?;
         Some(Task { key: id.to_lowercase(), id, exe })

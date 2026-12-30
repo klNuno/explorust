@@ -173,6 +173,18 @@ impl Side {
         changed
     }
 
+    pub fn set_volume(&mut self, volume: Option<(f32, bool)>) -> bool {
+        self.set_status(Status { volume, ..self.status })
+    }
+
+    pub fn set_net(&mut self, net: super::status::Net) -> bool {
+        self.set_status(Status { net, ..self.status })
+    }
+
+    pub fn set_battery(&mut self, battery: Option<(u8, bool)>) -> bool {
+        self.set_status(Status { battery, ..self.status })
+    }
+
     pub fn refresh_status_tip(&mut self, cx: &Ctx) {
         if self.tip.is_some() && self.tip_hover == Some(Tip::Status) {
             self.tip = None;

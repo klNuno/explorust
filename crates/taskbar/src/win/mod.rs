@@ -10,6 +10,7 @@ mod drops;
 mod embedded;
 mod focus_back;
 mod fullscreen;
+mod icon_worker;
 mod input_switch;
 mod input_switch_band;
 mod shell_displays;
