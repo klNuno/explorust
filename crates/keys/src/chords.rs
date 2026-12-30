@@ -143,6 +143,12 @@ pub fn opens_start(vk: u32, ctrl: bool, shift: bool, alt: bool) -> bool {
     vk == VK_ESC && ctrl && !shift && !alt
 }
 
+/// Commands that open Start or Search: keys typed right after the chord are held until Start
+/// takes the foreground (or the 1000 ms safety timer ends the hold).
+pub fn holds_for_start(cmd: Command) -> bool {
+    matches!(cmd, Command::StartToggle | Command::Search)
+}
+
 /// Ctrl+Alt+Shift+F12: the guard's escape to plain explorer.
 pub fn is_escape(vk: u32, ctrl: bool, alt: bool, shift: bool) -> bool {
     vk == VK_F12 && ctrl && alt && shift
@@ -240,6 +246,15 @@ mod tests {
         assert_eq!(WIN_A.map(|(vk, _)| vk), [VK_LWIN, VK_A, VK_A, VK_LWIN]);
         assert_eq!(WIN_A.map(|(_, up)| up), [false, false, true, true]);
         assert_eq!(win_chord(VK_A, false, false, false), None);
+    }
+
+    #[test]
+    fn start_and_search_commands_hold_early_keys() {
+        assert!(holds_for_start(Command::StartToggle));
+        assert!(holds_for_start(Command::Search));
+        assert!(!holds_for_start(Command::FilesOpen));
+        assert!(!holds_for_start(Command::TaskbarNth));
+        assert!(!holds_for_start(Command::SwitcherNext));
     }
 
     #[test]

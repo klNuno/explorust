@@ -126,7 +126,10 @@ pub fn spawn_for_shell(shell: u32, log_line: fn(&str)) -> Result<Hook, String> {
             while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
                 if msg.hwnd.is_invalid() && msg.message == MSG_REGRANT {
                     if TAP_PENDING.swap(false, Relaxed) {
-                        post(Command::StartToggle, 0);
+                        hold::start();
+                        if !post(Command::StartToggle, 0) {
+                            hold::end();
+                        }
                     } else {
                         grant();
                     }
@@ -254,9 +257,17 @@ fn key(vk: u32, down: bool, alt: bool) -> Option<LRESULT> {
     let (ctrl, shift, alt_down) = (CTRL.load(Relaxed), SHIFT.load(Relaxed), alt || ALT.load(Relaxed));
     // A key held down repeats: these two would open and close, or ask again.
     let held = SWALLOWED.load(Relaxed) == vk;
-    let starts = || held || !yielded::wants(yielded::WIN_CHORDS) && post(Command::StartToggle, 0);
-    if !WIN.load(Relaxed) && opens_start(vk, ctrl, shift, alt_down) && starts() {
-        return Some(swallow(vk));
+    if !WIN.load(Relaxed) && opens_start(vk, ctrl, shift, alt_down) {
+        if held {
+            return Some(swallow(vk));
+        }
+        if !yielded::wants(yielded::WIN_CHORDS) {
+            hold::start();
+            if post(Command::StartToggle, 0) {
+                return Some(swallow(vk));
+            }
+            hold::end();
+        }
     }
     if WIN.load(Relaxed) {
         WIN_USED.store(true, Relaxed);
@@ -265,6 +276,10 @@ fn key(vk: u32, down: bool, alt: bool) -> Option<LRESULT> {
             return None;
         }
         let (cmd, arg) = win_chord(vk, ctrl, shift, alt_down)?;
+        let hold_start = !held && holds_for_start(cmd);
+        if hold_start {
+            hold::start();
+        }
         let handled = held && cmd == Command::TaskbarNthAdmin || post(cmd, arg);
         if handled {
             WIN_ANSWERED.store(true, Relaxed);
@@ -275,6 +290,9 @@ fn key(vk: u32, down: bool, alt: bool) -> Option<LRESULT> {
                 ALT_MASK.store(!ALT_MASK_OFF.load(Relaxed), Relaxed);
             }
         } else {
+            if hold_start {
+                hold::end();
+            }
             crate::activate::log_no_owner(cmd, vk);
         }
         return handled.then(|| swallow(vk));
