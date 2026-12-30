@@ -176,10 +176,14 @@ impl Pen<'_> {
             }
             Update::Updated(version) => (format!("{} {version}.", tr(fr, "Updated to", "Mis à jour en")), None),
             Update::Cancelled(version) => (tr(fr, "Nothing was installed.", "Rien n’a été installé.").into(), Some((newer(version), Action::Update))),
-            Update::Failed(Some(_)) => (
-                tr(fr, "The update did not finish.", "La mise à jour n’a pas abouti.").into(),
-                Some((tr(fr, "Try again", "Réessayer").to_string(), Action::Update)),
-            ),
+            // Looked for again first: the release may have changed, or be in place after all.
+            Update::Failed(Some(why)) => {
+                self.label(why, Font::Small, Rect::new(r.x, r.y + 60.0, r.w, 18.0), kit::TEXT_SECOND);
+                (
+                    tr(fr, "The update did not finish.", "La mise à jour n’a pas abouti.").into(),
+                    Some((tr(fr, "Try again", "Réessayer").to_string(), Action::Check)),
+                )
+            }
             Update::Failed(None) => (
                 tr(fr, "The latest version could not be read. Is the network on?", "La dernière version n’a pas pu être lue. Le réseau est-il actif ?").into(),
                 Some((tr(fr, "Try again", "Réessayer").to_string(), Action::Check)),
@@ -192,7 +196,9 @@ impl Pen<'_> {
             right -= w + 16.0;
         }
         let line = |y: f32, h: f32| Rect::new(r.x, r.y + y, right - r.x, h);
-        self.label(concat!("explorust ", env!("CARGO_PKG_VERSION")), Font::Title, line(12.0, 30.0), kit::TEXT);
+        // The program that ran the update stays the old one until its window closes.
+        let own = if let Update::Updated(version) = &self.m.update { version } else { env!("CARGO_PKG_VERSION") };
+        self.label(&format!("explorust {own}"), Font::Title, line(12.0, 30.0), kit::TEXT);
         self.label(&text, Font::Small, line(42.0, 20.0), kit::TEXT_SECOND);
     }
 

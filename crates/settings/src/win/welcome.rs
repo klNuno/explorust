@@ -6,6 +6,13 @@ use std::time::Duration;
 /// After a rehearsal the guard takes the presses of the next ten seconds for real ones.
 const REAL: Duration = Duration::from_secs(12);
 
+/// When the guard was asked to listen, as it counts it, and when it was last let go.
+#[derive(Clone, Copy)]
+pub(super) struct Armed {
+    since: Instant,
+    last: Instant,
+}
+
 impl Window {
     /// Shows `step`; None ends the welcome. True when the window has to close with it.
     pub(super) fn show_step(&mut self, step: Option<Step>) -> bool {
@@ -41,22 +48,33 @@ impl Window {
         if self.model.page != Page::Welcome(Step::Keys) || !self.active || real {
             return;
         }
-        self.practice = practice::Practice::open(self.hwnd);
+        let since = self.armed.filter(|armed| armed.last.elapsed() < practice::UNSEEN).map_or_else(Instant::now, |armed| armed.since);
+        let room = practice::ROOM.saturating_sub(since.elapsed());
+        self.practice = practice::Practice::open(self.hwnd, room);
+        self.armed = self.practice.is_some().then(|| Armed { since, last: Instant::now() });
         self.model.rehearsal = if self.practice.is_some() { Rehearsal::Open } else { Rehearsal::None };
     }
 
     /// The keys are real from here on.
     pub(super) fn end_rehearsal(&mut self) {
-        self.practice = None;
+        self.disarm();
         self.model.held = [false; 4];
         if self.model.rehearsal == Rehearsal::Open {
             self.model.rehearsal = Rehearsal::Ready;
         }
     }
 
+    fn disarm(&mut self) -> Option<practice::Practice> {
+        let practice = self.practice.take()?;
+        if let Some(armed) = &mut self.armed {
+            armed.last = Instant::now();
+        }
+        Some(practice)
+    }
+
     /// The guard heard the keys, or their time is over.
     pub(super) fn rehearsed(&mut self) {
-        let Some(practice) = self.practice.take() else { return };
+        let Some(practice) = self.disarm() else { return };
         if practice.heard() {
             self.heard = Some(Instant::now());
             self.model.rehearsal = Rehearsal::Heard;

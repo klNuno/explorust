@@ -105,6 +105,7 @@ struct Window {
     /// Opened for the welcome alone: it closes with it.
     first_run: bool,
     practice: Option<practice::Practice>,
+    armed: Option<welcome::Armed>,
     /// When the guard last heard the way out rehearsed.
     heard: Option<Instant>,
 }
@@ -311,6 +312,7 @@ pub fn run() -> Result<()> {
                 under,
                 first_run: start == Start::Welcome,
                 practice: None,
+                armed: None,
                 heard: None,
             })
         });
@@ -323,6 +325,8 @@ pub fn run() -> Result<()> {
                 -1 => return Err(windows_core::Error::from_thread()),
                 0 => break,
                 _ => {
+                    // For the characters of Alt+Space, which opens the window's menu.
+                    let _ = TranslateMessage(&message);
                     DispatchMessageW(&message);
                 }
             }
@@ -394,7 +398,10 @@ impl Window {
                 }
                 if std::mem::take(&mut self.first_run) {
                     self.model.update = update::opened(self.hwnd, &self.exe);
+                } else if !matches!(self.model.update, Update::Checking | Update::Working { .. }) {
+                    self.activate(Action::Check);
                 }
+                self.model.focused = None;
                 self.go(page);
                 self.redraw();
             }

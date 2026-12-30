@@ -5,12 +5,16 @@
 use super::*;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 use windows::Win32::System::Threading::{
     CreateEventW, EVENT_MODIFY_STATE, OpenEventW, ResetEvent, SYNCHRONIZATION_SYNCHRONIZE, SetEvent, WaitForMultipleObjects,
 };
 
 /// Shorter than the guard's minute: the page never invites to press what would leave.
-const ROOM_MS: u32 = 50_000;
+pub(super) const ROOM: Duration = Duration::from_secs(50);
+/// The guard looks at its event twice a second: taken back and set again within this, it still counts
+/// its minute from the first time.
+pub(super) const UNSEEN: Duration = Duration::from_secs(1);
 
 struct Events {
     asked: HANDLE,
@@ -32,7 +36,7 @@ impl Drop for Events {
     }
 }
 
-/// The guard listens as long as this lives, [`ROOM_MS`] at most.
+/// The guard listens as long as this lives, for the `room` it was given at most.
 pub(super) struct Practice {
     events: Arc<Events>,
     heard: Arc<AtomicBool>,
@@ -40,7 +44,7 @@ pub(super) struct Practice {
 
 impl Practice {
     /// None when this guard has no rehearsal. [`WM_PRACTICE`] tells `hwnd` that it is over.
-    pub(super) fn open(hwnd: HWND) -> Option<Self> {
+    pub(super) fn open(hwnd: HWND, room: Duration) -> Option<Self> {
         let open = |name: PCWSTR| {
             // SAFETY: a plain open by name; the event belongs to the guard.
             unsafe { OpenEventW(EVENT_MODIFY_STATE | SYNCHRONIZATION_SYNCHRONIZE, false, name) }.ok()
@@ -58,7 +62,7 @@ impl Practice {
             std::thread::Builder::new()
                 .name("settings-practice".into())
                 .spawn(move || {
-                    let end = WaitForMultipleObjects(&[theirs.heard, theirs.stop], false, ROOM_MS);
+                    let end = WaitForMultipleObjects(&[theirs.heard, theirs.stop], false, room.as_millis() as u32);
                     if end.0 == WAIT_OBJECT_0.0 + 1 {
                         return;
                     }

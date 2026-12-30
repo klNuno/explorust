@@ -11,7 +11,7 @@ pub enum Update {
     Working { version: String, step: Step, done: f32 },
     /// The version that was just installed.
     Updated(String),
-    /// The version to try again, none when the check itself failed.
+    /// What the guard says went wrong, none when the check itself failed.
     Failed(Option<String>),
     /// The administrator prompt was refused.
     Cancelled(String),
@@ -54,7 +54,7 @@ pub fn progress(text: &str, version: &str) -> Option<Update> {
         "installing" => at(Step::Installing, 0.8, 0.2),
         "done" => Update::Updated(version),
         "cancelled" => Update::Cancelled(version),
-        _ => Update::Failed(Some(version)),
+        _ => Update::Failed(Some(v.get("error").and_then(Value::as_str).unwrap_or_default().to_string())),
     })
 }
 
@@ -119,7 +119,7 @@ mod tests {
         let end = |state: &str| progress(&format!(r#"{{"state":"{state}","percent":0,"error":"x"}}"#), "0.2.5");
         assert_eq!(end("done"), Some(Update::Updated("0.2.5".into())));
         assert_eq!(end("cancelled"), Some(Update::Cancelled("0.2.5".into())));
-        assert_eq!(end("failed"), Some(Update::Failed(Some("0.2.5".into()))));
+        assert_eq!(end("failed"), Some(Update::Failed(Some("x".into()))));
         assert_eq!(progress("{\"state\":\"down", "0.2.5"), None, "half written: asked again");
     }
 

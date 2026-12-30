@@ -119,7 +119,7 @@ impl Window {
             Action::Fallback => return Some(After::Guard(self.guard(), "--fallback")),
             Action::Uninstall => return Some(After::Guard(self.guard(), "--uninstall")),
             Action::Update => {
-                if let Update::Available { version, .. } | Update::Cancelled(version) | Update::Failed(Some(version)) = &self.model.update {
+                if let Update::Available { version, .. } | Update::Cancelled(version) = &self.model.update {
                     let version = version.clone();
                     update::install(self.hwnd, self.guard(), version.clone());
                     self.model.update = Update::Working { version, step: settings::update::Step::Downloading, done: 0.0 };
@@ -402,6 +402,10 @@ pub(super) unsafe extern "system" fn window_proc(
             }
             WM_KEYDOWN => {
                 let key = VIRTUAL_KEY(wp.0 as u16);
+                // Held down, a button is pressed once.
+                if lp.0 & (1 << 30) != 0 && matches!(key, VK_RETURN | VK_SPACE) {
+                    return LRESULT(0);
+                }
                 run(hwnd, with(|ui| if ui.hold(key, true) { None } else { ui.key(key) }).flatten());
             }
             WM_SYSKEYDOWN if wp.0 as u16 == VK_F4.0 => run(hwnd, Some(After::Chrome(Chrome::Close))),

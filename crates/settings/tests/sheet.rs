@@ -249,12 +249,12 @@ fn every_state_of_the_update_and_of_the_rehearsal_fits() {
         ("installing", Update::Working { version: v(), step: Work::Installing, done: 0.9 }),
         ("updated", Update::Updated(v())),
         ("cancelled", Update::Cancelled(v())),
-        ("failed", Update::Failed(Some(v()))),
+        ("failed", Update::Failed(Some("Sign in with an administrator account to update".into()))),
         ("offline", Update::Failed(None)),
     ];
     for fr in [false, true] {
         for (name, update) in states.clone() {
-            let waits = matches!(update, Update::Available { .. } | Update::Cancelled(_) | Update::Failed(Some(_)));
+            let waits = matches!(update, Update::Available { .. } | Update::Cancelled(_));
             let mut m = model(Page::Explorust, fr);
             m.update = update;
             m.hovered = Some(Action::Update);

@@ -9,10 +9,10 @@ use std::path::Path;
 use std::process::{Child, Stdio};
 use std::sync::Mutex;
 use std::time::Duration;
-use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+use windows::Win32::System::Threading::{CREATE_NO_WINDOW, OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
 
 const LOOK: Duration = Duration::from_millis(150);
-/// An installation that writes nothing for this long is over, whatever it said last.
+/// An installation that writes nothing for this long, with no guard at work, is over.
 const QUIET: Duration = Duration::from_secs(60);
 /// The same once the guard's process has ended.
 const LAST_WORD: Duration = Duration::from_secs(5);
@@ -67,7 +67,7 @@ fn guard(path: &Path) -> Command {
 pub(super) fn opened(hwnd: HWND, exe: &Path) -> Update {
     let text = |path: Option<PathBuf>| std::fs::read_to_string(path?).ok();
     let marker = text(asked());
-    let file = if marker.is_some() && !quiet(QUIET) { text(state()) } else { None };
+    let file = if marker.is_some() && !(quiet(QUIET) && idle()) { text(state()) } else { None };
     match found(marker.as_deref(), env!("CARGO_PKG_VERSION"), file.as_deref()) {
         Found::Updated(version) => {
             forget();
@@ -113,9 +113,22 @@ pub(super) fn install(hwnd: HWND, path: PathBuf, version: String) {
         }
         match guard(&path).args(["--update-install", &version]).stdout(Stdio::null()).spawn() {
             Ok(child) => follow(to, version, Some(child)),
-            Err(_) => tell(to, Update::Failed(Some(version))),
+            Err(e) => tell(to, Update::Failed(Some(e.to_string()))),
         }
     });
+}
+
+/// No guard holds its update lock. It keeps it while the administrator prompt or the installer is
+/// up, for as long as they take, and writes nothing meanwhile.
+fn idle() -> bool {
+    // SAFETY: opened by name and closed at once; only whether it exists matters.
+    match unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, w!(r"Local\explorust-update")) } {
+        Ok(lock) => {
+            let _ = unsafe { CloseHandle(lock) };
+            false
+        }
+        Err(_) => true,
+    }
 }
 
 /// Nothing was written for this long.
@@ -131,7 +144,7 @@ fn follow(to: isize, version: String, mut child: Option<Child>) {
         // Asked first: what the guard wrote before it ended is still read.
         let ended = match &mut child {
             Some(child) => !matches!(child.try_wait(), Ok(None)) && quiet(LAST_WORD),
-            None => quiet(QUIET),
+            None => quiet(QUIET) && idle(),
         };
         let now = state().and_then(|path| std::fs::read_to_string(path).ok()).and_then(|text| progress(&text, &version));
         match now {
@@ -144,7 +157,7 @@ fn follow(to: isize, version: String, mut child: Option<Child>) {
             }
             _ if ended => {
                 forget();
-                return tell(to, Update::Failed(Some(version)));
+                return tell(to, Update::Failed(Some(String::new())));
             }
             Some(news) if told.as_ref() != Some(&news) => {
                 tell(to, news.clone());
