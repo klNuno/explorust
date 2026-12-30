@@ -130,17 +130,35 @@ pub fn set_uninstall_entry(values: &[(&str, &str)], dwords: &[(&str, u32)]) -> R
 }
 
 pub fn delete_uninstall_entry() -> Result<bool, String> {
-    let key = HSTRING::from(UNINSTALL);
+    delete_tree(UNINSTALL, "the uninstall entry")
+}
+
+/// Deletes a machine-wide key this program created; false when it is absent.
+fn delete_tree(key: &str, what: &str) -> Result<bool, String> {
+    let key = HSTRING::from(key);
     // SAFETY: deletes a key this program created.
     let rc = unsafe { RegDeleteTreeW(HKEY_LOCAL_MACHINE, &key) };
     if rc == ERROR_FILE_NOT_FOUND {
         return Ok(false);
     }
-    rc.ok().map(|_| true).map_err(|e| format!("delete the uninstall entry: {e}"))
+    rc.ok().map(|_| true).map_err(|e| format!("delete {what}: {e}"))
 }
 
 pub fn has_uninstall_entry() -> bool {
     get_sz(HKEY_LOCAL_MACHINE, UNINSTALL, "UninstallString").is_some()
+}
+
+/// Lets explorust.exe keep Windows' app list up to date when Explorer is not the shell (why:
+/// `crates/shell/src/app_list.rs`). appresolver.dll looks the running program up by name here, under
+/// HKLM (elevated only).
+const APP_LIST_HOST: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\ShellPrograms\explorust.exe";
+
+pub fn set_app_list_host() -> Result<(), String> {
+    set_dword(HKEY_LOCAL_MACHINE, APP_LIST_HOST, "AppResolverHostProcess", 1)
+}
+
+pub fn delete_app_list_host() -> Result<bool, String> {
+    delete_tree(APP_LIST_HOST, "the app list role")
 }
 
 /// The accounts that turned explorust on, one value per SID under HKLM (elevated only): an

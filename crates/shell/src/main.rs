@@ -32,6 +32,8 @@ mod actions;
 #[allow(dead_code)]
 mod app_host;
 #[cfg(target_os = "windows")]
+mod app_list;
+#[cfg(target_os = "windows")]
 mod app_runtime;
 #[cfg(target_os = "windows")]
 mod components;

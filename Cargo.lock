@@ -1942,6 +1942,7 @@ dependencies = [
  "taskbar",
  "uwp-host",
  "windows",
+ "windows-core",
 ]
 
 [[package]]
