@@ -4,7 +4,7 @@
 use crate::startup_retry::SessionStartup;
 use crate::app_host::{WINDOWS_HOST, WINDOWS_HOST_FLAG};
 use crate::app_runtime::Runtime;
-use crate::{actions, components, events, guardwatch, keyhost, launch_timing, log, minimized, problem, reopen, selftest, wallpaper};
+use crate::{actions, app_list, components, events, guardwatch, keyhost, launch_timing, log, minimized, problem, reopen, selftest, wallpaper};
 use std::sync::mpsc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -186,6 +186,7 @@ fn shell(args: &Args) -> i32 {
         log::line(&format!("process DPI: {e}"));
         return HOST_FAILED;
     }
+    app_list::spawn();
     let own = match (!args.app_runtime).then(OwnHost::spawn).transpose() {
         Ok(own) => own,
         Err(e) => {

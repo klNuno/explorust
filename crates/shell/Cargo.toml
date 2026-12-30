@@ -24,6 +24,7 @@ files = { path = "../files" }
 panels = { path = "../panels" }
 render = { path = "../render" }
 inject = { path = "../inject" }
+windows-core.workspace = true
 windows = { workspace = true, features = [
   "Win32_Foundation", "Win32_System_Com", "Win32_System_Threading", "Win32_System_SystemInformation",
   "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_Graphics_Dwm",
