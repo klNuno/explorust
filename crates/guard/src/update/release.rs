@@ -144,7 +144,7 @@ mod tests {
 
     #[test]
     fn the_lines_follow_the_contract() {
-        let status = |answer| status("0.2.4", newer(answer, "0.2.4").map_err(Error::Body));
+        let status = |answer: &str| status("0.2.4", newer(answer, "0.2.4").map_err(Error::Body));
         assert_eq!(status(&good("0.2.4")), r#"{"installed":"0.2.4","latest":"0.2.4","size":0}"#);
         assert_eq!(status(&good("0.2.5")), r#"{"installed":"0.2.4","latest":"0.2.5","size":4100000}"#);
         assert_eq!(status(""), r#"{"error":"GitHub's answer is not a release","answered":true}"#);
