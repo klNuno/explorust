@@ -103,6 +103,8 @@ const TIMER_TIP: usize = 5;
 const TIMER_REVEAL: usize = 6;
 const ADDRESS_SCROLL_INTERVAL_MS: u32 = 30;
 
+type DetailsKey = (usize, usize, Option<Pidl>, i32, render::style::roles::Roles, (i32, i32, u32));
+
 pub struct Frame {
     pub hwnd: HWND,
     canvas: Canvas,
@@ -136,7 +138,7 @@ pub struct Frame {
     extras_for: Option<extras::Made>,
     extra_spans: Vec<L::HitSpan>,
     extra_spans_width: Option<u32>,
-    details_for: Option<(usize, usize, Option<Pidl>, i32, render::style::roles::Roles, (i32, i32, u32))>,
+    details_for: Option<DetailsKey>,
     selection_changes: usize,
     search_worker: Option<search::Worker>,
     operations: Option<operations::Worker>,

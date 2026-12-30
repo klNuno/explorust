@@ -256,7 +256,7 @@ impl Canvas {
         let width = width.max(1.0);
         let mut stack = [0u16; 128];
         let mut len = 0;
-        let mut overflow = None;
+        let mut overflow: Option<Vec<u16>> = None;
         for unit in s.encode_utf16() {
             if let Some(vec) = overflow.as_mut() {
                 vec.push(unit);

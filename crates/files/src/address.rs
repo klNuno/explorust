@@ -150,14 +150,14 @@ mod tests {
 
     #[test]
     fn collect_suggestions_stops_early_when_cancelled() {
-        let mut pulled = 0usize;
+        let pulled = std::cell::Cell::new(0usize);
         let names = (0..10_000).map(|i| {
-            pulled += 1;
+            pulled.set(pulled.get() + 1);
             format!("item_{i:05}")
         });
-        let result = collect_suggestions(r"C:\", "zzz", 8, 256, names, || pulled >= 65);
+        let result = collect_suggestions(r"C:\", "zzz", 8, 256, names, || pulled.get() >= 65);
         assert!(result.is_none());
-        assert!(pulled < 200, "cancellation pulled {pulled} entries instead of stopping early");
+        assert!(pulled.get() < 200, "cancellation pulled {} entries instead of stopping early", pulled.get());
     }
 
     #[test]

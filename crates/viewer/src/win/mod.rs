@@ -292,14 +292,14 @@ fn window(path: Option<String>, dev: std::sync::mpsc::Receiver<windows_core::Res
                 let target = a.hwnd.0 as usize;
                 let _ = std::thread::Builder::new().name("viewer-folder".into()).spawn(move || {
                     use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
-                    let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+                    let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
                     // Pass a null HWND from the background STA so shell enumeration never attempts cross-thread UI.
                     let list = folder::images(HWND::default(), &dir);
                     if com {
-                        unsafe { CoUninitialize() };
+                        CoUninitialize();
                     }
                     *slot.lock().unwrap() = Some((dir, list));
-                    let _ = unsafe { PostMessageW(Some(HWND(target as _)), WM_FOLDER, WPARAM(0), LPARAM(0)) };
+                    let _ = PostMessageW(Some(HWND(target as _)), WM_FOLDER, WPARAM(0), LPARAM(0));
                 });
             }
         });
@@ -595,18 +595,18 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             WM_DECODED => {
                 with(|a| {
                     let got = a.slot.lock().unwrap().take();
-                    if let Some((epoch, d)) = got {
-                        if epoch == a.epoch {
-                            let fit = a.view.fit;
-                            let v = a.view;
-                            a.take(d);
-                            if !fit {
-                                a.view = v;
-                            }
-                            a.paint();
-                            a.pending_full = false;
-                            a.prefetch();
+                    if let Some((epoch, d)) = got
+                        && epoch == a.epoch
+                    {
+                        let fit = a.view.fit;
+                        let v = a.view;
+                        a.take(d);
+                        if !fit {
+                            a.view = v;
                         }
+                        a.paint();
+                        a.pending_full = false;
+                        a.prefetch();
                     }
                 });
                 LRESULT(0)

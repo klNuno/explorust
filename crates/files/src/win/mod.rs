@@ -48,7 +48,7 @@ use windows_core::HSTRING;
 
 const TIMER_SPARE: usize = 1;
 const SPARE_DELAY_MS: u32 = 800;
-pub(super) const MSG_REARM_SPARE: u32 = WM_APP + 0x133;
+pub(super) const MSG_REARM_SPARE: u32 = WM_APP + 0x135;
 
 thread_local! {
     static VIEWS: RefCell<Option<Arc<Windows>>> = const { RefCell::new(None) };

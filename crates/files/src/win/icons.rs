@@ -8,7 +8,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
-pub const MSG_ICON: u32 = WM_APP + 0x132;
+pub const MSG_ICON: u32 = WM_APP + 0x134;
 const CACHE_LIMIT: usize = 64;
 
 pub struct Ready {

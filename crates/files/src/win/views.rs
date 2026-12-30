@@ -91,6 +91,7 @@ impl Windows {
             return false;
         }
         state.open.retain(|window| !window.inbox.closed());
+        let mut request = request;
         if let Destination::Start(start) = request.destination
             && state.spare.as_ref().is_some_and(|spare| spare.spare_for != Some(start))
         {
@@ -100,12 +101,17 @@ impl Windows {
         // can reuse the ready spare, avoiding thread, HWND, DComp, DWrite, and ExplorerBrowser init.
         if !matches!(request.placement, Placement::Restored)
             && let Some(spare) = state.spare.take_if(|spare| spare.ready.load(Ordering::Acquire))
-            && spare.inbox.send(Job::Show(request))
         {
-            state.open.push(spare);
-            drop(state);
-            let _ = unsafe { PostMessageW(Some(HWND(self.cmd as _)), super::MSG_REARM_SPARE, WPARAM(0), LPARAM(0)) };
-            return true;
+            match spare.inbox.try_send(Job::Show(request)) {
+                Ok(()) => {
+                    state.open.push(spare);
+                    drop(state);
+                    let _ = unsafe { PostMessageW(Some(HWND(self.cmd as _)), super::MSG_REARM_SPARE, WPARAM(0), LPARAM(0)) };
+                    return true;
+                }
+                Err(Job::Show(returned)) => request = returned,
+                Err(Job::Close) => unreachable!(),
+            }
         }
         let cascade = state.position();
         let at = request.placement.origin(cascade);

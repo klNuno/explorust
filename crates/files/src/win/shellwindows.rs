@@ -211,10 +211,11 @@ fn run_notifier(queue: &(std::sync::Mutex<Pending>, std::sync::Condvar)) {
             log::line(&format!("ShellWindows: cookie {cookie} revoked"));
             continue;
         }
-        if let Some(place) = updates.navigate && let Some(loc) = location(&place) {
-            if let Err(e) = unsafe { sw.OnNavigate(cookie, &loc) } {
-                log::line(&format!("ShellWindows OnNavigate failed: {e}"));
-            }
+        if let Some(place) = updates.navigate
+            && let Some(loc) = location(&place)
+            && let Err(e) = unsafe { sw.OnNavigate(cookie, &loc) }
+        {
+            log::line(&format!("ShellWindows OnNavigate failed: {e}"));
         }
         if let Some(on) = updates.activated {
             let _ = unsafe { sw.OnActivated(cookie, if on { VARIANT_TRUE } else { VARIANT_FALSE }) };
