@@ -99,11 +99,22 @@ pub fn wallpaper_areas(fit: Fit, monitors: &[Rect], virtual_screen: Rect) -> Vec
     if fit == Fit::Span || monitors.is_empty() { vec![virtual_screen] } else { monitors.to_vec() }
 }
 
+/// What the taskbar and AppBars leave free on one monitor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Work {
+    pub area: Rect,
+    pub dpi: u32,
+    pub primary: bool,
+}
+
 /// Work areas in the client coordinates of a window placed at `origin`, primary monitor first
 /// (the icon view fills the first one first).
-pub fn work_areas(mut works: Vec<(Rect, bool)>, origin: (i32, i32)) -> Vec<Rect> {
-    works.sort_by_key(|(_, primary)| !*primary);
-    works.into_iter().map(|(r, _)| r.offset(-origin.0, -origin.1)).collect()
+pub fn work_areas(mut works: Vec<Work>, origin: (i32, i32)) -> Vec<Work> {
+    works.sort_by_key(|w| !w.primary);
+    for w in &mut works {
+        w.area = w.area.offset(-origin.0, -origin.1);
+    }
+    works
 }
 
 /// FOLDERFLAGS of the desktop view: Windows' saved `FFlags` of `Shell\Bags\1\Desktop` keeps the
@@ -190,11 +201,11 @@ mod tests {
 
     #[test]
     fn work_areas_primary_first_in_client_coords() {
-        let w = work_areas(
-            vec![(Rect::new(-1920, 0, 1920, 1040), false), (Rect::new(0, 0, 1280, 752), true)],
-            (-1920, 0),
-        );
-        assert_eq!(w, vec![Rect::new(1920, 0, 1280, 752), Rect::new(0, 0, 1920, 1040)]);
+        let left = Work { area: Rect::new(-1920, 0, 1920, 1040), dpi: 96, primary: false };
+        let main = Work { area: Rect::new(0, 0, 1280, 752), dpi: 144, primary: true };
+        let w = work_areas(vec![left, main], (-1920, 0));
+        assert_eq!(w[0], Work { area: Rect::new(1920, 0, 1280, 752), ..main });
+        assert_eq!(w[1], Work { area: Rect::new(0, 0, 1920, 1040), ..left });
     }
 
     #[test]

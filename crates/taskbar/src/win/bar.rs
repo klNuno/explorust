@@ -591,6 +591,15 @@ fn create(class: &HSTRING) -> windows_core::Result<()> {
     }
 }
 
+/// What `GetDpiForShellUIComponent` reads on `Shell_TrayWnd`: apps size their tray icon with it and
+/// get 96, a blurred icon, when it is missing.
+fn tell_apps_the_scale(hwnd: HWND, dpi: u32) {
+    for part in [w!("TaskbarDPI_NotificationArea"), w!("TaskbarDPI_Deskband"), w!("TaskbarDPI_AllTaskbars")] {
+        // SAFETY: a number kept as a property of our own window; Windows drops it with the window.
+        let _ = unsafe { SetPropW(hwnd, part, Some(HANDLE(dpi as usize as _))) };
+    }
+}
+
 /// Sizes the bar for its monitor's DPI, at the top `top_for` its height gives (where the slide
 /// has it), and makes its scene: (height px, scene). `aside`: under every window, so that apps
 /// find the tray of the bar that runs in its place first.
@@ -598,6 +607,7 @@ fn place(hwnd: HWND, monitor: RECT, theme: &Theme, aside: bool, top_for: impl Fn
     // SAFETY: moves our own window.
     unsafe {
         let dpi = monitor_dpi(&monitor);
+        tell_apps_the_scale(hwnd, dpi);
         let h_px = G::bar_height_px(dpi);
         let (left, right) = super::presence::bar_span(monitor, h_px);
         let width = right - left;

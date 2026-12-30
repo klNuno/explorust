@@ -168,7 +168,7 @@ unsafe fn create() -> windows_core::Result<HWND> {
                 if layered && !workerw::layer_view(dv, false) {
                     log::line("DefView not layered: the desktop shows no content (needs the Windows 10 manifest)");
                 }
-                view::apply_work_areas(dv, (v.x, v.y));
+                apply_work_areas();
             }
             Err(e) => log::line(&format!("desktop view not created: {e}")),
         }
@@ -277,6 +277,13 @@ pub fn paint_wallpaper(hdc: HDC, r: Rect) {
     }
 }
 
+fn apply_work_areas() {
+    let desk = with(|s| s.desk.as_ref().map(|d| (d.view.clone(), d.hwnd, s.origin))).flatten();
+    if let Some((view, defview, origin)) = desk {
+        view::apply_work_areas(&view, defview, origin);
+    }
+}
+
 /// The whole screen changed (resolution, monitors): cover the virtual screen again.
 fn relayout(hwnd: HWND, why: &str) {
     let v = screen::virtual_screen();
@@ -291,9 +298,7 @@ fn relayout(hwnd: HWND, why: &str) {
     if let Some(g) = generation {
         wallpaper::spawn(hwnd, g);
     }
-    if let Some(dv) = defview() {
-        view::apply_work_areas(dv, (v.x, v.y));
-    }
+    apply_work_areas();
 }
 
 unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -417,9 +422,7 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                 }
             }
             if action == SPI_SETWORKAREA.0 {
-                if let (Some(dv), Some(o)) = (defview(), with(|s| s.origin)) {
-                    view::apply_work_areas(dv, o);
-                }
+                apply_work_areas();
             }
             forward(msg, wp, lp);
             Some(LRESULT(0))
