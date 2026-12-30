@@ -14,7 +14,7 @@ fn main() {
             .and_then(|(_, rest)| rest.split_once('"'))
             .expect("shell package identity version").0;
         println!("cargo:rustc-env=EXPLORUST_MSIX_VERSION={version}");
-        msix_build::resource("explorust-guard", "explorust guard", "res/app.manifest", None, false);
+        msix_build::resource("explorust-guard", "explorust", "res/app.manifest", None, false);
         msix_build::resource("explorust-supervisor", "explorust supervisor", "res/app.manifest", Some("guard"), false);
     }
 }
