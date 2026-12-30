@@ -14,6 +14,8 @@ pub enum Update {
     Updated(String),
     /// What the guard says went wrong, none when the check itself failed.
     Failed(Option<String>),
+    /// GitHub was reached but did not tell the version.
+    Refused,
     /// The administrator prompt was refused.
     Cancelled(String),
 }
@@ -38,6 +40,7 @@ pub fn status(text: &str) -> Update {
     match (read("installed"), read("latest")) {
         (Some(installed), Some(latest)) if installed == latest => Update::Current(latest),
         (Some(_), Some(version)) => Update::Available { version, size: v.get("size").and_then(Value::as_u64).unwrap_or(0) },
+        _ if v.get("answered").and_then(Value::as_bool) == Some(true) => Update::Refused,
         _ => Update::Failed(None),
     }
 }
@@ -95,10 +98,11 @@ mod tests {
 
     #[test]
     fn the_status_says_what_is_there_to_install() {
-        assert_eq!(status(r#"{"installed":"0.2.4","latest":"0.2.4","size":0,"notes":""}"#), Update::Current("0.2.4".into()));
-        let newer = "{\"installed\":\"0.2.4\",\"latest\":\"0.2.5\",\"size\":4100000,\"notes\":\"a \\\"b\\\"\\n\"}\r\n";
+        assert_eq!(status(r#"{"installed":"0.2.4","latest":"0.2.4","size":0}"#), Update::Current("0.2.4".into()));
+        let newer = "{\"installed\":\"0.2.4\",\"latest\":\"0.2.5\",\"size\":4100000}\r\n";
         assert_eq!(status(newer), Update::Available { version: "0.2.5".into(), size: 4_100_000 });
-        for bad in ["", "{", "[]", r#"{"error":"no network"}"#, r#"{"installed":"0.2.4","latest":"0.2.5 --evil"}"#] {
+        assert_eq!(status(r#"{"error":"the server answered 403","answered":true}"#), Update::Refused);
+        for bad in ["", "{", "[]", r#"{"error":"no network","answered":false}"#, r#"{"installed":"0.2.4","latest":"0.2.5 --evil"}"#] {
             assert_eq!(status(bad), Update::Failed(None), "{bad}");
         }
     }
