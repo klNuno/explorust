@@ -647,13 +647,84 @@ impl Table {
                 self.compact();
             }
         }
-        for r in 0..self.slots.len() as u32 {
+        let slots_len = self.slots.len();
+        // 2 bits per slot: 0 unknown, 1 clean, 2 noisy.
+        let mut noisy_cache = vec![0u64; slots_len.div_ceil(32)];
+        let get_cache = |cache: &[u64], rec: usize| -> u8 {
+            if rec >= slots_len {
+                return 0;
+            }
+            ((cache[rec >> 5] >> ((rec & 31) << 1)) & 3) as u8
+        };
+        let set_cache = |cache: &mut [u64], rec: usize, state: u8| {
+            if rec < slots_len {
+                let shift = (rec & 31) << 1;
+                let word = &mut cache[rec >> 5];
+                *word = (*word & !(3u64 << shift)) | (u64::from(state) << shift);
+            }
+        };
+        for r in 0..slots_len as u32 {
             let slot = self.slots.at(r as usize);
             if slot.name == NONE {
                 continue;
             }
-            let u = self.walk_noisy(r);
-            self.meta.set_noisy((slot.name & IDX) as usize, u);
+            let u = if slot.name & NOISY != 0 {
+                if slot.name & DIR != 0 {
+                    set_cache(&mut noisy_cache, r as usize, 2);
+                }
+                true
+            } else if r == ROOT || slot.parent == r {
+                if slot.name & DIR != 0 {
+                    set_cache(&mut noisy_cache, r as usize, 1);
+                }
+                false
+            } else {
+                match get_cache(&noisy_cache, slot.parent as usize) {
+                    1 => false,
+                    2 => true,
+                    _ => {
+                        let mut cur = slot.parent;
+                        let mut path = [0usize; 64];
+                        let mut depth = 0usize;
+                        let mut found = false;
+                        for _ in 0..64 {
+                            match get_cache(&noisy_cache, cur as usize) {
+                                1 => break,
+                                2 => {
+                                    found = true;
+                                    break;
+                                }
+                                _ => {}
+                            }
+                            let Some(s) = self.slots.get(cur as usize) else { break };
+                            if s.name == NONE {
+                                break;
+                            }
+                            if s.name & NOISY != 0 {
+                                found = true;
+                                path[depth] = cur as usize;
+                                depth += 1;
+                                break;
+                            }
+                            path[depth] = cur as usize;
+                            depth += 1;
+                            if cur == ROOT || s.parent == cur {
+                                break;
+                            }
+                            cur = s.parent;
+                        }
+                        let state = 1 + u8::from(found);
+                        for &node in &path[..depth] {
+                            set_cache(&mut noisy_cache, node, state);
+                        }
+                        found
+                    }
+                }
+            };
+            let idx = (slot.name & IDX) as usize;
+            if self.meta.noisy(idx) != u {
+                self.meta.set_noisy(idx, u);
+            }
         }
         pruned
     }
@@ -768,30 +839,6 @@ impl Table {
                 }
             }
             false
-        }
-    }
-
-    fn scoped_ancestry(&self, ancestor: u32) -> impl Fn(u32) -> (bool, bool) + '_ {
-        let slot_at = self.slots.reader();
-        move |mut parent| {
-            let mut directories_only = true;
-            // The caller already consumed the file's first parent link.
-            for _ in 0..255 {
-                if parent == ROOT {
-                    break;
-                }
-                let Some(slot) = slot_at(parent as usize).filter(|s| s.name != NONE) else {
-                    // A path observed during catch-up can have a missing or non-directory link.
-                    // Do not cache a result that a later file update could change.
-                    return (false, false);
-                };
-                directories_only &= slot.name & DIR != 0;
-                parent = slot.parent;
-                if parent == ancestor {
-                    return (true, directories_only);
-                }
-            }
-            (false, directories_only)
         }
     }
 

@@ -1,7 +1,10 @@
 //! Files streams bounded batches. If compaction moves names between batches, resume by NTFS
 //! record number so the service can release the table lock before sending each page.
 
-use super::{Decoder, IDX, NONE, Needle, ROOT, SEP, Table, fold, meta_key, seek, word_start};
+use super::{
+    DIR, Decoder, IDX, NONE, Needle, ROOT, SEP, Slots, Table, fold, meta_key, seek, slots,
+    word_start,
+};
 use crate::proto::Hit;
 use memchr::memmem;
 use std::ops::Range;
@@ -50,40 +53,105 @@ impl RecordOrder {
 #[derive(Default)]
 struct ScopedParents {
     revision: u64,
-    status: Vec<u8>,
+    len: usize,
+    /// Two bits per MFT record: 0 unknown, 1 outside scope, 2 inside scope.
+    status: Vec<u64>,
 }
 
 impl ScopedParents {
-    fn track(&mut self, table: &Table) {
+    fn track(&mut self, table: &Table, scope: u32) {
+        let slots_len = table.slots.len();
+        let words = slots_len.div_ceil(32);
         if self.status.is_empty() {
-            self.status.resize(table.slots.len(), 0);
+            self.status.resize(words, 0);
+            self.len = slots_len;
+            self.set(scope, 2);
         } else if self.revision != table.tree_revision {
-            self.status.resize(table.slots.len(), 0);
+            self.status.resize(words, 0);
             self.status.fill(0);
+            self.len = slots_len;
+            self.set(scope, 2);
         }
         self.revision = table.tree_revision;
     }
 
-    fn contains(
-        &mut self,
-        parent: u32,
-        scope: u32,
-        descends: &impl Fn(u32) -> (bool, bool),
-    ) -> bool {
+    #[inline]
+    fn get(&self, rec: u32) -> u8 {
+        let idx = rec as usize;
+        if idx >= self.len {
+            return 0;
+        }
+        ((self.status[idx >> 5] >> ((idx & 31) << 1)) & 3) as u8
+    }
+
+    #[inline]
+    fn set(&mut self, rec: u32, state: u8) {
+        let idx = rec as usize;
+        if idx < self.len {
+            let shift = (idx & 31) << 1;
+            let word = &mut self.status[idx >> 5];
+            *word = (*word & !(3u64 << shift)) | (u64::from(state) << shift);
+        }
+    }
+
+    #[inline]
+    fn contains(&mut self, parent: u32, scope: u32, table: &Table) -> bool {
+        match self.get(parent) {
+            1 => false,
+            2 => true,
+            _ => self.resolve(parent, scope, table),
+        }
+    }
+
+    #[cold]
+    fn resolve(&mut self, parent: u32, scope: u32, table: &Table) -> bool {
         if parent == scope {
             return true;
         }
-        let Some(status) = self.status.get_mut(parent as usize) else {
-            return descends(parent).0;
-        };
-        if *status == 0 {
-            let (inside, cacheable) = descends(parent);
-            if cacheable {
-                *status = 1 + u8::from(inside);
-            }
-            return inside;
+        if parent == ROOT {
+            self.set(ROOT, 1);
+            return false;
         }
-        *status == 2
+        let slot_at = table.slots.reader();
+        let mut cur = parent;
+        let mut path = [0u32; 255];
+        let mut depth = 0usize;
+        let mut directories_only = true;
+        let mut inside = false;
+        // The caller already consumed the file's first parent link.
+        for _ in 0..255 {
+            if cur == scope {
+                inside = true;
+                break;
+            }
+            if cur == ROOT {
+                break;
+            }
+            match self.get(cur) {
+                1 => break,
+                2 => {
+                    inside = true;
+                    break;
+                }
+                _ => {}
+            }
+            let Some(slot) = slot_at(cur as usize).filter(|s| s.name != NONE) else {
+                // A path observed during catch-up can have a missing link.
+                // Do not cache a result that a later file update could change.
+                return false;
+            };
+            directories_only &= slot.name & DIR != 0;
+            path[depth] = cur;
+            depth += 1;
+            cur = slot.parent;
+        }
+        if directories_only {
+            let state = 1 + u8::from(inside);
+            for &p in &path[..depth] {
+                self.set(p, state);
+            }
+        }
+        inside
     }
 }
 
@@ -297,11 +365,11 @@ impl ScopedScan {
         hits: &mut Vec<Hit>,
     ) {
         let end = self.records.end.min(self.records.start + SLICE);
-        let descends = table.scoped_ancestry(self.scope);
+        let descends = table.ancestry(self.scope);
         let slot_at = table.slots.reader();
         let mut decoder = Decoder::default();
         if let Some(parents) = &mut self.parents {
-            parents.track(table);
+            parents.track(table, self.scope);
         }
         while self.records.start < end && hits.len() < limit {
             let rec = self.records.next().unwrap();
@@ -317,8 +385,8 @@ impl ScopedScan {
             }
             if self.scope != ROOT
                 && !self.parents.as_mut().map_or_else(
-                    || slot.parent == self.scope || descends(slot.parent).0,
-                    |parents| parents.contains(slot.parent, self.scope, &descends),
+                    || slot.parent == self.scope || descends(slot.parent),
+                    |parents| parents.contains(slot.parent, self.scope, table),
                 )
             {
                 continue;
@@ -346,6 +414,16 @@ impl ScopedScan {
         if arena.next >= arena.end {
             return true;
         }
+        let query = finder.needle();
+        if query.len() > 1
+            && table
+                .substrings
+                .as_ref()
+                .is_some_and(|substrings| !substrings.might_match(query))
+        {
+            arena.next = arena.end;
+            return true;
+        }
         let Some(names) = table
             .name_indices()
             .into_iter()
@@ -366,7 +444,7 @@ impl ScopedScan {
         let starts = table.starts.reader();
         let record = table.recs.reader();
         let descends = table.ancestry(self.scope);
-        let needle = Needle::new(finder.needle());
+        let needle = Needle::new(query);
         let mut decoder = Decoder::default();
         let mut next = first;
         while next < end {
@@ -420,77 +498,177 @@ impl ScopedScan {
         hits: &mut Vec<Hit>,
         rows: Range<usize>,
     ) -> usize {
-        let record = table.recs.reader();
-        let end = rows.end;
-        if table.compaction.is_none() && end <= table.ordered_names {
-            let Some(first) = rows.clone().map(&record).find(|&rec| rec != NONE) else {
-                return end;
-            };
-            let last = rows
-                .clone()
-                .rev()
-                .map(&record)
-                .find(|&rec| rec != NONE)
-                .unwrap();
-            // Sparse MFT numbers could otherwise make the work per slice unbounded.
-            if (last - first) as usize <= SLICE * 2 {
-                let slot = table.slots.reader();
-                let candidates = (first as usize..last as usize + 1).filter_map(|rec| {
-                    let slot = slot(rec)?;
-                    let i = (slot.name & IDX) as usize;
-                    (slot.name != NONE).then_some((i, rec as u32, slot.parent))
-                });
-                return self.packed_hits(table, root, finder, limit, hits, rows, candidates);
-            }
-        }
-        let parent_at = table.slots.parent_reader();
-        let candidates = rows.clone().filter_map(|i| {
-            let rec = record(i);
-            Some((i, rec, parent_at(rec as usize)?))
-        });
-        self.packed_hits(table, root, finder, limit, hits, rows, candidates)
+        let mut parents = self.parents.take().unwrap();
+        parents.track(table, self.scope);
+        let next = self.packed_runs(&mut parents, table, root, finder, limit, hits, rows);
+        self.parents = Some(parents);
+        next
     }
 
-    fn packed_hits(
+    #[allow(clippy::too_many_arguments)]
+    fn packed_runs(
         &mut self,
+        parents: &mut ScopedParents,
         table: &Table,
         root: &str,
         finder: &memmem::Finder<'_>,
         limit: usize,
         hits: &mut Vec<Hit>,
         rows: Range<usize>,
-        candidates: impl Iterator<Item = (usize, u32, u32)>,
     ) -> usize {
-        let descends = table.scoped_ancestry(self.scope);
+        let needle = Needle::new(finder.needle());
+        let record = table.recs.reader();
         let mut decoder = Decoder::default();
-        self.parents.as_mut().unwrap().track(table);
-        for (i, rec, parent) in candidates {
-            if rec == self.scope || rec == ROOT {
-                continue;
+        let mut cursor = rows.start;
+        while cursor < rows.end {
+            let mut run_start = cursor;
+            while run_start < rows.end {
+                let chunk = table.name_chunk(run_start, run_start..rows.end);
+                if chunk.might_match(&needle) {
+                    break;
+                }
+                run_start = chunk.rows.end;
             }
-            if !self
-                .parents
-                .as_mut()
-                .unwrap()
-                .contains(parent, self.scope, &descends)
-            {
-                continue;
+            if run_start >= rows.end {
+                break;
             }
-            // A USN rename can leave this MFT record pointing to an appended row.
-            if !rows.contains(&i) {
-                continue;
+            let mut run_end = run_start;
+            while run_end < rows.end {
+                let chunk = table.name_chunk(run_end, run_end..rows.end);
+                if !chunk.might_match(&needle) {
+                    break;
+                }
+                run_end = chunk.rows.end;
             }
-            let name = table.folded_at(i, &mut decoder);
-            if let Some(at) = finder.find(name)
-                && let Some(hit) =
-                    self.primary_hit(table, root, rec, i, || rank(name, 0, at), |_| true)
-            {
-                self.mark_seen(rec);
-                hits.push(hit);
-                if hits.len() == limit {
-                    return i + 1;
+            let run = run_start..run_end;
+            let ordered_span = if table.compaction.is_none() && run.end <= table.ordered_names {
+                run.clone().map(&record).find(|&rec| rec != NONE).and_then(|first| {
+                    let last = run
+                        .clone()
+                        .rev()
+                        .map(&record)
+                        .find(|&rec| rec != NONE)
+                        .unwrap();
+                    // Sparse MFT numbers could otherwise make the work per slice unbounded.
+                    ((last - first) as usize <= SLICE * 2).then_some((first as usize, last as usize))
+                })
+            } else {
+                None
+            };
+            if let Some((first, last)) = ordered_span {
+                match &table.slots {
+                    Slots::Packed(packed) => {
+                        let stop = (last + 1).min(packed.len());
+                        for (offset, &raw) in packed[first..stop].iter().enumerate() {
+                            let parent = slots::decode_parent(raw);
+                            let st = parents.get(parent);
+                            if st == 1 {
+                                continue;
+                            }
+                            let slot = slots::decode(raw);
+                            if slot.name == NONE {
+                                continue;
+                            }
+                            let rec = (first + offset) as u32;
+                            if rec == self.scope || rec == ROOT {
+                                continue;
+                            }
+                            if st == 0 && !parents.resolve(slot.parent, self.scope, table) {
+                                continue;
+                            }
+                            let i = (slot.name & IDX) as usize;
+                            // A USN rename can leave this MFT record pointing to an appended row.
+                            if !run.contains(&i) {
+                                continue;
+                            }
+                            let name = table.folded_at(i, &mut decoder);
+                            if let Some(at) = finder.find(name)
+                                && let Some(hit) = self.primary_hit(
+                                    table,
+                                    root,
+                                    rec,
+                                    i,
+                                    || rank(name, 0, at),
+                                    |_| true,
+                                )
+                            {
+                                self.mark_seen(rec);
+                                hits.push(hit);
+                                if hits.len() == limit {
+                                    return i + 1;
+                                }
+                            }
+                        }
+                    }
+                    Slots::Wide(wide) => {
+                        let stop = (last + 1).min(wide.len());
+                        for (offset, &slot) in wide[first..stop].iter().enumerate() {
+                            let st = parents.get(slot.parent);
+                            if st == 1 || slot.name == NONE {
+                                continue;
+                            }
+                            let rec = (first + offset) as u32;
+                            if rec == self.scope || rec == ROOT {
+                                continue;
+                            }
+                            if st == 0 && !parents.resolve(slot.parent, self.scope, table) {
+                                continue;
+                            }
+                            let i = (slot.name & IDX) as usize;
+                            if !run.contains(&i) {
+                                continue;
+                            }
+                            let name = table.folded_at(i, &mut decoder);
+                            if let Some(at) = finder.find(name)
+                                && let Some(hit) = self.primary_hit(
+                                    table,
+                                    root,
+                                    rec,
+                                    i,
+                                    || rank(name, 0, at),
+                                    |_| true,
+                                )
+                            {
+                                self.mark_seen(rec);
+                                hits.push(hit);
+                                if hits.len() == limit {
+                                    return i + 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                let parent_at = table.slots.parent_reader();
+                for i in run {
+                    let rec = record(i);
+                    let Some(parent) = parent_at(rec as usize) else {
+                        continue;
+                    };
+                    if rec == self.scope || rec == ROOT || !parents.contains(parent, self.scope, table)
+                    {
+                        continue;
+                    }
+                    let name = table.folded_at(i, &mut decoder);
+                    if let Some(at) = finder.find(name)
+                        && let Some(hit) = self.primary_hit(
+                            table,
+                            root,
+                            rec,
+                            i,
+                            || rank(name, 0, at),
+                            |_| true,
+                        )
+                    {
+                        self.mark_seen(rec);
+                        hits.push(hit);
+                        if hits.len() == limit {
+                            return i + 1;
+                        }
+                    }
                 }
             }
+            cursor = run_end;
         }
         rows.end
     }
@@ -781,22 +959,22 @@ mod tests {
         table.upsert(16, ROOT, "Scope", true, false, 0);
         table.upsert(17, 16, "Child", true, false, 0);
         let mut parents = ScopedParents::default();
-        parents.track(&table);
-        assert!(parents.contains(17, 16, &table.scoped_ancestry(16)));
+        parents.track(&table, 16);
+        assert!(parents.contains(17, 16, &table));
         let cached = parents.status.len();
 
         table.upsert(100, ROOT, "Unrelated.txt", false, false, 0);
         table.upsert(100, ROOT, "Other.txt", false, false, 0);
         table.remove(100);
         table.set_modified(17, 42);
-        parents.track(&table);
+        parents.track(&table, 16);
         assert_eq!(parents.status.len(), cached);
-        assert_eq!(parents.status[17], 2);
+        assert_eq!(parents.get(17), 2);
 
         table.upsert(17, ROOT, "Child", true, false, 0);
-        parents.track(&table);
-        assert_eq!(parents.status[17], 0);
-        assert!(!parents.contains(17, 16, &table.scoped_ancestry(16)));
+        parents.track(&table, 16);
+        assert_eq!(parents.get(17), 0);
+        assert!(!parents.contains(17, 16, &table));
     }
 
     #[test]
