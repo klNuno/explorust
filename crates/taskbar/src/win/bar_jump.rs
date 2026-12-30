@@ -88,6 +88,8 @@ impl Bar {
             slot: i,
             keyboard,
             owner: self.hwnd.0 as isize,
+            // SAFETY: a plain query.
+            front: unsafe { GetForegroundWindow() }.0 as isize,
             x,
             y: wr.top,
             key: g.key.clone(),
