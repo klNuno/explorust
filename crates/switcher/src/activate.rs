@@ -8,7 +8,7 @@ use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Input::KeyboardAndMouse::{INPUT, INPUT_MOUSE, SendInput, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, BringWindowToTop, GA_ROOT, GetAncestor, GetForegroundWindow, GetWindowThreadProcessId,
-    IsIconic, IsWindow, SW_RESTORE, SetForegroundWindow, ShowWindow, SwitchToThisWindow,
+    IsHungAppWindow, IsIconic, IsWindow, SW_RESTORE, SetForegroundWindow, ShowWindowAsync, SwitchToThisWindow,
 };
 
 /// Asks the keys host (explorust-keys.exe, with UI access) to activate `h`: explorust at medium
@@ -50,8 +50,8 @@ pub fn activate(h: HWND) -> &'static str {
         // Lets the target hand the foreground on (a UWP frame to its CoreWindow, an app to a dialog).
         let _ = AllowSetForegroundWindow(pid);
         if IsIconic(h).as_bool() {
-            // SW_RESTORE activates too; it is the window's own restore with its animation.
-            let _ = ShowWindow(h, SW_RESTORE);
+            // Asynchronous restore so a hung target never stalls the switcher thread.
+            let _ = ShowWindowAsync(h, SW_RESTORE);
         }
         if SetForegroundWindow(h).as_bool() && in_front(h) {
             return "SetForegroundWindow";
@@ -59,7 +59,7 @@ pub fn activate(h: HWND) -> &'static str {
         let fg = GetForegroundWindow();
         let ft = GetWindowThreadProcessId(fg, None);
         let me = GetCurrentThreadId();
-        if ft != 0 && ft != me && AttachThreadInput(me, ft, true).as_bool() {
+        if ft != 0 && ft != me && !IsHungAppWindow(fg).as_bool() && AttachThreadInput(me, ft, true).as_bool() {
             let _ = BringWindowToTop(h);
             let _ = SetForegroundWindow(h);
             let _ = SetFocus(Some(h));

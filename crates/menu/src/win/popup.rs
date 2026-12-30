@@ -5,7 +5,7 @@ use super::paint::{self, Fonts, View};
 use super::{log, read, tip::Tip, worker};
 use crate::keys::{self, Action, Key};
 use crate::model::{self, CommandItem, Entry, Hit, Kind, Layout, Recent};
-use render::Surface;
+use render::{Surface, rgba};
 use render::style::{self, Native, Part, WindowStyle};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -13,7 +13,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
 use std::time::Instant;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
+use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap1, ID2D1SolidColorBrush};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWCP_ROUND, DwmSetWindowAttribute,
 };
@@ -77,6 +77,8 @@ pub enum Side {
 struct Win {
     hwnd: HWND,
     surface: Surface,
+    /// Reusable solid brush whose color is updated per draw call.
+    brush: ID2D1SolidColorBrush,
     /// Handler icons as D2D bitmaps of this window's device, by hash of their pixels: made once,
     /// kept across opens.
     icons: HashMap<u64, ID2D1Bitmap1>,
@@ -152,6 +154,8 @@ struct Ui {
     tip: Option<Tip>,
     /// Access keys underlined: the keyboard opened the menu or moved in it.
     cues: bool,
+    /// Bitmask of open menu levels needing a redraw after the current input burst.
+    dirty: u32,
 }
 
 thread_local! {
@@ -182,8 +186,9 @@ fn new_window(root: bool) -> windows_core::Result<Win> {
         }));
         let dark = 1u32;
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as _, 4);
-        let surface = Surface::new(hwnd, 64, 64)?;
-        Ok(Win { hwnd, surface, icons: HashMap::new() })
+        let surface = Surface::with_buffers(hwnd, 64, 64, 3)?;
+        let brush = surface.brush(rgba(255, 255, 255, 1.0))?;
+        Ok(Win { hwnd, surface, brush, icons: HashMap::new() })
     }
 }
 
@@ -233,6 +238,7 @@ pub fn prewarm() {
                 pressed: false,
                 tracking: vec![false],
                 cues: false,
+                dirty: 0,
             })
         });
         match ui {
@@ -285,7 +291,7 @@ impl Ui {
 
     /// Builds level `depth` from entries and shows it; `at` is the anchor: a point for the root,
     /// the parent row's screen rect for a submenu.
-    fn open(&mut self, entries: Vec<Entry>, top: Vec<(String, u32)>, at: RECT, sub: bool) -> windows_core::Result<()> {
+    fn open(&mut self, entries: Vec<Entry>, top: Vec<(String, u32)>, at: RECT, sub: bool, initial_hover: Option<Hit>) -> windows_core::Result<()> {
         let depth = self.levels.len();
         while self.pool.len() <= depth {
             self.pool.push(new_window(false)?);
@@ -318,7 +324,7 @@ impl Ui {
         let win = &mut self.pool[depth];
         win.surface.resize(w as u32, h as u32)?;
         let (bitmaps, _) = win.icons_of(&entries);
-        let level = Level { win: depth, entries, top, layout, hover: None, open: None, bitmaps, origin: (x, y) };
+        let level = Level { win: depth, entries, top, layout, hover: initial_hover, open: None, bitmaps, origin: (x, y) };
         self.levels.push(level);
         self.draw(depth);
         let hwnd = self.pool[depth].hwnd;
@@ -335,7 +341,28 @@ impl Ui {
         Ok(())
     }
 
-    fn draw(&self, depth: usize) {
+    fn mark_dirty(&mut self, depth: usize) {
+        if depth < 32 {
+            self.dirty |= 1u32 << depth;
+        }
+    }
+
+    fn flush_dirty(&mut self) {
+        let mut mask = self.dirty;
+        self.dirty = 0;
+        while mask != 0 {
+            let depth = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if depth < self.levels.len() {
+                self.draw(depth);
+            }
+        }
+    }
+
+    fn draw(&mut self, depth: usize) {
+        if depth < 32 {
+            self.dirty &= !(1u32 << depth);
+        }
         let Some(l) = self.levels.get(depth) else { return };
         let v = View {
             entries: &l.entries,
@@ -347,7 +374,8 @@ impl Ui {
             bitmaps: &l.bitmaps,
             cues: self.cues,
         };
-        if let Err(e) = paint::draw(&self.pool[l.win].surface, &self.fonts, &v, self.scale) {
+        let win = &self.pool[l.win];
+        if let Err(e) = paint::draw(&win.surface, &win.brush, &self.fonts, &v, self.scale) {
             log::line(&format!("draw level {depth}: {e}"));
         }
     }
@@ -355,11 +383,16 @@ impl Ui {
     /// Closes the levels deeper than `depth`.
     fn close_from(&mut self, depth: usize) {
         if depth == 0 {
+            self.dirty = 0;
             if let Some(t) = self.tip.as_mut() {
                 t.hide();
             }
         }
         while self.levels.len() > depth {
+            let d = self.levels.len() - 1;
+            if d < 32 {
+                self.dirty &= !(1u32 << d);
+            }
             let l = self.levels.pop().unwrap();
             let win = &mut self.pool[l.win];
             // SAFETY: hides our own popup.
@@ -374,7 +407,7 @@ impl Ui {
             parent.open = None;
         }
         if depth > 0 {
-            self.draw(depth - 1);
+            self.mark_dirty(depth - 1);
         }
     }
 
@@ -430,15 +463,11 @@ impl Ui {
             return;
         }
         let at = self.row_rect(depth, row);
+        let initial_hover = if select_first { model::next_row(&entries, None, 1).map(Hit::Row) } else { None };
         self.levels[depth].open = Some(row);
-        if let Err(err) = self.open(entries, Vec::new(), at, true) {
+        self.mark_dirty(depth);
+        if let Err(err) = self.open(entries, Vec::new(), at, true, initial_hover) {
             log::line(&format!("submenu window: {err}"));
-            return;
-        }
-        if select_first {
-            let d = depth + 1;
-            self.levels[d].hover = model::next_row(&self.levels[d].entries, None, 1).map(Hit::Row);
-            self.draw(d);
         }
     }
 
@@ -653,20 +682,20 @@ impl Ui {
         if !self.cues {
             self.cues = true;
             for d in 0..self.levels.len() {
-                self.draw(d);
+                self.mark_dirty(d);
             }
         }
         let l = &self.levels[depth];
         let keep = keys::selection_after(&l.entries, l.hover, action);
         if keep != l.hover && matches!(action, Action::Open(_) | Action::Activate(_)) {
             self.levels[depth].hover = keep;
-            self.draw(depth);
+            self.mark_dirty(depth);
         }
         match action {
             Action::None => {}
             Action::Select(h) => {
                 self.levels[depth].hover = h;
-                self.draw(depth);
+                self.mark_dirty(depth);
             }
             Action::Open(row) => self.open_sub(depth, row, true),
             Action::Activate(h) => self.activate(depth, h, true),
@@ -680,7 +709,7 @@ impl Ui {
         let h = model::hit(&l.layout, &l.entries, x, y);
         if h != l.hover {
             self.levels[depth].hover = h;
-            self.draw(depth);
+            self.mark_dirty(depth);
             if let Some(t) = self.tip.as_mut() {
                 t.hide();
             }
@@ -779,14 +808,14 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 }
                 if ui.levels[d].hover.is_some() {
                     ui.levels[d].hover = None;
-                    ui.draw(d);
+                    ui.mark_dirty(d);
                 }
             }
         }),
         WM_LBUTTONDOWN | WM_RBUTTONDOWN => with(|ui| {
             ui.pressed = true;
             if let Some(d) = ui.level_of(h) {
-                ui.draw(d);
+                ui.mark_dirty(d);
             }
         }),
         WM_LBUTTONUP | WM_RBUTTONUP => with(|ui| {
@@ -797,7 +826,7 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 match model::hit(&l.layout, &l.entries, x, y) {
                     hit if msg == WM_RBUTTONUP && ui.row_menu(d, hit) => {}
                     Some(hit) => ui.activate(d, hit, false),
-                    None => ui.draw(d),
+                    None => ui.mark_dirty(d),
                 }
             }
         }),
@@ -988,6 +1017,7 @@ pub fn run(req: Request) -> Option<Pick> {
         ui.pick = None;
         ui.done = false;
         ui.pressed = false;
+        ui.dirty = 0;
         let (top, list, what) = match (&ui.src, &filled, cached) {
             (Some(Src::Commands(commands)), _, _) => {
                 ui.ready = true;
@@ -1009,7 +1039,7 @@ pub fn run(req: Request) -> Option<Pick> {
             }
         };
         let n = list.len();
-        let r = ui.open(list, top, RECT { left: at.x, top: at.y, right: at.x, bottom: at.y }, false);
+        let r = ui.open(list, top, RECT { left: at.x, top: at.y, right: at.x, bottom: at.y }, false, None);
         if let Err(e) = &r {
             log::line(&format!("open: {e}"));
         }
@@ -1029,6 +1059,19 @@ pub fn run(req: Request) -> Option<Pick> {
         let hook = SetWindowsHookExW(WH_MOUSE, Some(mouse_hook), None, windows::Win32::System::Threading::GetCurrentThreadId()).ok();
         HOOK.with(|h| *h.borrow_mut() = hook);
     }
+    let dispatch = |msg: &mut MSG| {
+        // Keys typed while the menu shows are the menu's.
+        if matches!(msg.message, WM_KEYDOWN | WM_KEYUP | WM_CHAR | WM_SYSKEYDOWN | WM_SYSKEYUP)
+            && let Some(root) = with(|ui| ui.pool[0].hwnd)
+        {
+            msg.hwnd = root;
+        }
+        // SAFETY: standard translation and dispatch.
+        unsafe {
+            let _ = TranslateMessage(msg);
+            DispatchMessageW(msg);
+        }
+    };
     let mut msg = MSG::default();
     loop {
         if with(|ui| ui.done) != Some(false) {
@@ -1038,6 +1081,7 @@ pub fn run(req: Request) -> Option<Pick> {
         if with(|ui| ui.done) != Some(false) {
             break;
         }
+        with(|ui| ui.flush_dirty());
         // SAFETY: the thread's message loop while the menu shows.
         let r = unsafe { GetMessageW(&mut msg, None, 0, 0) };
         if r.0 <= 0 {
@@ -1046,16 +1090,23 @@ pub fn run(req: Request) -> Option<Pick> {
             with(|ui| ui.finish(None));
             break;
         }
-        // Keys typed while the menu shows are the menu's.
-        if matches!(msg.message, WM_KEYDOWN | WM_KEYUP | WM_CHAR | WM_SYSKEYDOWN | WM_SYSKEYUP) {
-            if let Some(root) = with(|ui| ui.pool[0].hwnd) {
-                msg.hwnd = root;
+        dispatch(&mut msg);
+        // Drain any burst of queued mouse/key messages before presenting dirty levels once.
+        loop {
+            if with(|ui| ui.done) != Some(false) {
+                break;
             }
-        }
-        // SAFETY: standard translation and dispatch.
-        unsafe {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+            // SAFETY: non-blocking peek of this thread's message queue.
+            if !unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+                break;
+            }
+            if msg.message == WM_QUIT {
+                // SAFETY: hand WM_QUIT back to the thread's own loop.
+                unsafe { PostQuitMessage(msg.wParam.0 as i32) };
+                with(|ui| ui.finish(None));
+                break;
+            }
+            dispatch(&mut msg);
         }
     }
     // SAFETY: removes the hook set above.

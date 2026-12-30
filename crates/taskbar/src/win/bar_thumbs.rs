@@ -12,7 +12,10 @@ pub(in crate::win) fn hover_ms() -> u32 {
 
 impl Bar {
     pub(super) fn close_thumbs(&mut self) {
-        self.thumbs = None;
+        if let Some(mut f) = self.thumbs.take() {
+            f.park();
+            self.parked_thumbs = Some(f);
+        }
         self.thumb_want = None;
         // SAFETY: our own timers.
         unsafe {
@@ -94,27 +97,69 @@ impl Bar {
     }
 
     pub(super) fn open_thumbs(&mut self, i: usize) {
-        self.each_view(Bar::close_thumbs);
+        let cur = self.cur;
+        // Close thumbnails on other monitors while reusing this view's window in place when open.
+        for idx in 0..self.views.len() {
+            if idx != cur {
+                self.cur = idx;
+                self.close_thumbs();
+            }
+        }
+        self.cur = cur;
+        self.thumb_want = None;
+        // SAFETY: stops our own hover/close/peek timers before opening or switching.
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_THUMB_OPEN);
+            let _ = KillTimer(Some(self.hwnd), TIMER_THUMB_CLOSE);
+            let _ = KillTimer(Some(self.hwnd), TIMER_THUMB_PEEK);
+        }
         self.side().leave_tip();
         let row = self.row();
         if i >= row.buttons {
+            self.close_thumbs();
             return;
         }
-        let Some(g) = self.groups.get(i - 1).cloned() else { return };
+        let Some(g) = self.groups.get(i - 1).cloned() else {
+            self.close_thumbs();
+            return;
+        };
         let wins: Vec<HWND> = g.wins.iter().map(|h| HWND(*h as _)).collect();
         let k = self.scale();
-        let icon = self.group_image(&g, (16.0 * k).round() as i32);
+        let icon = self.cached_group_image(&g);
         let wr = self.shown_rect();
         let anchor = wr.left + (row.cx(i) * k).round() as i32;
         let t = Instant::now();
         let bars = g.wins.iter().map(|h| self.taskband.thumbbars.get(h).cloned()).collect();
-        match ThumbFlyout::open(i, wins, bars, icon, anchor, wr.top, k, &self.theme) {
-            Ok(f) => {
+        let reused = self.thumbs.take().or_else(|| self.parked_thumbs.take());
+        let result = match reused {
+            Some(mut f) => match f.reopen(i, wins, bars, icon, anchor, wr.top, k, &self.theme) {
+                Ok(()) => Ok((f, false)),
+                Err(e) => {
+                    f.park();
+                    self.parked_thumbs = Some(f);
+                    Err(e)
+                }
+            },
+            None => ThumbFlyout::open(i, wins, bars, icon, anchor, wr.top, k, &self.theme).map(|f| (f, true)),
+        };
+        match result {
+            Ok((f, fresh)) => {
                 let mut r = RECT::default();
                 // SAFETY: reads the flyout's rect.
                 let _ = unsafe { GetWindowRect(f.hwnd, &mut r) };
-                log::line(&format!("thumbnails open: button {i} {}, {} windows at {},{} {}x{} in {} ms", g.app_key(), g.wins.len(), r.left, r.top, r.right - r.left, r.bottom - r.top, t.elapsed().as_millis()));
-                crate::win::drops::register(f.hwnd, self.hwnd);
+                log::line(&format!(
+                    "thumbnails open: button {i} {}, {} windows at {},{} {}x{} in {} ms",
+                    g.app_key(),
+                    g.wins.len(),
+                    r.left,
+                    r.top,
+                    r.right - r.left,
+                    r.bottom - r.top,
+                    t.elapsed().as_millis()
+                ));
+                if fresh {
+                    crate::win::drops::register(f.hwnd, self.hwnd);
+                }
                 self.thumbs = Some(f);
             }
             Err(e) => log::line(&format!("thumbnails: {e}")),

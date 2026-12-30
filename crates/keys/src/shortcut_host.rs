@@ -181,6 +181,17 @@ fn register(roots: &[(PathBuf, bool)], keys: &mut Ids, log: fn(&str)) {
 
 /// Appends every shortcut with its hotkey word, files sorted by name within a folder.
 fn scan(dir: &Path, deep: bool, found: &mut Vec<(String, u16)>) {
+    // SAFETY: one in-process ShellLink object reused read-only on this STA for the whole scan.
+    let reader = unsafe {
+        CoCreateInstance::<_, IShellLinkW>(&ShellLink, None, CLSCTX_INPROC_SERVER)
+            .and_then(|link| link.cast::<IPersistFile>().map(|file| (link, file)))
+            .ok()
+    };
+    let Some((link, file)) = reader else { return };
+    scan_with(dir, deep, &link, &file, found);
+}
+
+fn scan_with(dir: &Path, deep: bool, link: &IShellLinkW, file: &IPersistFile, found: &mut Vec<(String, u16)>) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     let mut entries: Vec<_> = entries.flatten().collect();
     entries.sort_by_key(|e| e.file_name().to_string_lossy().to_lowercase());
@@ -191,7 +202,7 @@ fn scan(dir: &Path, deep: bool, found: &mut Vec<(String, u16)>) {
         if kind.is_dir() {
             subdirs.push(path);
         } else if is_shortcut(&e.file_name().to_string_lossy()) {
-            let hotkey = hotkey(&path).unwrap_or(0);
+            let hotkey = hotkey(&path, link, file).unwrap_or(0);
             if hotkey != 0 {
                 found.push((path.to_string_lossy().into_owned(), hotkey));
             }
@@ -199,16 +210,15 @@ fn scan(dir: &Path, deep: bool, found: &mut Vec<(String, u16)>) {
     }
     if deep {
         for sub in subdirs {
-            scan(&sub, true, found);
+            scan_with(&sub, true, link, file, found);
         }
     }
 }
 
-fn hotkey(lnk: &Path) -> windows::core::Result<u16> {
-    // SAFETY: an in-process ShellLink object loaded read-only on this STA.
+fn hotkey(lnk: &Path, link: &IShellLinkW, file: &IPersistFile) -> windows::core::Result<u16> {
+    // SAFETY: loads the shortcut read-only on this STA using the shared ShellLink instance.
     unsafe {
-        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
-        link.cast::<IPersistFile>()?.Load(&HSTRING::from(lnk.as_os_str()), STGM_READ)?;
+        file.Load(&HSTRING::from(lnk.as_os_str()), STGM_READ)?;
         link.GetHotkey()
     }
 }

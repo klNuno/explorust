@@ -5,19 +5,21 @@
 
 use super::actions::{self, Launch, LaunchClick};
 use super::embedded::{self, Embedded};
+use super::icon_worker;
 use super::pin_changes::{self, Request as PinRequest};
 use super::pin_worker::{self, PinData, Update};
 use super::scene::{RightView, Scene, Slot};
 use super::side::{self, Asks, Ctx, Place, Side};
 use super::proto::Proto;
 use super::sources::Sources;
+use super::status;
 use super::input_switch::InputSwitch;
 use super::appbars::{from_rect, to_rect};
 use super::shell_displays::ShellDisplays;
 use super::smooth::{self, Smooth};
 use crate::deferred;
 use crate::lent::{self, Dropped, Kept, Later, Lent, Refused, Shared};
-use super::{context, focus_back, fullscreen, jumplist, menu, popup, settings, trayhost, window_icon, winx};
+use super::{context, focus_back, fullscreen, jumplist, menu, popup, settings, trayhost, winx};
 use crate::icon_order;
 use crate::presence::{self, Presence};
 use super::taskband::{self as band, Taskband};
@@ -36,7 +38,7 @@ use crate::theme::Theme;
 use crate::thumbs::HoverGate;
 use crate::tray::Event as TrayEvent;
 use render::style::{self, Native, Part, WindowStyle};
-use shelldata::{items, pin_identity::TASKBAR_PINS};
+use shelldata::pin_identity::TASKBAR_PINS;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::time::Instant;
@@ -58,14 +60,13 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_core::{HSTRING, PCWSTR, w};
 
 struct JumpMenu {
+    seq: u64,
     owner: HWND,
     x: i32,
     y: i32,
     key: String,
     nodes: Vec<menu::Node>,
-    /// The id Windows files the app's lists under.
-    list_id: String,
-    items: Vec<jumplist::Item>,
+    items: Vec<icon_worker::JumpItem>,
     /// The first ones are pinned.
     pinned: usize,
     pin_request: PinRequest,
@@ -193,6 +194,8 @@ enum Effect {
     Start(isize),
     /// The jump list of slot n; `keyboard`: Win+Alt+n or the menu key asked for it.
     JumpList { slot: usize, keyboard: bool },
+    /// A jump list prepared off the UI thread and ready to track.
+    ShowJumpList(Box<icon_worker::JumpReady>),
     /// Shift+right click on a button: its window's own system menu, at this point of the screen.
     SystemMenu(HWND, LPARAM),
     Context(context::Kind, i32, i32),
@@ -217,6 +220,9 @@ struct Bar {
     tray_drag: Option<tray_drag::TrayDrag>,
     last_tray_click: Option<(HWND, super::tray_settings::Registration)>,
     task_lookup: task_lookup::Lookup,
+    icon_worker: icon_worker::Worker,
+    /// Cached unpinned group images loaded by `icon_worker`, reused across views and thumbnails.
+    icon_cache: HashMap<String, (i32, Option<shelldata::Image>)>,
     /// Exe path and original-case app id of each task window.
     exes: HashMap<isize, String>,
     /// The icon handle each window answered last, to reload its button's icon on WM_SETICON.
@@ -452,6 +458,8 @@ fn create(class: &HSTRING) -> windows_core::Result<()> {
         let taskman = set_taskman(hwnd);
         let mut task_lookup = task_lookup::Lookup::start(hwnd)
             .map_err(|e| windows_core::Error::new(E_FAIL, format!("task identity worker: {e}")))?;
+        let icon_worker = icon_worker::Worker::start(hwnd)
+            .map_err(|e| windows_core::Error::new(E_FAIL, format!("taskbar io worker: {e}")))?;
         let mut hooks = Vec::new();
         // Own-process events are filtered in on_winevent: the Files frame and embedded
         // children need them, the shell's other windows do not.
@@ -516,6 +524,8 @@ fn create(class: &HSTRING) -> windows_core::Result<()> {
             tray_drag: None,
             last_tray_click: None,
             task_lookup,
+            icon_worker,
+            icon_cache: HashMap::new(),
             exes: HashMap::new(),
             win_icons: HashMap::new(),
             ids: HashMap::new(),
@@ -674,7 +684,7 @@ fn when_busy(on_bar: bool, msg: u32, wp: WPARAM) -> WhenBusy {
         | WM_DISPLAYCHANGE | WM_DPICHANGED => {
             WhenBusy::Keep
         }
-        pin_worker::MESSAGE | task_lookup::MESSAGE => WhenBusy::Keep,
+        pin_worker::MESSAGE | task_lookup::MESSAGE | icon_worker::MESSAGE => WhenBusy::Keep,
         WM_ACTIVATE if (wp.0 & 0xffff) as u32 == WA_INACTIVE => WhenBusy::Keep,
         // Queued by its handler with the copied area name (`deferred::SettingChanges`).
         WM_SETTINGCHANGE => WhenBusy::Pass,
@@ -813,24 +823,39 @@ fn run_effect(hwnd: HWND, e: Effect) {
         }
         Effect::SystemMenu(window, at) => actions::system_menu(window, at),
         Effect::JumpList { slot: i, keyboard } => {
-            // A pinned, unpinned or removed item shows the list again, as it is now.
-            loop {
-                let Some(jump) = with_view(hwnd, |b| b.jump_list(i)).flatten() else { return };
-                let _ = with_view(hwnd, |b| b.set_menu_up(true));
-                let show = if keyboard { menu::track_from_keyboard } else { menu::track };
-                let id = show(jump.owner, jump.x, jump.y, &jump.nodes, true);
-                let picked = jump::pick(id);
-                let step = picked.map_or(jumps::Step::Done, |p| jumps::item_step(&jump, p, keyboard));
-                let _ = with_view(hwnd, |b| b.set_menu_up(false));
-                log::line(&format!("jump list {i}: picked {id}"));
-                match step {
-                    jumps::Step::Again => continue,
-                    jumps::Step::Done => {}
-                    jumps::Step::Pick(p) => {
-                        let _ = with_view(hwnd, |b| b.jump_pick(jump, p));
-                    }
+            let _ = with_view(hwnd, |b| b.request_jump_list(i, keyboard));
+        }
+        Effect::ShowJumpList(ready) => {
+            let ready = *ready;
+            let slot = ready.slot;
+            let keyboard = ready.keyboard;
+            let owner = HWND(ready.owner as _);
+            let jump = JumpMenu {
+                seq: ready.seq,
+                owner,
+                x: ready.x,
+                y: ready.y,
+                key: ready.key,
+                nodes: ready.nodes,
+                items: ready.items,
+                pinned: ready.pinned,
+                pin_request: ready.pin_request,
+            };
+            let _ = with_view(owner, |b| b.set_menu_up(true));
+            let show = if keyboard { menu::track_from_keyboard } else { menu::track };
+            let id = show(jump.owner, jump.x, jump.y, &jump.nodes, true);
+            let picked = jump::pick(id);
+            let step = picked.map_or(jumps::Step::Done, |p| jumps::item_step(&jump, p, keyboard));
+            let _ = with_view(owner, |b| b.set_menu_up(false));
+            log::line(&format!("jump list {slot}: picked {id}"));
+            match step {
+                jumps::Step::Change(index, change) => {
+                    let _ = with_view(owner, |b| b.change_jump_item(jump.seq, index, change, slot, keyboard));
                 }
-                break;
+                jumps::Step::Done => {}
+                jumps::Step::Pick(p) => {
+                    let _ = with_view(owner, |b| b.jump_pick(jump, p));
+                }
             }
         }
         Effect::Context(kind, x, y) => {
@@ -1149,6 +1174,7 @@ impl Bar {
         });
         for key in stale {
             self.icon_wins.remove(&key);
+            self.icon_cache.remove(&key);
             if let Some(scene) = self.scene.as_mut() {
                 scene.forget_icon(&key);
             }
@@ -1157,26 +1183,32 @@ impl Bar {
         let px = scene.icon_px();
         let missing: Vec<Group> = self.groups.iter().filter(|g| !scene.has_icon(&g.key)).cloned().collect();
         for g in &missing {
-            let t = Instant::now();
-            let found = self.group_image_from(g, px);
-            // Any result past the AppsFolder entry (the window's icon, the exe's, or none) depends
-            // on which window leads the button.
-            let by_window = !matches!(found, Some((_, icon_order::Source::Pin | icon_order::Source::AppsFolder)));
-            match g.wins.first() {
-                Some(&first) if g.pin.is_none() && by_window => {
-                    self.icon_wins.insert(g.key.clone(), first);
+            if let Some(p) = g.pin {
+                let img = self.pins[p].item.as_ref().and_then(|item| item.icon.clone());
+                self.icon_wins.remove(&g.key);
+                if let Some(scene) = self.scene.as_mut() {
+                    scene.set_icon(&g.key, img);
                 }
-                _ => {
-                    self.icon_wins.remove(&g.key);
+                continue;
+            }
+            if let Some((cached_px, img)) = self.icon_cache.get(&g.key)
+                && *cached_px == px
+            {
+                let img = img.clone();
+                if let Some(scene) = self.scene.as_mut() {
+                    scene.set_icon(&g.key, img);
                 }
+                continue;
             }
-            let img = found.map(|(image, _)| image);
-            if g.pin.is_none() {
-                log::line(&format!("icon {} {}: {} ms", g.app_key(), if img.is_some() { "loaded" } else { "missing" }, t.elapsed().as_millis()));
-            }
-            if let Some(scene) = self.scene.as_mut() {
-                scene.set_icon(&g.key, img);
-            }
+            let id = self.ids.get(&g.key).cloned().unwrap_or_else(|| g.key.clone());
+            let exe = g.wins.first().and_then(|h| self.exes.get(h)).cloned().unwrap_or_else(|| g.key.clone());
+            self.icon_worker.request_icon(icon_worker::IconRequest {
+                key: g.key.clone(),
+                id,
+                window: g.wins.first().copied(),
+                exe,
+                px,
+            });
         }
     }
 
@@ -1445,6 +1477,10 @@ impl Bar {
     }
 
     fn animate(&mut self) {
+        if self.animating {
+            return;
+        }
+        self.animating = true;
         self.last_step = Instant::now();
         // SAFETY: a timer on our own window.
         unsafe { SetTimer(Some(self.hwnd), TIMER_ANIM, 16, None) };
@@ -1715,56 +1751,93 @@ impl Bar {
         RECT { top, bottom: top + (wr.bottom - wr.top), ..wr }
     }
 
-    /// The icon of a group in Windows' order (`icon_order`): its pin; its AppsFolder entry when
-    /// it has an AppUserModelID; its first window's own icon; then its exe.
-    fn group_image(&self, g: &Group, px: i32) -> Option<shelldata::Image> {
-        self.group_image_from(g, px).map(|(image, _)| image)
-    }
-
-    /// `group_image` and the source that gave it.
-    fn group_image_from(&self, g: &Group, px: i32) -> Option<(shelldata::Image, icon_order::Source)> {
+    /// Returns a cached group icon without touching disk, shell COM, or WM_GETICON on the UI thread.
+    fn cached_group_image(&self, g: &Group) -> Option<shelldata::Image> {
         if let Some(p) = g.pin {
-            return self.pins[p].item.as_ref()?.icon.clone().map(|image| (image, icon_order::Source::Pin));
+            return self.pins[p].item.as_ref().and_then(|item| item.icon.clone());
         }
-        let aumid = !g.key.contains('\\');
-        icon_order::sources(false, aumid).iter().find_map(|&source| match source {
-            icon_order::Source::Pin => None,
-            icon_order::Source::AppsFolder => {
-                let id = self.ids.get(&g.key).cloned().unwrap_or_else(|| g.key.clone());
-                items::apps_folder_item(&id).and_then(|i| shelldata::icons::icon_for_item(&i, px))
-            }
-            icon_order::Source::Window => g
-                .wins
-                .first()
-                .and_then(|h| window_icon::handle(HWND(*h as _)))
-                .and_then(|icon| trayhost::icon_image(icon, px)),
-            icon_order::Source::Exe => {
-                let exe = g.wins.first().and_then(|h| self.exes.get(h)).cloned().unwrap_or_else(|| g.key.clone());
-                shelldata::icons::icon_for_path(&exe, px)
-            }
-        }.map(|image| (image, source)))
+        self.icon_cache.get(&g.key).and_then(|(_, img)| img.clone())
     }
 
-    /// HSHELL_REDRAW: a window of an unpinned button that now answers another icon handle
-    /// (WM_SETICON) gets its button's icon loaded again.
+    /// HSHELL_REDRAW: probes whether an unpinned button's leading window changed its icon handle
+    /// on the I/O worker so hung or slow apps never stall the taskbar thread.
     fn window_icon_changed(&mut self, h: HWND) {
         let id = h.0 as isize;
         let leads = |v: &View| v.groups.iter().find(|g| g.pin.is_none() && g.wins.first() == Some(&id)).map(|g| g.key.clone());
         let Some(key) = self.views.iter().find_map(leads) else { return };
-        let icon = window_icon::handle(h).unwrap_or(0);
-        if self.win_icons.insert(id, icon) == Some(icon) {
-            return;
-        }
-        self.each_view(|b| {
-            if leads(b).is_some()
-                && let Some(scene) = b.scene.as_mut()
-                && scene.forget_icon(&key)
-            {
-                log::line(&format!("icon {key}: window {id:#x} set icon {icon:#x}, reloading"));
-                b.load_icons();
-                b.dirty();
+        self.icon_worker.probe_window_icon(id, key);
+    }
+
+    /// Applies completed icon loads, WM_GETICON probes, and prepared jump lists from `icon_worker`.
+    fn receive_io(&mut self) {
+        let mut repaint = false;
+        while let Some(reply) = self.icon_worker.receive() {
+            match reply {
+                icon_worker::Reply::Icon(res) => {
+                    let by_window = !matches!(res.source, Some(icon_order::Source::Pin | icon_order::Source::AppsFolder));
+                    log::line(&format!(
+                        "icon {} {}: {} ms",
+                        res.key,
+                        if res.image.is_some() { "loaded" } else { "missing" },
+                        res.ms
+                    ));
+                    self.icon_cache.insert(res.key.clone(), (res.px, res.image.clone()));
+                    if self.icon_cache.len() > self.model.groups().len() + 128 {
+                        let live = self.model.groups();
+                        self.icon_cache.retain(|k, _| live.iter().any(|g| g.key == *k));
+                    }
+                    let key = res.key;
+                    let px = res.px;
+                    let window = res.window;
+                    let img = res.image;
+                    self.each_view(|b| {
+                        let Some(g) = b.groups.iter().find(|g| g.pin.is_none() && g.key == key) else { return };
+                        if g.wins.first().copied() != window {
+                            return;
+                        }
+                        if let Some(first) = window && by_window {
+                            b.icon_wins.insert(key.clone(), first);
+                        } else {
+                            b.icon_wins.remove(&key);
+                        }
+                        if let Some(scene) = b.scene.as_mut()
+                            && scene.icon_px() == px
+                        {
+                            scene.set_icon(&key, img.clone());
+                            repaint = true;
+                        }
+                    });
+                }
+                icon_worker::Reply::Probe(p) => {
+                    if self.win_icons.insert(p.window, p.icon) == Some(p.icon) {
+                        continue;
+                    }
+                    let id = p.window;
+                    let key = p.key;
+                    self.icon_cache.remove(&key);
+                    self.each_view(|b| {
+                        let leads = b.groups.iter().any(|g| g.pin.is_none() && g.key == key && g.wins.first() == Some(&id));
+                        if leads
+                            && let Some(scene) = b.scene.as_mut()
+                            && scene.forget_icon(&key)
+                        {
+                            log::line(&format!("icon {key}: window {id:#x} set icon {:#x}, reloading", p.icon));
+                            b.load_icons();
+                            repaint = true;
+                        }
+                    });
+                }
+                icon_worker::Reply::Jump(ready) => {
+                    if !self.menu_up {
+                        let owner = HWND(ready.owner as _);
+                        self.effects.push((owner, Effect::ShowJumpList(Box::new(ready))));
+                    }
+                }
             }
-        });
+        }
+        if repaint {
+            self.dirty();
+        }
     }
 
     /// What Win+B moves over, left to right.
@@ -2042,7 +2115,14 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             }
             // The status read waits on COM with the side free: a tray call nested in it is answered.
             let sources = &b.sources;
-            let changed = lent::refresh(&b.side, || sources.read(), |s, v| s.set_status(v));
+            let changed = match (msg, wp.0) {
+                (WM_POWERBROADCAST, _) => lent::refresh(&b.side, || sources.read_battery(), |s, v| s.set_battery(v)),
+                (WM_APP_AUDIO_OUTPUT, _) | (WM_APP_STATUS, status::STATUS_AUDIO) => {
+                    lent::refresh(&b.side, || sources.read_volume(), |s, v| s.set_volume(v))
+                }
+                (WM_APP_STATUS, status::STATUS_NET) => lent::refresh(&b.side, || sources.read_net(), |s, v| s.set_net(v)),
+                _ => lent::refresh(&b.side, || sources.read(), |s, v| s.set_status(v)),
+            };
             if changed {
                 b.paint();
                 let (hwnd, monitor, scale) = b.ctx();
@@ -2079,6 +2159,7 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         }),
         WM_RBUTTONDOWN => with_view(hwnd, |b| {
             b.thumb_gate.buttons(wp.0);
+            b.icon_worker.cancel_jump();
             b.close_thumbs();
             let h = b.right_hit(lp);
             if b.second_down(h) {
@@ -2159,6 +2240,10 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         }),
         task_lookup::MESSAGE => with_view(hwnd, |b| {
             b.receive_tasks();
+            LRESULT(0)
+        }),
+        icon_worker::MESSAGE => with_view(hwnd, |b| {
+            b.receive_io();
             LRESULT(0)
         }),
         WM_APP_SURFACE => with_view(hwnd, |b| {
@@ -2248,6 +2333,7 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         }).flatten(),
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => with_view(hwnd, |b| {
             b.thumb_gate.buttons(wp.0);
+            b.icon_worker.cancel_jump();
             if b.is_primary() && b.tray_down(hwnd, lp, msg == WM_LBUTTONDBLCLK) {
                 return LRESULT(0);
             }
@@ -2346,6 +2432,7 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                         b.drag_tick();
                     }
                     if !b.step() {
+                        b.animating = false;
                         // SAFETY: our own timer.
                         let _ = unsafe { KillTimer(Some(hwnd), TIMER_ANIM) };
                     }

@@ -73,7 +73,7 @@ pub struct Painter {
 
 impl Painter {
     pub fn new(hwnd: HWND, w_px: u32, h_px: u32) -> Result<Self> {
-        let surface = Surface::new(hwnd, w_px, h_px)?;
+        let surface = Surface::with_buffers(hwnd, w_px, h_px, 3)?;
         let text = Text::new()?;
         let title = text.format(UI, 12.0, DWRITE_FONT_WEIGHT_NORMAL, Align::Leading)?;
         // SAFETY: character trimming with an ellipsis on a format we own.

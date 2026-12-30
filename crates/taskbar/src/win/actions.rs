@@ -15,7 +15,7 @@ use windows::Win32::UI::Shell::{
     ShellExecuteExW, ShellLink,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, CreatePopupMenu, DestroyMenu, FindWindowExW, GMDI_USEDISABLED, GetMenuDefaultItem, GetClassNameW, GetForegroundWindow, GetWindowThreadProcessId, IsIconic, PostMessageW, SC_CLOSE, SC_MINIMIZE, SC_RESTORE,
+    BringWindowToTop, CreatePopupMenu, DestroyMenu, FindWindowExW, GMDI_USEDISABLED, GetMenuDefaultItem, GetClassNameW, GetForegroundWindow, GetWindowThreadProcessId, IsHungAppWindow, IsIconic, PostMessageW, SC_CLOSE, SC_MINIMIZE, SC_RESTORE,
     SW_SHOWNORMAL, SetForegroundWindow, SwitchToThisWindow, WM_SYSCOMMAND,
 };
 
@@ -181,7 +181,7 @@ pub fn activate(h: HWND) -> bool {
         let fg = GetForegroundWindow();
         let fg_thread = GetWindowThreadProcessId(fg, None);
         let me = GetCurrentThreadId();
-        let attached = fg_thread != 0 && fg_thread != me && AttachThreadInput(me, fg_thread, true).as_bool();
+        let attached = fg_thread != 0 && fg_thread != me && !IsHungAppWindow(fg).as_bool() && AttachThreadInput(me, fg_thread, true).as_bool();
         let _ = BringWindowToTop(h);
         let _ = SetForegroundWindow(h);
         if attached {

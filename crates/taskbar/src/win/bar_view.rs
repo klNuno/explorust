@@ -24,7 +24,10 @@ pub(super) struct View {
     pub hover_v: Vec<f32>,
     pub press_v: Vec<f32>,
     pub last_step: Instant,
+    pub animating: bool,
     pub thumbs: Option<ThumbFlyout>,
+    /// Reusable hidden thumbnail flyout kept at 1x1 so hover/switch avoids recreating HWND and D2D resources.
+    pub parked_thumbs: Option<ThumbFlyout>,
     /// The slot whose hover delay runs.
     pub thumb_want: Option<usize>,
     /// Where the pointer was at its last move, on the screen.
@@ -65,7 +68,9 @@ impl View {
             hover_v: Vec::new(),
             press_v: Vec::new(),
             last_step: Instant::now(),
+            animating: false,
             thumbs: None,
+            parked_thumbs: None,
             thumb_want: None,
             pointer: 0,
             thumb_gate: HoverGate::default(),

@@ -1,7 +1,7 @@
 //! Window actions executed by the authenticated keys pipe. The old message window only logs
 //! rejected commands so it cannot grant window control to an unauthenticated sender.
 
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU8, Ordering};
 use std::time::Instant;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -11,13 +11,57 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, BringWindowToTop, CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowExW, GA_ROOT,
     GWL_EXSTYLE, GetAncestor, GetClassNameW, GetForegroundWindow, GetMessageW, GetWindowLongW, GetWindowTextW, GetWindowThreadProcessId,
     HWND_MESSAGE, ISMEX_NOSEND, InSendMessageEx, IsHungAppWindow, IsWindowVisible, WS_EX_TOOLWINDOW,
-    IsIconic, IsWindow, MSG, RegisterClassW, SW_RESTORE, SW_SHOWMINNOACTIVE,
-    SetForegroundWindow, ShowWindow, ShowWindowAsync, SwitchToThisWindow,
+    IsIconic, IsWindow, MSG, PostMessageW, RegisterClassW, SW_RESTORE, SW_SHOWMINNOACTIVE,
+    SetForegroundWindow, ShowWindowAsync, SwitchToThisWindow,
     WINDOW_EX_STYLE, WINDOW_STYLE, WNDCLASSW,
 };
-use windows::core::{HSTRING, PCWSTR, w};
+use windows::core::{Error, HRESULT, HSTRING, PCWSTR, w};
 
-/// Starts the message-only window that records the rejection of old window commands.
+/// Deferred log message posted from the low-level keyboard hook to the legacy window thread so the
+/// hook callback never allocates, locks or touches disk.
+const MSG_HOOK_LOG: u32 = 0x8000 + 0x110;
+const LOG_GRANT_ERR: usize = 1;
+const LOG_MASKED_NOT_SENT: usize = 2;
+const LOG_LENT_GONE: usize = 3;
+const LOG_NO_OWNER: usize = 4;
+const LOG_ESCAPE_OK: usize = 5;
+const LOG_ESCAPE_ERR: usize = 6;
+
+static LOG_HWND: AtomicIsize = AtomicIsize::new(0);
+
+fn post_hook_log(wp: usize, lp: isize) {
+    let h = LOG_HWND.load(Ordering::Relaxed);
+    if h != 0 {
+        // SAFETY: posts plain integer values to our own message-only window.
+        let _ = unsafe { PostMessageW(Some(HWND(h as _)), MSG_HOOK_LOG, WPARAM(wp), LPARAM(lp)) };
+    }
+}
+
+pub(crate) fn log_grant_err(hr: HRESULT) {
+    post_hook_log(LOG_GRANT_ERR, hr.0 as isize);
+}
+
+pub(crate) fn log_masked_not_sent(released: u32, sent: u32) {
+    post_hook_log(LOG_MASKED_NOT_SENT | ((sent as usize) << 8), released as isize);
+}
+
+pub(crate) fn log_lent_window_gone() {
+    post_hook_log(LOG_LENT_GONE, 0);
+}
+
+pub(crate) fn log_no_owner(cmd: bus::Command, vk: u32) {
+    post_hook_log(LOG_NO_OWNER | ((cmd as usize) << 8), vk as isize);
+}
+
+pub(crate) fn log_escape(err: Option<HRESULT>) {
+    match err {
+        None => post_hook_log(LOG_ESCAPE_OK, 0),
+        Some(hr) => post_hook_log(LOG_ESCAPE_ERR, hr.0 as isize),
+    }
+}
+
+/// Starts the message-only window that records the rejection of old window commands and drains
+/// deferred log messages posted by the low-level keyboard hook.
 pub fn spawn_refusal_window() -> Result<(), String> {
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     std::thread::Builder::new()
@@ -39,15 +83,20 @@ pub fn spawn_refusal_window() -> Result<(), String> {
                     WINDOW_EX_STYLE(0), &class, w!(""), WINDOW_STYLE(0), 0, 0, 0, 0,
                     Some(HWND_MESSAGE), None, Some(inst.into()), None,
                 );
-                if let Err(e) = hwnd {
-                    let _ = tx.send(Err(format!("keys legacy window not created: {e}")));
-                    return;
-                }
+                let hwnd = match hwnd {
+                    Ok(h) => h,
+                    Err(e) => {
+                        let _ = tx.send(Err(format!("keys legacy window not created: {e}")));
+                        return;
+                    }
+                };
+                LOG_HWND.store(hwnd.0 as isize, Ordering::Release);
                 let _ = tx.send(Ok(()));
                 let mut msg = MSG::default();
                 while GetMessageW(&mut msg, None, 0, 0).as_bool() {
                     DispatchMessageW(&msg);
                 }
+                LOG_HWND.store(0, Ordering::Release);
             }
         })
         .map_err(|e| format!("keys legacy window thread: {e}"))?;
@@ -56,6 +105,38 @@ pub fn spawn_refusal_window() -> Result<(), String> {
 
 unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     static SEEN: AtomicU8 = AtomicU8::new(0);
+    if msg == MSG_HOOK_LOG {
+        let kind = wp.0 & 0xFF;
+        let extra = wp.0 >> 8;
+        match kind {
+            LOG_GRANT_ERR => {
+                let e = Error::from_hresult(HRESULT(lp.0 as i32));
+                crate::hook::log_line(&format!("AllowSetForegroundWindow: {e}"));
+            }
+            LOG_MASKED_NOT_SENT => {
+                let released = lp.0 as u32;
+                crate::hook::log_line(&format!(
+                    "masked key up for {released:#x} not sent ({extra} of 3): the real one goes through"
+                ));
+            }
+            LOG_LENT_GONE => {
+                crate::hook::log_line("lent keys: the window is gone or does not answer, they go on");
+            }
+            LOG_NO_OWNER => {
+                if let Some(cmd) = bus::Command::from_u32(extra as u32) {
+                    let vk = lp.0 as u32;
+                    crate::hook::log_line(&format!("{cmd:?} has no owner, Win+{vk:#x} passed through"));
+                }
+            }
+            LOG_ESCAPE_OK => crate::hook::log_line("Ctrl+Alt+Shift+F12: guard fallback requested"),
+            LOG_ESCAPE_ERR => {
+                let e = Error::from_hresult(HRESULT(lp.0 as i32));
+                crate::hook::log_line(&format!("Ctrl+Alt+Shift+F12: no guard ({e})"));
+            }
+            _ => {}
+        }
+        return LRESULT(0);
+    }
     if msg == bus::MSG_COMMAND {
         if bus::decode(wp, lp).is_some_and(|(cmd, _)| cmd.owner() == bus::Owner::Keys) {
             // Window messages expose no authenticated sender. Log once per delivery kind.
@@ -201,12 +282,13 @@ pub fn activate(target: HWND) -> (HWND, &'static str) {
         let h = frame_of(target);
         grant_foreground(h, target);
         if IsIconic(h).as_bool() {
-            if IsHungAppWindow(h).as_bool() {
-                let _ = ShowWindowAsync(h, SW_RESTORE);
+            // Never use synchronous ShowWindow across processes: an app that hung less than five
+            // seconds ago is not flagged by IsHungAppWindow yet and would block keys-pipe.
+            let hung = IsHungAppWindow(h).as_bool();
+            let _ = ShowWindowAsync(h, SW_RESTORE);
+            if hung {
                 return (h, "restore queued (hung)");
             }
-            // The window's own restore, with its animation; it activates too.
-            let _ = ShowWindow(h, SW_RESTORE);
         }
         if SetForegroundWindow(h).as_bool() && in_front(h) {
             return (h, "SetForegroundWindow");
@@ -214,7 +296,7 @@ pub fn activate(target: HWND) -> (HWND, &'static str) {
         let fg = GetForegroundWindow();
         let ft = GetWindowThreadProcessId(fg, None);
         let me = GetCurrentThreadId();
-        if ft != 0 && ft != me && AttachThreadInput(me, ft, true).as_bool() {
+        if ft != 0 && ft != me && !IsHungAppWindow(fg).as_bool() && AttachThreadInput(me, ft, true).as_bool() {
             let _ = BringWindowToTop(h);
             let _ = SetForegroundWindow(h);
             let _ = SetFocus(Some(h));

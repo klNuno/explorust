@@ -8,12 +8,16 @@ use crate::lend::Held;
 use crate::{hold, lend};
 use bus::{Command, yielded};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
-use windows::Win32::Foundation::{CloseHandle, LPARAM, LRESULT, WPARAM};
-use windows::Win32::System::Threading::{EVENT_MODIFY_STATE, GetCurrentThreadId, OpenEventW, SetEvent};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use windows::Win32::Foundation::{CloseHandle, LPARAM, LRESULT, WAIT_OBJECT_0, WPARAM};
+use windows::Win32::System::SystemInformation::GetTickCount64;
+use windows::Win32::System::Threading::{
+    EVENT_MODIFY_STATE, GetCurrentThread, GetCurrentThreadId, OpenEventW, SYNCHRONIZATION_SYNCHRONIZE, SetEvent,
+    SetThreadPriority, THREAD_PRIORITY_HIGHEST, WaitForSingleObject,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     ASFW_ANY, AllowSetForegroundWindow, CallNextHookEx, DispatchMessageW, GetMessageW, HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_ALTDOWN, MSG,
-    PostThreadMessageW, SetWindowsHookExW, WH_KEYBOARD_LL, WM_KEYDOWN, WM_QUIT, WM_SYSKEYDOWN, WM_TIMER,
+    PostThreadMessageW, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_KEYDOWN, WM_QUIT, WM_SYSKEYDOWN, WM_TIMER,
 };
 use windows::core::w;
 
@@ -104,12 +108,18 @@ pub fn spawn_for_shell(shell: u32, log_line: fn(&str)) -> Result<Hook, String> {
         .spawn(move || {
             // Dropped when the thread ends (`Hook::end`).
             let _alive = alive;
+            // WH_KEYBOARD_LL sits on every keystroke in every program; keep the pump above normal
+            // background work so CPU load never adds typing latency or trips LowLevelHooksTimeout.
+            // SAFETY: adjusts this thread's own priority.
+            let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
             // SAFETY: installs a hook on this thread, which then pumps messages for it.
-            let hook = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook), None, 0) };
-            if let Err(e) = hook {
-                let _ = tx.send(Err(format!("hook not installed: {e}")));
-                return;
-            }
+            let hook = match unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook), None, 0) } {
+                Ok(h) => h,
+                Err(e) => {
+                    let _ = tx.send(Err(format!("hook not installed: {e}")));
+                    return;
+                }
+            };
             // SAFETY: plain query of this thread's id.
             THREAD.store(unsafe { GetCurrentThreadId() }, Relaxed);
             let _ = tx.send(Ok(()));
@@ -118,7 +128,10 @@ pub fn spawn_for_shell(shell: u32, log_line: fn(&str)) -> Result<Hook, String> {
             while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
                 if msg.hwnd.is_invalid() && msg.message == MSG_REGRANT {
                     if TAP_PENDING.swap(false, Relaxed) {
-                        post(Command::StartToggle, 0);
+                        hold::start();
+                        if !post(Command::StartToggle, 0) {
+                            hold::end();
+                        }
                     } else {
                         grant();
                     }
@@ -139,6 +152,8 @@ pub fn spawn_for_shell(shell: u32, log_line: fn(&str)) -> Result<Hook, String> {
                 }
                 unsafe { DispatchMessageW(&msg) };
             }
+            // SAFETY: removes the hook installed by this thread before replaying held keys.
+            let _ = unsafe { UnhookWindowsHookEx(hook) };
             hold::end();
         })
         .map_err(|e| format!("hook thread: {e}"))?;
@@ -236,6 +251,9 @@ fn key(vk: u32, down: bool, alt: bool) -> Option<LRESULT> {
         _ => {}
     }
     if !down {
+        if vk == VK_F12 {
+            ESCAPE_HELD.store(0, Relaxed);
+        }
         return None;
     }
     if is_escape(vk, CTRL.load(Relaxed), alt || ALT.load(Relaxed), SHIFT.load(Relaxed)) && escape() {
@@ -244,9 +262,17 @@ fn key(vk: u32, down: bool, alt: bool) -> Option<LRESULT> {
     let (ctrl, shift, alt_down) = (CTRL.load(Relaxed), SHIFT.load(Relaxed), alt || ALT.load(Relaxed));
     // A key held down repeats: these two would open and close, or ask again.
     let held = SWALLOWED.load(Relaxed) == vk;
-    let starts = || held || !yielded::wants(yielded::WIN_CHORDS) && post(Command::StartToggle, 0);
-    if !WIN.load(Relaxed) && opens_start(vk, ctrl, shift, alt_down) && starts() {
-        return Some(swallow(vk));
+    if !WIN.load(Relaxed) && opens_start(vk, ctrl, shift, alt_down) {
+        if held {
+            return Some(swallow(vk));
+        }
+        if !yielded::wants(yielded::WIN_CHORDS) {
+            hold::start();
+            if post(Command::StartToggle, 0) {
+                return Some(swallow(vk));
+            }
+            hold::end();
+        }
     }
     if WIN.load(Relaxed) {
         WIN_USED.store(true, Relaxed);
@@ -255,6 +281,10 @@ fn key(vk: u32, down: bool, alt: bool) -> Option<LRESULT> {
             return None;
         }
         let (cmd, arg) = win_chord(vk, ctrl, shift, alt_down)?;
+        let hold_start = !held && holds_for_start(cmd);
+        if hold_start {
+            hold::start();
+        }
         let handled = held && cmd == Command::TaskbarNthAdmin || post(cmd, arg);
         if handled {
             WIN_ANSWERED.store(true, Relaxed);
@@ -265,7 +295,10 @@ fn key(vk: u32, down: bool, alt: bool) -> Option<LRESULT> {
                 ALT_MASK.store(!ALT_MASK_OFF.load(Relaxed), Relaxed);
             }
         } else {
-            log(&format!("{cmd:?} has no owner, Win+{vk:#x} passed through"));
+            if hold_start {
+                hold::end();
+            }
+            crate::activate::log_no_owner(cmd, vk);
         }
         return handled.then(|| swallow(vk));
     }
@@ -288,24 +321,49 @@ fn key(vk: u32, down: bool, alt: bool) -> Option<LRESULT> {
     Some(swallow(vk))
 }
 
+/// See `left_to_guard`.
+static ESCAPE_LEFT: AtomicU64 = AtomicU64::new(0);
+static ESCAPE_HELD: AtomicU64 = AtomicU64::new(0);
+
+/// True when this press may be the welcome's rehearsal, for the guard to tell.
+fn rehearsal() -> bool {
+    // SAFETY: opens, reads and closes an event the guard created; plain query of the clock.
+    let (asked, now) = unsafe {
+        let asked = OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, false, w!(r"Local\explorust-practice")).is_ok_and(|h| {
+            let set = WaitForSingleObject(h, 0) == WAIT_OBJECT_0;
+            let _ = CloseHandle(h);
+            set
+        });
+        (asked, GetTickCount64())
+    };
+    let held = ESCAPE_HELD.load(Relaxed);
+    let leave = left_to_guard(asked, ESCAPE_LEFT.load(Relaxed), held, now);
+    if leave && held == 0 {
+        ESCAPE_LEFT.store(now, Relaxed);
+        log("Ctrl+Alt+Shift+F12: left to the guard, a rehearsal is asked for");
+    }
+    ESCAPE_HELD.store(if leave { now } else { 0 }, Relaxed);
+    leave
+}
+
 /// Sets the guard's fallback event (the guard then ends explorust and starts explorer). False when
-/// no guard runs, so the key goes on to whoever else wants it.
+/// no guard runs or for a rehearsal, so the key goes on to whoever else wants it.
 fn escape() -> bool {
+    if rehearsal() {
+        return false;
+    }
     // SAFETY: opens, sets and closes an event the guard created.
     let set = unsafe {
         match OpenEventW(EVENT_MODIFY_STATE, false, w!(r"Local\explorust-guard-fallback")) {
             Ok(h) => {
                 let r = SetEvent(h);
                 let _ = CloseHandle(h);
-                r.map_err(|e| e.to_string())
+                r.map_err(|e| e.code())
             }
-            Err(e) => Err(e.to_string()),
+            Err(e) => Err(e.code()),
         }
     };
-    match &set {
-        Ok(()) => log("Ctrl+Alt+Shift+F12: guard fallback requested"),
-        Err(e) => log(&format!("Ctrl+Alt+Shift+F12: no guard ({e})")),
-    }
+    crate::activate::log_escape(set.err());
     set.is_ok()
 }
 
@@ -328,7 +386,7 @@ fn release_masked(released: u32, extended: bool) -> bool {
     // SAFETY: SendInput reads the three INPUTs from a live array.
     let sent = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
     if sent != inputs.len() as u32 {
-        log(&format!("masked key up for {released:#x} not sent ({sent} of 3): the real one goes through"));
+        crate::activate::log_masked_not_sent(released, sent);
         return false;
     }
     true
@@ -379,6 +437,6 @@ fn post(cmd: Command, arg: isize) -> bool {
 fn grant() {
     // SAFETY: plain call.
     if let Err(e) = unsafe { AllowSetForegroundWindow(ASFW_ANY) } {
-        log(&format!("AllowSetForegroundWindow: {e}"));
+        crate::activate::log_grant_err(e.code());
     }
 }
