@@ -175,7 +175,9 @@ fn panel(cmd: bus::Command, arg: isize) {
             Ok(m) => log::line(&format!("notify: {cmd:?}: {m} in {ms:.1} ms")),
             Err(e) => log::line(&format!("notify: {cmd:?} failed in {ms:.1} ms: {e}")),
         }
-        if cmd == bus::Command::NotificationCenter {
+        if cmd == bus::Command::NotificationCenter
+            && std::env::var_os("EXPLORUST_NOTIFY_TRACE").is_some_and(|v| v == "1")
+        {
             watch_center(t0);
         }
         if com {
