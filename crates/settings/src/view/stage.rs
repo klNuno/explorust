@@ -3,13 +3,15 @@
 //! the proportions are those of the shell; a large window shows it life-size.
 
 use super::*;
-use settings::coat::{Coat, Under, coat};
-use settings::options;
+use crate::coat::{Coat, Under, coat};
+use crate::options;
 
 const BAR_H: f32 = 48.0;
 const CELL: f32 = 44.0;
 /// Apps on the miniature taskbar.
 const APPS: usize = 6;
+/// The room of the tray and the clock.
+const TRAY_W: f32 = 216.0;
 /// The ground while the wallpaper is being read.
 const BLANK: Rgba = [0.13, 0.14, 0.17, 1.0];
 /// Windows' blue of the Start logo.
@@ -38,50 +40,38 @@ fn mix(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
 }
 
-impl Scene {
+impl Pen<'_> {
     /// Fills `r` with what `coat` shows of the wallpaper covering `area`, then its tints.
     pub(super) fn coat(&self, r: Rect, radius: f32, coat: Coat, area: Rect) {
-        let fill = self.wall.as_ref().and_then(|w| match coat.under {
-            Under::Sharp => None,
-            Under::Blurred => Some(&w.blurred),
-            Under::Hue => Some(&w.hue),
-            Under::Nothing => None,
-        });
-        match fill {
-            Some(fill) => self.wallpaper(fill, r, radius, area, 1.0),
-            None if coat.under == Under::Sharp || coat.under == Under::Nothing => {}
-            None => self.fill(r, radius, BLANK),
+        let wall = match coat.under {
+            Under::Blurred => Some(Wall::Blurred),
+            Under::Hue => Some(Wall::Hue),
+            Under::Sharp | Under::Nothing => None,
+        };
+        if let Some(wall) = wall
+            && !self.wall(wall, r, radius, area, 1.0)
+        {
+            self.fill(r, radius, BLANK);
         }
         for tint in coat.tints {
             self.fill(r, radius, tint);
         }
     }
 
-    fn wallpaper(&self, fill: &Fill, r: Rect, radius: f32, area: Rect, opacity: f32) {
-        let (k, x, y) = layout::cover(fill.size, area);
-        let shape = D2D1_ROUNDED_RECT { rect: d2d(r), radiusX: radius, radiusY: radius };
-        // SAFETY: a brush of the surface's own context, between begin and end.
-        unsafe {
-            fill.brush.SetTransform(&Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: x, M32: y });
-            fill.brush.SetOpacity(opacity);
-            self.surface.ctx.FillRoundedRectangle(&shape, &fill.brush);
-        }
-    }
-
     /// The bare desktop over `area`.
     pub(super) fn desktop(&self, area: Rect) {
         self.fill(area, 0.0, BLANK);
-        if let Some(wall) = &self.wall {
-            self.wallpaper(&wall.sharp, area, 0.0, area, 1.0);
-        }
+        self.wall(Wall::Sharp, area, 0.0, area, 1.0);
     }
 
-    pub(super) fn stage(&self, m: &Model, at: Rect, solid: bool) {
+    pub(super) fn stage(&self, at: Rect) {
+        let (m, solid) = (self.m, self.solid());
         let on = |id| f32::from(options::on(id, &m.values));
         let part = match m.page {
             Page::Surface(part) => Some(part),
-            Page::Explorust => None,
+            Page::Explorust | Page::Welcome(_) => None,
         };
+        let corner = m.page == Page::Welcome(Step::Done);
         let taskbar = part == Some(Part::Taskbar);
         // The jump list shows what the row under the pointer changes in it.
         let row = m.focused.filter(|_| m.keyboard).or(m.hovered);
@@ -113,23 +103,26 @@ impl Scene {
             Some(Part::Switcher) => (1480.0, 540.0),
             Some(Part::Files) => (1240.0, 595.0),
             Some(_) => (1000.0, 595.0),
+            None if corner => (560.0, 200.0),
             None => (1504.0, 625.0),
         };
         let enter = self.go(Key::Surface, 1.0);
-        let fade = if self.wall.is_some() { self.go(Key::Wallpaper, 1.0) } else { 0.0 };
+        let fade = self.go(Key::Wallpaper, 1.0);
+        let near = self.go(Key::Near, f32::from(corner));
 
         let w = mix(at.w, (at.w - kit::INSET) / 2.0, split);
-        let k = (w / self.go(Key::WorldWidth, need_w)).min(at.h / self.go(Key::WorldHeight, need_h)).min(1.0);
+        let k = (w / self.go(Key::WorldWidth, need_w)).min(at.h / self.go(Key::WorldHeight, need_h)).min(mix(1.0, 1.4, near));
         let mode = if both { options::picked(options::EACH_APP, &m.values) } else { 0 };
         let first = Rect { w, ..at };
-        self.within(at, kit::PANE_RADIUS, 1.0, || {
+        self.shadow(at);
+        self.within(at, glass::RADIUS, 1.0, || {
             self.screen(first, k, fade, |world| {
                 if split > 0.01 {
-                    self.window(world, 0, split);
+                    self.app_window(world, 0, split);
                 }
                 self.shown_surface(m, part, world, solid, enter, &bar);
                 self.jump_list(m, world, &bar, solid);
-                self.bar(world, &bar, |app| match app {
+                self.bar(world, &bar, near, |app| match app {
                     0 => Some(App::Active),
                     1 if mode < 2 => Some(App::Open),
                     _ => Some(App::Closed),
@@ -137,9 +130,9 @@ impl Scene {
             });
             if split > 0.01 {
                 self.screen(first.shifted(w + kit::INSET, 0.0), k, fade, |world| {
-                    self.window(world, 1, split);
+                    self.app_window(world, 1, split);
                     let bar = Bar { jump: 0.0, ..bar };
-                    self.bar(world, &bar, |app| match (app, mode) {
+                    self.bar(world, &bar, 0.0, |app| match (app, mode) {
                         (1, _) => Some(App::Active),
                         (0, 0) => Some(App::Open),
                         (_, 0) => Some(App::Closed),
@@ -148,44 +141,38 @@ impl Scene {
                 });
             }
         });
+        self.rim(at, glass::RADIUS, glass::RIM);
     }
 
     /// One display in `r`: its wallpaper, then `content` in the display's own DIPs.
     fn screen(&self, r: Rect, k: f32, fade: f32, content: impl FnOnce(Rect)) {
-        self.within(r, kit::PANE_RADIUS, 1.0, || {
+        self.within(r, glass::RADIUS, 1.0, || {
             self.fill(r, 0.0, BLANK);
-            if let Some(wall) = &self.wall {
-                self.wallpaper(&wall.sharp, r, 0.0, r, fade);
-            }
-            self.scaled(r, k, || content(Rect::new(0.0, 0.0, r.w / k, r.h / k)));
+            self.wall(Wall::Sharp, r, 0.0, r, fade);
+            self.scale(k, r.x, r.y);
+            content(Rect::new(0.0, 0.0, r.w / k, r.h / k));
+            self.scale(1.0, 0.0, 0.0);
         });
     }
 
-    /// Runs `content` with its origin at `r`'s corner and `k` DIPs of the window for one of its own.
-    fn scaled(&self, r: Rect, k: f32, content: impl FnOnce()) {
-        let ctx = &self.surface.ctx;
-        // SAFETY: the context's transform, put back after `content`.
-        unsafe {
-            ctx.SetTransform(&Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: r.x, M32: r.y });
-            content();
-            ctx.SetTransform(&Matrix3x2::identity());
-        }
-    }
-
     fn app_icon(&self, i: usize, r: Rect) {
-        match self.icons.get(i) {
-            Some(icon) => self.picture(icon, r),
-            None => self.fill(r, r.w * 0.22, white(0.2)),
+        if !self.image(Image::App(i), r) {
+            self.fill(r, r.w * 0.22, white(0.2));
         }
     }
 
-    /// The taskbar of a display; `state` says which apps it shows, and how.
-    fn bar(&self, world: Rect, b: &Bar, state: impl Fn(usize) -> Option<App>) {
+    /// The taskbar of a display; `state` says which apps it shows, and how. `near`: seen from close
+    /// up, with explorust's icon pointed out.
+    fn bar(&self, world: Rect, b: &Bar, near: f32, state: impl Fn(usize) -> Option<App>) {
         // Hidden, it leaves the two pixels that bring it back.
         let r = Rect::new(0.0, world.h - BAR_H + (BAR_H - 2.0) * b.hidden, world.w, BAR_H);
         self.coat(r, 0.0, b.coat, world);
         let ink = |c| b.coat.ink(c);
-        let apps: Vec<(usize, App)> = (0..self.apps()).filter_map(|i| Some((i, state(i)?))).collect();
+        let mut apps: Vec<(usize, App)> = (0..self.apps()).filter_map(|i| Some((i, state(i)?))).collect();
+        // Seen from close up there is less room: the icons stop before the tray.
+        while apps.len() > 1 && self.first_cell(world, b, apps.len()) + (apps.len() + 1) as f32 * CELL > world.w - TRAY_W {
+            apps.pop();
+        }
         let x = self.first_cell(world, b, apps.len());
         let square = 9.5;
         for (cx, cy) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
@@ -216,22 +203,29 @@ impl Scene {
                 let dot = Rect::new(cell.right() - 10.0 - size / 2.0, r.y + 31.0 - size / 2.0, size, size);
                 self.fill(dot, size / 2.0, BADGE);
                 if b.badges > 0.9 {
-                    self.label("2", &self.middle, dot, kit::TEXT);
+                    self.label("2", Font::Middle, dot, kit::TEXT);
                 }
             }
         }
-        let (time, date) = shelldata::clock::now();
+        let (time, date) = &self.m.clock;
         let right = world.w - 14.0;
-        self.label(&time, &self.trailing, Rect::new(right - 90.0, r.y + 5.0, 90.0, 20.0), ink(kit::TEXT));
-        self.label(&date, &self.trailing, Rect::new(right - 90.0, r.y + 23.0, 90.0, 20.0), ink(kit::TEXT));
+        self.label(time, Font::Trailing, Rect::new(right - 90.0, r.y + 5.0, 90.0, 20.0), ink(kit::TEXT));
+        self.label(date, Font::Trailing, Rect::new(right - 90.0, r.y + 23.0, 90.0, 20.0), ink(kit::TEXT));
         for (i, glyph) in ["\u{E767}", "\u{E701}"].into_iter().enumerate() {
-            self.label(glyph, &self.glyph, Rect::new(right - 126.0 - 26.0 * i as f32, r.y + 14.0, 20.0, 20.0), ink(kit::TEXT));
+            self.label(glyph, Font::Glyph, Rect::new(right - 126.0 - 26.0 * i as f32, r.y + 14.0, 20.0, 20.0), ink(kit::TEXT));
         }
+        let logo = Rect::new(right - 180.0, r.y + 15.0, 18.0, 18.0);
+        if near > 0.01 {
+            let lit = logo.inset(-8.0);
+            self.fill(lit, 9.0, faded(kit::highlight(self.m.accent), near));
+            self.edge(lit, 9.0, 1.5, faded(light(self.m.accent), near), faded(light(self.m.accent), 0.6 * near));
+        }
+        self.image(Image::Logo, logo);
         self.fill(Rect::new(world.w - 6.0, r.y + 15.0, 1.5, 18.0), 0.5, ink(white(0.6 * b.corner)));
     }
 
     fn apps(&self) -> usize {
-        if self.icons.is_empty() { APPS } else { self.icons.len().min(APPS) }
+        if self.icons() == 0 { APPS } else { self.icons().min(APPS) }
     }
 
     /// The left edge of the Start button.
@@ -261,8 +255,8 @@ impl Scene {
             self.floating(r, coat(Part::Menus, m.doc.get(Part::Menus), solid, m.light), world);
             for (i, (glyph, text)) in rows.iter().enumerate() {
                 let row = Rect::new(r.x + 6.0, r.y + 6.0 + 36.0 * i as f32, w - 12.0, 36.0);
-                self.label(glyph, &self.glyph, Rect::new(row.x + 10.0, row.y + 8.0, 20.0, 20.0), kit::TEXT_SECOND);
-                self.label(text, &self.body, Rect::new(row.x + 42.0, row.y, row.w - 48.0, row.h), kit::TEXT);
+                self.label(glyph, Font::Glyph, Rect::new(row.x + 10.0, row.y + 8.0, 20.0, 20.0), kit::TEXT_SECOND);
+                self.label(text, Font::Body, Rect::new(row.x + 42.0, row.y, row.w - 48.0, row.h), kit::TEXT);
             }
         });
     }
@@ -270,7 +264,7 @@ impl Scene {
     /// A popup's ground: its material and Windows' thin edge.
     fn floating(&self, r: Rect, coat: Coat, world: Rect) {
         self.coat(r, 8.0, coat, world);
-        self.edge(r, 8.0, 1.0, white(0.13));
+        self.line(r, 8.0, 1.0, white(0.13));
     }
 
     fn shown_surface(&self, m: &Model, part: Option<Part>, world: Rect, solid: bool, enter: f32, bar: &Bar) {
@@ -285,6 +279,7 @@ impl Scene {
             Some(Part::Menus) => self.menu(m, from, world, look(Part::Menus)),
             Some(Part::Switcher) => self.switcher(m, from, world, look(Part::Switcher)),
             Some(Part::Taskbar | Part::QuickSettings) => {}
+            None if self.m.page == Page::Welcome(Step::Done) => {}
             None => {
                 let start = self.start(m, from, world, look(Part::Start), bar.centred);
                 self.notifications(m, from, world, look(Part::Notifications), bar.hidden, start);
@@ -301,21 +296,21 @@ impl Scene {
         for (i, glyph) in ["\u{E718}", "\u{E71D}"].into_iter().enumerate() {
             let cell = Rect::new(r.x + 10.0, r.y + 14.0 + 48.0 * i as f32, 44.0, 44.0);
             self.fill(cell, 8.0, if i == 0 { kit::CURRENT } else { [0.0; 4] });
-            self.label(glyph, &self.glyph, cell, kit::TEXT);
+            self.label(glyph, Font::Glyph, cell, kit::TEXT);
         }
         for (i, glyph) in ["\u{E7E8}", "\u{E77B}", "\u{E713}", "\u{E8B7}"].into_iter().enumerate() {
-            self.label(glyph, &self.glyph, Rect::new(r.x + 10.0, r.bottom() - 58.0 - 48.0 * i as f32, 44.0, 44.0), kit::TEXT_SECOND);
+            self.label(glyph, Font::Glyph, Rect::new(r.x + 10.0, r.bottom() - 58.0 - 48.0 * i as f32, 44.0, 44.0), kit::TEXT_SECOND);
         }
         self.fill(Rect::new(r.x + 64.0, r.y + 8.0, W - 72.0, H - 16.0), kit::PANE_RADIUS, kit::PANE);
-        self.label("\u{E721}", &self.glyph, Rect::new(r.x + 90.0, r.y + 26.0, 20.0, 20.0), kit::TEXT_SECOND);
-        self.label(tr(m.fr, "Search", "Rechercher"), &self.body, Rect::new(r.x + 122.0, r.y + 12.0, 300.0, 48.0), kit::TEXT_FAINT);
+        self.label("\u{E721}", Font::Glyph, Rect::new(r.x + 90.0, r.y + 26.0, 20.0, 20.0), kit::TEXT_SECOND);
+        self.label(tr(m.fr, "Search", "Rechercher"), Font::Body, Rect::new(r.x + 122.0, r.y + 12.0, 300.0, 48.0), kit::TEXT_FAINT);
         for i in 0..15 {
             let (col, line) = ((i % 5) as f32, (i / 5) as f32);
             let card = Rect::new(r.x + 82.0 + 124.0 * col, r.y + 68.0 + 120.0 * line, 116.0, 112.0);
             if i == 0 {
                 self.fill(card, kit::CARD_RADIUS, kit::highlight(m.accent));
             }
-            if i < self.icons.len() || self.icons.is_empty() {
+            if i < self.icons() || self.icons() == 0 {
                 self.app_icon(i, Rect::new(card.x + 34.0, card.y + 19.0, 48.0, 48.0));
                 self.fill(Rect::new(card.x + 32.0, card.y + 84.0, 52.0, 6.0), 3.0, white(0.5));
             }
@@ -341,9 +336,9 @@ impl Scene {
             let r = Rect::new(x, at.bottom() - BAR_H * (1.0 - hidden) - 14.0 - (H + 8.0) * (i + 1) as f32 + 8.0, W, H);
             self.floating(r, coat, world);
             self.app_icon(i + 3, Rect::new(r.x + 16.0, r.y + 14.0, 16.0, 16.0));
-            self.label(app, &self.small, Rect::new(r.x + 40.0, r.y + 12.0, 200.0, 20.0), coat.ink(kit::TEXT_SECOND));
-            self.label(title, &self.strong, Rect::new(r.x + 16.0, r.y + 44.0, W - 32.0, 20.0), coat.ink(kit::TEXT));
-            self.label(body, &self.body, Rect::new(r.x + 16.0, r.y + 66.0, W - 32.0, 20.0), coat.ink(kit::TEXT_SECOND));
+            self.label(app, Font::Small, Rect::new(r.x + 40.0, r.y + 12.0, 200.0, 20.0), coat.ink(kit::TEXT_SECOND));
+            self.label(title, Font::Strong, Rect::new(r.x + 16.0, r.y + 44.0, W - 32.0, 20.0), coat.ink(kit::TEXT));
+            self.label(body, Font::Body, Rect::new(r.x + 16.0, r.y + 66.0, W - 32.0, 20.0), coat.ink(kit::TEXT_SECOND));
         }
     }
 
@@ -370,9 +365,9 @@ impl Scene {
             if i == 0 {
                 self.fill(row.inset(1.0), 4.0, white(0.09));
             }
-            self.label(glyph, &self.glyph, Rect::new(row.x + 10.0, row.y + 8.0, 20.0, 20.0), kit::TEXT_SECOND);
-            self.label(text, &self.body, Rect::new(row.x + 42.0, row.y, row.w - 60.0, row.h), kit::TEXT);
-            self.label(key, &self.trailing, Rect::new(row.right() - 130.0, row.y, 120.0, row.h), kit::TEXT_FAINT);
+            self.label(glyph, Font::Glyph, Rect::new(row.x + 10.0, row.y + 8.0, 20.0, 20.0), kit::TEXT_SECOND);
+            self.label(text, Font::Body, Rect::new(row.x + 42.0, row.y, row.w - 60.0, row.h), kit::TEXT);
+            self.label(key, Font::Trailing, Rect::new(row.right() - 130.0, row.y, 120.0, row.h), kit::TEXT_FAINT);
         }
     }
 
@@ -385,19 +380,19 @@ impl Scene {
             self.coat(r, 0.0, coat, world);
             self.fill(Rect::new(r.x, r.y + BARS, w, h - BARS), 0.0, [0.1, 0.1, 0.1, 1.0]);
         });
-        self.edge(r, 8.0, 1.0, white(0.16));
+        self.line(r, 8.0, 1.0, white(0.16));
         self.fill(Rect::new(r.x + 8.0, r.y + 8.0, 240.0, 34.0), 8.0, white(0.09));
         self.folder(Rect::new(r.x + 20.0, r.y + 17.0, 18.0, 15.0));
-        self.label("Documents", &self.body, Rect::new(r.x + 46.0, r.y + 8.0, 160.0, 34.0), kit::TEXT);
+        self.label("Documents", Font::Body, Rect::new(r.x + 46.0, r.y + 8.0, 160.0, 34.0), kit::TEXT);
         for (i, glyph) in ["\u{E8BB}", "\u{E922}", "\u{E921}"].into_iter().enumerate() {
-            self.label(glyph, &self.glyph, Rect::new(r.right() - 40.0 - 44.0 * i as f32, r.y + 12.0, 24.0, 24.0), kit::TEXT_SECOND);
+            self.label(glyph, Font::Glyph, Rect::new(r.right() - 40.0 - 44.0 * i as f32, r.y + 12.0, 24.0, 24.0), kit::TEXT_SECOND);
         }
         for (i, glyph) in ["\u{E72B}", "\u{E72A}", "\u{E74A}"].into_iter().enumerate() {
-            self.label(glyph, &self.glyph, Rect::new(r.x + 14.0 + 40.0 * i as f32, r.y + 53.0, 24.0, 24.0), kit::TEXT_SECOND);
+            self.label(glyph, Font::Glyph, Rect::new(r.x + 14.0 + 40.0 * i as f32, r.y + 53.0, 24.0, 24.0), kit::TEXT_SECOND);
         }
         self.fill(Rect::new(r.x + 144.0, r.y + 50.0, w - 144.0 - 262.0, 30.0), 5.0, white(0.07));
         self.fill(Rect::new(r.right() - 250.0, r.y + 50.0, 238.0, 30.0), 5.0, white(0.07));
-        self.label("Documents", &self.body, Rect::new(r.x + 160.0, r.y + 50.0, 200.0, 30.0), kit::TEXT);
+        self.label("Documents", Font::Body, Rect::new(r.x + 160.0, r.y + 50.0, 200.0, 30.0), kit::TEXT);
         let (top, end) = (r.y + BARS + 14.0, r.bottom() - 10.0);
         for i in 0..((end - top) / 34.0) as usize {
             let y = top + 34.0 * i as f32;
@@ -435,13 +430,13 @@ impl Scene {
             self.fill(Rect::new(card.x + 38.0, card.y + 14.0, [96.0, 130.0, 72.0, 110.0, 88.0][i], 6.0), 3.0, white(0.6));
             self.page_of(i, Rect::new(card.x + 8.0, card.y + 34.0, CARD.0 - 16.0, CARD.1 - 42.0));
             if i == 1 {
-                self.edge(card.inset(-4.0), 9.0, 3.0, light(m.accent));
+                self.line(card.inset(-4.0), 9.0, 3.0, light(m.accent));
             }
         }
     }
 
     /// The window of app `i` on a display.
-    fn window(&self, world: Rect, i: usize, opacity: f32) {
+    fn app_window(&self, world: Rect, i: usize, opacity: f32) {
         let area = Rect { h: world.h - BAR_H, ..world };
         let r = Rect::new(area.w * 0.18, area.h * 0.16, area.w * 0.64, area.h * 0.66);
         self.within(r.inset(-1.0), 9.0, opacity, || {
@@ -449,7 +444,7 @@ impl Scene {
             self.app_icon(i, Rect::new(r.x + 14.0, r.y + 10.0, 18.0, 18.0));
             self.fill(Rect::new(r.x + 42.0, r.y + 16.0, 90.0, 6.0), 3.0, white(0.5));
             self.page_of(i, Rect::new(r.x + 8.0, r.y + 38.0, r.w - 16.0, r.h - 46.0));
-            self.edge(r, 8.0, 1.0, white(0.2));
+            self.line(r, 8.0, 1.0, white(0.2));
         });
     }
 
@@ -476,9 +471,7 @@ impl Scene {
             }
             2 => {
                 self.fill(r, 5.0, BLANK);
-                if let Some(wall) = &self.wall {
-                    self.wallpaper(&wall.sharp, r, 5.0, r, 1.0);
-                }
+                self.wall(Wall::Sharp, r, 5.0, r, 1.0);
             }
             _ => {
                 self.fill(r, 5.0, [0.12, 0.13, 0.14, 1.0]);

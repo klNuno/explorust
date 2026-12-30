@@ -61,7 +61,7 @@ pub fn desktop() -> Option<Picture> {
                     bgra.extend_from_slice(&row[left..left + line]);
                 }
                 // Nothing but black: the app's window could not be copied.
-                if bgra.chunks_exact(4).any(|px| px[..3] != [0; 3]) {
+                if bgra.as_chunks::<4>().0.iter().any(|px| px[..3] != [0; 3]) {
                     picture = Some(Picture { width: width as u32, height: height as u32, bgra });
                 }
             }

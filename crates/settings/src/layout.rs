@@ -1,8 +1,6 @@
-//! The geometry of the window in DIPs: the pages down the left on the window's own ground, the
-//! miniature desktop, and under it the pane with the page's settings. Pure, so that every page is
+//! The geometry of the window in DIPs: its own buttons along the top, the pages down the left on the
+//! window's own ground, the miniature desktop, and under it the pane with the page's settings. Pure, so that every page is
 //! checked in both languages at every size without a window.
-
-use render::kit::INSET;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Rect {
@@ -39,6 +37,11 @@ pub const MIN_H: f32 = 480.0;
 pub const START_W: f32 = 1020.0;
 pub const START_H: f32 = 790.0;
 
+/// The strip that moves the window, with its buttons at the right end.
+pub const TITLE_H: f32 = 40.0;
+/// Between the blocks, and around them.
+pub const GAP: f32 = 12.0;
+
 const NAV_ITEM: f32 = 40.0;
 const NAV_STEP: f32 = 44.0;
 
@@ -53,17 +56,74 @@ pub struct Frame {
 /// The blocks of a client area `w` by `h` DIPs. The pane takes the `content` its page is tall, and
 /// the miniature the rest: a page with little to set shows more of the desktop.
 pub fn frame(w: f32, h: f32, content: f32) -> Frame {
-    let nav_w = if w < 900.0 { 204.0 } else { 232.0 };
-    let x = INSET + nav_w + INSET;
-    let column = (w - x - INSET).max(1.0);
-    let least = (h * 0.34).clamp(120.0, 250.0);
-    let stage = Rect::new(x, 0.0, column, (h - 2.0 * INSET - content).clamp(least, least.max(column * 0.66)));
-    let top = stage.bottom() + INSET;
-    Frame {
-        nav: Rect::new(INSET, 0.0, nav_w, (h - INSET).max(1.0)),
+    let nav_w = if w < 900.0 { 200.0 } else { 228.0 };
+    let x = GAP + nav_w + GAP;
+    let column = (w - x - GAP).max(1.0);
+    let (stage, pane) = stacked(Rect::new(x, TITLE_H, column, h - TITLE_H - GAP), content);
+    Frame { nav: Rect::new(GAP, TITLE_H, nav_w, (h - TITLE_H - GAP).max(1.0)), stage, pane }
+}
+
+/// A picture over a pane that wants to be `content` tall, in `area`.
+fn stacked(area: Rect, content: f32) -> (Rect, Rect) {
+    let least = (area.h * 0.34).clamp(120.0, 250.0);
+    let stage = Rect { h: (area.h - GAP - content).clamp(least, least.max(area.w * 0.66)), ..area };
+    let top = stage.bottom() + GAP;
+    (stage, Rect::new(area.x, top, area.w, (area.bottom() - top).max(1.0)))
+}
+
+/// The window's buttons (minimize, maximize, close): what they take of the corner. The plate of
+/// one lies inside.
+pub fn chrome(w: f32) -> [Rect; 3] {
+    const W: f32 = 46.0;
+    [3.0, 2.0, 1.0].map(|n| Rect::new(w - n * W, 0.0, W, TITLE_H))
+}
+
+/// A step of the welcome: a picture, and under it a pane with a few words and its buttons, which
+/// stay where they are from one step to the next.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Welcome {
+    pub stage: Rect,
+    pub card: Rect,
+    pub title: Rect,
+    pub lines: [Rect; 2],
+    pub tiles: Rect,
+    /// The dots, the buttons: from the right, `BUTTON_H` tall.
+    pub foot: Rect,
+}
+
+pub const WELCOME_H: f32 = 178.0;
+pub const WELCOME_TILES: f32 = TILE_PAD + SAMPLE_H + TILE_NAME + 10.0;
+
+/// `card`: how tall the step's pane is.
+pub fn welcome(w: f32, h: f32, card: f32) -> Welcome {
+    let column = (w - 2.0 * GAP).min(900.0);
+    let area = Rect::new((w - column) / 2.0, TITLE_H, column, h - TITLE_H - GAP);
+    let stage = Rect { h: (area.h - GAP - card).max(1.0), ..area };
+    let card = Rect::new(area.x, stage.bottom() + GAP, area.w, card);
+    let (x, room) = (card.x + 24.0, card.w - 48.0);
+    let line = |y: f32, h: f32| Rect::new(x, card.y + y, room, h);
+    Welcome {
         stage,
-        pane: Rect::new(x, top, column, (h - INSET - top).max(1.0)),
+        card,
+        title: line(18.0, 32.0),
+        lines: [line(54.0, 22.0), line(76.0, 22.0)],
+        tiles: Rect::new(card.x + 18.0, card.y + 108.0, card.w - 36.0, WELCOME_TILES),
+        foot: Rect::new(x, card.bottom() - 20.0 - BUTTON_H, room, BUTTON_H),
     }
+}
+
+/// The four keys of the way out in `area`, as wide as on a keyboard.
+pub fn keys(area: Rect) -> [Rect; 4] {
+    const WIDTHS: [f32; 4] = [1.3, 1.15, 1.7, 1.15];
+    const SPACE: f32 = 0.14;
+    let all = WIDTHS.iter().sum::<f32>() + 3.0 * SPACE;
+    let unit = ((area.w - 48.0) / all).min(area.h * 0.62).min(120.0);
+    let mut x = area.x + (area.w - all * unit) / 2.0;
+    WIDTHS.map(|w| {
+        let key = Rect::new(x, area.y + (area.h - unit) / 2.0, w * unit, unit);
+        x += (w + SPACE) * unit;
+        key
+    })
 }
 
 /// The box of page `i` of `n`; the last one (explorust itself) sits at the bottom.
@@ -76,6 +136,8 @@ pub fn nav_item(nav: Rect, i: usize, n: usize) -> Rect {
 pub const ROW_X: f32 = 8.0;
 pub const ROW_PAD: f32 = 14.0;
 pub const HEADER_H: f32 = 60.0;
+/// The header of explorust's own page: its version, what is known of a newer one, and a bar.
+pub const VERSION_H: f32 = 84.0;
 const ROW_H: f32 = 44.0;
 const ROW_GAP: f32 = 2.0;
 /// The second line of a row (a hint, or segments too wide to sit beside the label).
@@ -104,6 +166,8 @@ pub const TINT_H: f32 = 44.0;
 pub struct Content {
     /// The five materials, then the tint slider: how much of its room it has, 0 to 1.
     pub material: Option<f32>,
+    /// explorust's own page, with the taller header.
+    pub version: bool,
     pub rows: Vec<Want>,
 }
 
@@ -147,13 +211,13 @@ pub struct Page {
 /// Lays `content` out in a pane `w` DIPs wide.
 pub fn page(w: f32, content: &Content) -> Page {
     let inner = w - 2.0 * ROW_X;
-    let mut out = Page { header: Rect::new(ROW_X + ROW_PAD, 0.0, inner - 2.0 * ROW_PAD, HEADER_H), ..Default::default() };
-    let mut y = HEADER_H;
+    let header = if content.version { VERSION_H } else { HEADER_H };
+    let mut out = Page { header: Rect::new(ROW_X + ROW_PAD, 0.0, inner - 2.0 * ROW_PAD, header), ..Default::default() };
+    let mut y = header;
     if let Some(tint) = content.material {
-        let tile = (inner - (TILES - 1) as f32 * TILE_GAP) / TILES as f32;
-        let h = TILE_PAD + SAMPLE_H + TILE_NAME;
-        out.tiles = (0..TILES).map(|i| Rect::new(ROW_X + i as f32 * (tile + TILE_GAP), y, tile, h)).collect();
-        y += h + 4.0;
+        // The samples stand under the title, the light around the chosen one a little outside.
+        out.tiles = tiles(ROW_X + ROW_PAD - TILE_PAD, y, inner - 2.0 * (ROW_PAD - TILE_PAD));
+        y += out.tiles[0].h + 4.0;
         out.tint = Rect::new(ROW_X, y, inner, TINT_H);
         y += TINT_H * tint + GROUP_GAP;
     }
@@ -164,6 +228,12 @@ pub fn page(w: f32, content: &Content) -> Page {
     }
     out.height = y + 8.0;
     out
+}
+
+/// The five materials in a line `w` DIPs wide.
+pub fn tiles(x: f32, y: f32, w: f32) -> Vec<Rect> {
+    let tile = (w - (TILES - 1) as f32 * TILE_GAP) / TILES as f32;
+    (0..TILES).map(|i| Rect::new(x + i as f32 * (tile + TILE_GAP), y, tile, TILE_PAD + SAMPLE_H + TILE_NAME)).collect()
 }
 
 fn row(at: Rect, want: &Want) -> Row {
@@ -247,16 +317,17 @@ mod tests {
                 },
             })
             .collect();
-        Content { material: Some(1.0), rows }
+        Content { material: Some(1.0), version: false, rows }
     }
 
     #[test]
     fn the_blocks_share_the_window_without_touching() {
-        for (w, h) in [(MIN_W - 16.0, MIN_H - 32.0), (START_W, START_H - 32.0), (2560.0, 1400.0)] {
+        for (w, h) in [(MIN_W - 16.0, MIN_H - 8.0), (START_W, START_H), (2560.0, 1400.0)] {
             let f = frame(w, h, 900.0);
-            assert_eq!(f.nav.right() + INSET, f.stage.x);
-            assert_eq!(f.stage.bottom() + INSET, f.pane.y);
-            assert_eq!((f.pane.right(), f.pane.bottom()), (w - INSET, h - INSET));
+            assert_eq!(f.nav.right() + GAP, f.stage.x);
+            assert_eq!(f.stage.bottom() + GAP, f.pane.y);
+            assert_eq!((f.pane.right(), f.pane.bottom()), (w - GAP, h - GAP));
+            assert!(chrome(w).iter().all(|b| b.bottom() <= f.stage.y && b.right() <= w), "{w}x{h}: the buttons are over the miniature");
             assert!(f.pane.h >= 240.0, "{w}x{h}: the pane keeps {} DIPs", f.pane.h);
             let last = nav_item(f.nav, 5, 7);
             assert!(last.bottom() < nav_item(f.nav, 6, 7).y, "{w}x{h}: the pages run into explorust's");
@@ -265,13 +336,13 @@ mod tests {
 
     #[test]
     fn a_short_page_leaves_its_room_to_the_miniature() {
-        let (long, short) = (frame(START_W, START_H - 32.0, 900.0), frame(START_W, START_H - 32.0, 240.0));
+        let (long, short) = (frame(START_W, START_H, 900.0), frame(START_W, START_H, 240.0));
         assert_eq!(short.pane.h, 240.0);
         assert!(short.stage.h > 1.8 * long.stage.h);
         assert_eq!((short.stage.x, short.stage.w, short.pane.w), (long.stage.x, long.stage.w, long.pane.w));
         // It keeps the shape of a display in a tall window.
         let tall = frame(900.0, 2000.0, 240.0);
-        assert!(tall.stage.h <= tall.stage.w * 0.67 && tall.pane.bottom() == 2000.0 - INSET);
+        assert!(tall.stage.h <= tall.stage.w * 0.67 && tall.pane.bottom() == 2000.0 - GAP);
     }
 
     #[test]
@@ -314,10 +385,24 @@ mod tests {
 
     #[test]
     fn a_hint_sits_under_its_label_beside_the_button() {
-        let row = page(500.0, &Content { material: None, rows: vec![Want { label: 200.0, hint: true, control: Control::Button(70.0) }] }).rows.remove(0);
+        let row = page(500.0, &Content { rows: vec![Want { label: 200.0, hint: true, control: Control::Button(70.0) }], ..Default::default() }).rows.remove(0);
         assert!(row.hint.y >= row.label.bottom() && row.hint.bottom() < row.rect.bottom());
         assert!(row.hint.right() < row.control.x);
         assert_eq!(row.rect.y, HEADER_H);
+    }
+
+    #[test]
+    fn a_welcome_step_fits_the_smallest_window_and_keeps_its_buttons_in_place() {
+        for (w, h) in [(MIN_W - 16.0, MIN_H - 8.0), (START_W, START_H), (2560.0, 1400.0)] {
+            let [look, keys_step] = [WELCOME_H + WELCOME_TILES, WELCOME_H].map(|card| welcome(w, h, card));
+            assert_eq!(look.foot, keys_step.foot, "{w}x{h}");
+            assert!(look.stage.h >= 110.0, "{w}x{h}: {} DIPs of desktop", look.stage.h);
+            assert!(look.tiles.y >= look.lines[1].bottom() && look.tiles.bottom() <= look.foot.y, "{w}x{h}");
+            assert!(keys_step.lines[1].bottom() < keys_step.foot.y);
+            let keys = keys(keys_step.stage);
+            assert!(keys.iter().all(|k| k.x > keys_step.stage.x && k.right() < keys_step.stage.right() && k.h >= 60.0));
+            assert!(keys.windows(2).all(|k| k[0].right() < k[1].x));
+        }
     }
 
     #[test]

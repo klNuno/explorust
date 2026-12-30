@@ -2,10 +2,10 @@
 //! the miniature sliding away, a page's scroll. Each follows its target with the springs of
 //! explorust's other surfaces.
 
+use crate::view::Action;
 use render::motion::{SETTLE, Spring};
-use std::collections::HashMap;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Key {
     /// The switch of an option row.
     Switch(u8),
@@ -30,9 +30,25 @@ pub enum Key {
     Surface,
     JumpList,
     Wallpaper,
+    /// The close-up on explorust's icon.
+    Near,
+    /// The light under a control, which stays a moment after the pointer.
+    Lit(Action),
+    /// The page shown and the material chosen, sliding from one to the other.
+    Page,
+    Tile,
+    /// A dot of the welcome.
+    Dot(u8),
+    /// The update's bar.
+    Progress,
+    /// A key of the way out, held.
+    Held(u8),
+    /// The four of them were heard.
+    Heard,
 }
 
 struct Value {
+    key: Key,
     spring: Spring,
     /// The last frame that asked for it.
     seen: u64,
@@ -41,7 +57,8 @@ struct Value {
 /// The values of one window.
 #[derive(Default)]
 pub struct Motion {
-    values: HashMap<Key, Value>,
+    /// A few dozen: looked through, not hashed.
+    values: Vec<Value>,
     frame: u64,
     dt: f32,
     still: bool,
@@ -62,19 +79,44 @@ impl Motion {
     /// previous frame starts at its target: a page that opens does not replay its switches.
     pub fn to(&mut self, key: Key, target: f32) -> f32 {
         let (frame, dt) = (self.frame, self.dt);
-        let v = self.values.entry(key).or_insert(Value { spring: Spring::at(target), seen: frame });
-        if self.still || v.seen + 1 < frame {
+        let still = self.still;
+        let v = self.value(key, target);
+        if still || v.seen + 1 < frame {
             v.spring.jump(target);
         }
         v.seen = frame;
         v.spring.to(target);
-        self.moving |= v.spring.tick(dt, SETTLE);
-        v.spring.value()
+        let moving = v.spring.tick(dt, SETTLE);
+        let at = v.spring.value();
+        self.moving |= moving;
+        at
+    }
+
+    /// Like [`Motion::to`], but there at once when it rises: what answers the pointer or a key does
+    /// not wait for a spring, only its end is smooth.
+    pub fn lit(&mut self, key: Key, on: bool) -> f32 {
+        if on {
+            self.set(key, 1.0);
+            return 1.0;
+        }
+        self.to(key, 0.0)
     }
 
     /// Puts `key` at `value`, from where the next frame moves it.
     pub fn set(&mut self, key: Key, value: f32) {
-        self.values.insert(key, Value { spring: Spring::at(value), seen: self.frame });
+        let frame = self.frame;
+        let v = self.value(key, value);
+        v.spring.jump(value);
+        v.seen = frame;
+    }
+
+    /// The value of `key`, at `start` when it is new.
+    fn value(&mut self, key: Key, start: f32) -> &mut Value {
+        let i = self.values.iter().position(|v| v.key == key).unwrap_or_else(|| {
+            self.values.push(Value { key, spring: Spring::at(start), seen: self.frame });
+            self.values.len() - 1
+        });
+        &mut self.values[i]
     }
 
     /// Whether another frame is needed.
@@ -134,6 +176,19 @@ mod tests {
         m.begin(FRAME, false);
         assert_eq!(m.to(Key::Surface, 1.0), 1.0);
         assert!(!m.moving());
+    }
+
+    #[test]
+    fn a_light_comes_on_in_the_first_frame_and_goes_out_slowly() {
+        let mut m = Motion::default();
+        m.begin(FRAME, true);
+        assert_eq!(m.lit(Key::Held(1), false), 0.0);
+        m.begin(FRAME, true);
+        assert_eq!(m.lit(Key::Held(1), true), 1.0);
+        assert!(!m.moving(), "nothing to draw again while it is held");
+        m.begin(FRAME, true);
+        assert!(m.lit(Key::Held(1), false) > 0.5 && m.moving());
+        assert!(settle(&mut m, Key::Held(1), 0.0) < 30);
     }
 
     #[test]

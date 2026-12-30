@@ -1919,6 +1919,7 @@ name = "settings"
 version = "0.2.3"
 dependencies = [
  "render",
+ "serde_json",
  "shelldata",
  "windows",
  "windows-core",

@@ -138,7 +138,7 @@ fn reduced(from: Source, width: u32) -> Result<Wallpaper> {
             pixels.Initialize(&scaler, &GUID_WICPixelFormat32bppBGR, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
             let mut bgra = vec![0u8; width as usize * height as usize * 4];
             pixels.CopyPixels(std::ptr::null(), width * 4, &mut bgra)?;
-            bgra.chunks_exact_mut(4).for_each(|px| px[3] = 255);
+            bgra.as_chunks_mut::<4>().0.iter_mut().for_each(|px| px[3] = 255);
             Ok(Picture { width, height, bgra })
         };
         let sharp = copy(&source, (w, h), width)?;
