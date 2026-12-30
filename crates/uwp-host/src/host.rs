@@ -489,6 +489,8 @@ impl Drop for WaitingWindowGuard {
 thread_local! {
     static HOST_WAKE_HWND: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
     static HOST_WAKE_PENDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The UWP window that came to the foreground since the last pass.
+    static FRONT_WINDOW: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     static TRACKED_WINDOWS: std::cell::RefCell<std::collections::HashSet<usize>> =
         std::cell::RefCell::new(std::collections::HashSet::new());
 }
@@ -557,8 +559,9 @@ unsafe extern "system" fn on_host_win_event(
     _thread: u32,
     _time: u32,
 ) {
-    use windows::Win32::UI::WindowsAndMessaging::{EVENT_OBJECT_DESTROY, OBJID_WINDOW};
-    if id_object != OBJID_WINDOW.0 || id_child != 0 || hwnd.is_invalid() || HOST_WAKE_PENDING.get() {
+    use windows::Win32::UI::WindowsAndMessaging::{EVENT_OBJECT_DESTROY, EVENT_SYSTEM_FOREGROUND, OBJID_WINDOW};
+    let front = event == EVENT_SYSTEM_FOREGROUND;
+    if id_object != OBJID_WINDOW.0 || id_child != 0 || hwnd.is_invalid() || HOST_WAKE_PENDING.get() && !front {
         return;
     }
     let key = hwnd.0 as usize;
@@ -571,7 +574,12 @@ unsafe extern "system" fn on_host_win_event(
     if !relevant {
         return;
     }
-    ask_host_pass();
+    if front {
+        FRONT_WINDOW.set(Some(key));
+    }
+    if !HOST_WAKE_PENDING.get() {
+        ask_host_pass();
+    }
 }
 
 /// Wakes the host loop on this thread. The message is lost when the post fails or a nested message
@@ -972,7 +980,7 @@ fn run_host_with_parent(
                 shell_hook.tick();
                 crate::appframe_band::show_attached_frames();
                 if auto_present {
-                    let live = presenter.tick();
+                    let live = presenter.tick(FRONT_WINDOW.take());
                     TRACKED_WINDOWS.with(|tracked| *tracked.borrow_mut() = live);
                     if let Some(frameless) = frameless.as_mut() {
                         frameless.tick();

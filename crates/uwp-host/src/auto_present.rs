@@ -222,6 +222,8 @@ struct Pending {
     parked: Option<AppWindows>,
     /// Started ahead of time by Windows: nothing is shown before its first activation.
     waiting: bool,
+    /// The user opened it, or an earlier shell showed it: not asked again.
+    opened: bool,
 }
 
 impl Pending {
@@ -235,6 +237,7 @@ impl Pending {
             slow_reported: false,
             parked: None,
             waiting: false,
+            opened: false,
         }
     }
 
@@ -423,8 +426,14 @@ impl AutoPresent {
             .filter(|(_, frame)| !frame)
             .map(|(window, _)| *window)
             .collect();
-        let shown_before: HashSet<_> =
-            preexisting_cores.iter().filter(|core| cloaked(**core) == Ok(false)).copied().collect();
+        // Minimized or on another desktop it is cloaked, but still inside its frame, where only a
+        // shell that showed it put it.
+        let framed = |core: &Window| unsafe { GetParent(HWND(core.hwnd as *mut c_void)) }.is_ok();
+        let shown_before: HashSet<_> = preexisting_cores
+            .iter()
+            .filter(|core| cloaked(**core) == Ok(false) || framed(core))
+            .copied()
+            .collect();
         hlog!("phase=auto-present cores-before={} shown-before={shown_before:x?}", preexisting_cores.len());
         Self {
             preexisting_cores,
@@ -436,8 +445,9 @@ impl AutoPresent {
     }
 
     /// Scans live UWP frames and CoreWindows, reconciles pending presentations, and returns the
-    /// live HWND set so the host's WinEvent hook can watch for their destruction.
-    pub fn tick(&mut self) -> HashSet<usize> {
+    /// live HWND set so the host's WinEvent hook can watch for their destruction. `front`: the UWP
+    /// window that came to the foreground since the last pass.
+    pub fn tick(&mut self, front: Option<usize>) -> HashSet<usize> {
         let now = Instant::now();
         let all = windows();
         let live: HashSet<_> = all.iter().map(|(w, _)| *w).collect();
@@ -478,7 +488,7 @@ impl AutoPresent {
                 self.unlabelled.entry(*w).or_insert(now);
             }
         }
-        self.reconcile(now, &frames, &cores, &mut NativePresentation);
+        self.reconcile(now, front, &frames, &cores, &mut NativePresentation);
         all.into_iter().map(|(w, _)| w.hwnd).collect()
     }
 
@@ -513,6 +523,7 @@ impl AutoPresent {
     fn reconcile(
         &mut self,
         now: Instant,
+        front: Option<usize>,
         frames: &[(Window, String)],
         cores: &[CoreWindow],
         platform: &mut impl Presentation,
@@ -544,12 +555,22 @@ impl AutoPresent {
                 }
                 *pending = Pending::new(now);
             }
+            if pending
+                .core
+                .is_some_and(|core| !cores.iter().any(|candidate| candidate.window == core))
+            {
+                *pending = Pending::new(now);
+            }
+            let own = || cores.iter().filter(|core| core.app_id == *app_id).map(|core| core.window);
+            if pending.waiting && front.is_some_and(|w| w == frame.hwnd || own().any(|core| core.hwnd == w)) {
+                // It came to the user: its activation may be written a moment later.
+                *pending = Pending { waiting: true, ..Pending::new(now) };
+            }
             // Asked at every pass while it waits: the activation is what the user waits for.
             let due = now >= pending.next_attempt;
-            if (due || pending.waiting) && pending.core.is_none() {
-                let shown = cores.iter().any(|core| core.app_id == *app_id && self.shown_before.contains(&core.window));
-                let waiting = !shown && platform.activated(app_id) == Some(false);
-                if waiting {
+            if !pending.opened && (due || pending.waiting) {
+                let answer = if own().any(|core| self.shown_before.contains(&core)) { Some(true) } else { platform.activated(app_id) };
+                if answer == Some(false) {
                     if now.duration_since(pending.started) >= Duration::from_secs(15) && !pending.slow_reported {
                         hlog!("phase=auto-present app={app_id:?} frame={:#x} result=hidden until its first activation", frame.hwnd);
                         pending.slow_reported = true;
@@ -563,15 +584,10 @@ impl AutoPresent {
                 if pending.waiting {
                     *pending = Pending::new(now);
                 }
+                pending.opened = answer == Some(true);
             }
             if now < pending.next_attempt {
                 continue;
-            }
-            if pending
-                .core
-                .is_some_and(|core| !cores.iter().any(|candidate| candidate.window == core))
-            {
-                *pending = Pending::new(now);
             }
             let result = (|| {
                 let wrapper = platform.wrapper(*frame)?;
@@ -991,7 +1007,7 @@ mod recovery_tests {
         cores: &[CoreWindow],
         platform: &mut FakePresentation,
     ) {
-        host.reconcile(now, &[(window(1), "app".into())], cores, platform);
+        host.reconcile(now, None, &[(window(1), "app".into())], cores, platform);
     }
 
     #[test]
@@ -1034,6 +1050,39 @@ mod recovery_tests {
         // The user opens it: the pass its window event brings shows it, whatever the last one planned.
         platform.activated = Some(true);
         tick(&mut host, now + Duration::from_millis(60_010), &[core(2, None)], &mut platform);
+        assert_eq!(platform.attempts, vec![window(2)]);
+    }
+
+    #[test]
+    fn an_unanswered_question_is_asked_again() {
+        let now = Instant::now();
+        let mut host = host();
+        let mut platform = platform();
+        platform.activated = None;
+        tick(&mut host, now, &[core(2, None)], &mut platform);
+        assert_eq!(platform.attempts.len(), 1, "no answer: shown, as a build without the timestamp needs");
+        platform.activated = Some(false);
+        for millis in [300, 600, 5_000] {
+            tick(&mut host, now + Duration::from_millis(millis), &[core(2, None)], &mut platform);
+        }
+        assert_eq!(platform.attempts.len(), 1, "it is prelaunched after all");
+    }
+
+    #[test]
+    fn a_late_activation_after_coming_forward_still_shows() {
+        let now = Instant::now();
+        let mut host = host();
+        let mut platform = platform();
+        platform.activated = Some(false);
+        for millis in [0, 5_000, 16_000] {
+            tick(&mut host, now + Duration::from_millis(millis), &[core(2, None)], &mut platform);
+        }
+        let front = now + Duration::from_secs(60);
+        host.reconcile(front, Some(window(1).hwnd), &[(window(1), "app".into())], &[core(2, None)], &mut platform);
+        assert!(platform.attempts.is_empty());
+        assert_eq!(host.next_tick_ms(front), Some(250), "looks again without another event");
+        platform.activated = Some(true);
+        tick(&mut host, front + Duration::from_millis(250), &[core(2, None)], &mut platform);
         assert_eq!(platform.attempts, vec![window(2)]);
     }
 
@@ -1261,7 +1310,7 @@ mod recovery_tests {
         platform: &mut FakePresentation,
     ) {
         for quarter in seconds.start() * 4..=seconds.end() * 4 {
-            host.reconcile(start + Duration::from_millis(quarter * 250), frames, cores, platform);
+            host.reconcile(start + Duration::from_millis(quarter * 250), None, frames, cores, platform);
         }
     }
 
@@ -1347,7 +1396,7 @@ mod recovery_tests {
 
         let (frames, cores) = text_input();
         let mut platform = platform();
-        host.reconcile(now, &frames, &cores, &mut platform);
+        host.reconcile(now, None, &frames, &cores, &mut platform);
         assert_eq!(host.next_tick_ms(now), Some(250));
 
         run(&mut host, now, 1..=20, &frames, &cores, &mut platform);
