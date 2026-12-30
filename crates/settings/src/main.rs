@@ -3,9 +3,9 @@
 #[cfg(windows)]
 mod live;
 #[cfg(windows)]
-mod pictures;
+mod paint;
 #[cfg(windows)]
-mod view;
+mod pictures;
 #[cfg(windows)]
 mod win;
 
