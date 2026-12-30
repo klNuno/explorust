@@ -101,9 +101,6 @@ pub fn register(guard: &Path) -> Result<String, String> {
     if let Err(e) = reg::set_app_list_host() {
         errors.push(format!("app list role: {e}"));
     }
-    if let Err(e) = reg::set_ends_welcome(&crate::manage::shell_value(guard)) {
-        errors.push(format!("Welcome screen: {e}"));
-    }
     if let Err(e) = std::fs::create_dir_all(&folder) {
         errors.push(format!("create {}: {e}", folder.display()));
     }

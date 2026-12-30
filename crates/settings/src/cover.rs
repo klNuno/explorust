@@ -16,11 +16,12 @@ pub const ON_PAGE: f32 = 0.45;
 pub fn covered(page: Page, yielded: u32) -> bool {
     let place = match page {
         Page::Surface(Part::Taskbar) => BAR_ASIDE,
-        Page::Surface(Part::Start) => WIN_TAP,
+        // Without its bar our Start button is still there.
+        Page::Surface(Part::Start) => BAR_ASIDE | WIN_TAP,
         Page::Surface(Part::Switcher) => ALT_TAB,
         _ => return false,
     };
-    yielded & place != 0
+    yielded & place == place
 }
 
 /// Whether a control of a covered page changes something while Smooth runs: Start's look is also
@@ -55,7 +56,8 @@ mod tests {
     fn each_page_follows_what_takes_its_place_and_the_others_never_fade() {
         assert_eq!(covered_pages(0), []);
         assert_eq!(covered_pages(BAR_ASIDE), [Page::Surface(Part::Taskbar)]);
-        assert_eq!(covered_pages(WIN_TAP), [Page::Surface(Part::Start)]);
+        assert_eq!(covered_pages(WIN_TAP), []);
+        assert_eq!(covered_pages(BAR_ASIDE | WIN_TAP), [Page::Surface(Part::Taskbar), Page::Surface(Part::Start)]);
         assert_eq!(covered_pages(ALT_TAB), [Page::Surface(Part::Switcher)]);
         // A game takes and gives back these: no page changes for it.
         assert_eq!(covered_pages(WIN_CHORDS | NOTIFICATIONS | CLIPBOARD), []);

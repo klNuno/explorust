@@ -6,11 +6,11 @@
 //! browser (`SID_STopLevelBrowser` gives an `IShellBrowser` whose active view selects items).
 
 use crate::automation::{self, Member};
-use crate::listing::{Queue, Update, Updates};
+use crate::listing::{Update, Updates};
 use crate::win::shell::Pidl;
 use crate::win::{frame, log};
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -35,24 +35,30 @@ const READYSTATE_COMPLETE: i32 = 4;
 pub const CLASS: ShellWindowTypeConstants = SWC_BROWSER;
 
 thread_local! {
-    /// The connection of the notifier thread.
-    static LIST: RefCell<Option<IShellWindows>> = const { RefCell::new(None) };
     /// What `announce` opened on this thread, until `register` or the end of the opening.
     static ANNOUNCED: Cell<Option<Listing>> = const { Cell::new(None) };
     static ASKED: RefCell<Vec<(GUID, GUID)>> = const { RefCell::new(Vec::new()) };
 }
 
+/// The last connection to the window list. Kept without a window too: a server which only lives for
+/// us would end with the last one, and start again for the next.
+static LIST: Mutex<Option<AgileReference<IShellWindows>>> = Mutex::new(None);
+
 /// The window list of the session: Explorer's, or shell32's local server without it.
 fn list() -> Option<IShellWindows> {
-    LIST.with(|list| list.borrow().clone()).or_else(connect)
+    let last = LIST.lock().unwrap().as_ref().and_then(|list| list.resolve().ok());
+    last.or_else(connect)
 }
 
 /// A new connection: the server of the last one may be gone. The last one goes after, so that a
 /// server which only lives for us does not end in between.
 fn connect() -> Option<IShellWindows> {
-    match unsafe { CoCreateInstance::<_, IShellWindows>(&ShellWindows, None, CLSCTX_LOCAL_SERVER) } {
-        Ok(list) => {
-            LIST.set(Some(list.clone()));
+    let made = unsafe { CoCreateInstance::<_, IShellWindows>(&ShellWindows, None, CLSCTX_LOCAL_SERVER) }
+        .and_then(|list| Ok((AgileReference::new(&list)?, list)));
+    match made {
+        Ok((shared, list)) => {
+            let last = LIST.lock().unwrap().replace(shared);
+            drop(last);
             Some(list)
         }
         Err(e) => {
@@ -66,9 +72,10 @@ pub fn location(p: &Pidl) -> Option<VARIANT> {
     unsafe { InitVariantFromBuffer(p.0.as_ptr() as *const c_void, p.0.len() as u32).ok() }
 }
 
-/// One window in the list, from its announcement to its end. Its thread only queues what the list
-/// must hear: the list answers from another process, which may first have to start, and a window
-/// that waits for it opens late.
+/// One window in the list, from its announcement to its end. The window only leaves in a mailbox
+/// what the list must hear: the list answers from another process, which may first have to start,
+/// and a window that waits for it opens late. Each window has its own mailbox and its own thread to
+/// empty it, because the list calls the window back: one that hangs holds up no other.
 #[derive(Clone, Copy)]
 pub struct Listing(u32);
 
@@ -92,9 +99,18 @@ impl Listing {
     }
 
     fn tell(self, update: Update<Place, Window>) {
-        let (queue, changed) = &**NOTIFIER.get_or_init(start_notifier);
-        queue.lock().unwrap().push(self.0, update);
-        changed.notify_one();
+        let mailbox = {
+            let mut listings = LISTINGS.lock().unwrap();
+            match update {
+                Update::Revoke => listings.remove(&self.0),
+                Update::Announce(_) | Update::Register(_) => Some(Arc::clone(listings.entry(self.0).or_insert_with(follow))),
+                Update::Navigate(_) | Update::Activated(_) => listings.get(&self.0).cloned(),
+            }
+        };
+        if let Some(mailbox) = mailbox {
+            mailbox.waiting.lock().unwrap().get_or_insert_default().merge(update);
+            mailbox.changed.notify_one();
+        }
     }
 }
 
@@ -156,17 +172,56 @@ struct Window {
     asked: Instant,
 }
 
-type Notifier = Arc<(Mutex<Queue<Place, Window>>, Condvar)>;
+#[derive(Default)]
+struct Mailbox {
+    waiting: Mutex<Option<Updates<Place, Window>>>,
+    changed: Condvar,
+}
 
-static NOTIFIER: OnceLock<Notifier> = OnceLock::new();
+/// The windows whose end was not told yet.
+static LISTINGS: Mutex<BTreeMap<u32, Arc<Mailbox>>> = Mutex::new(BTreeMap::new());
 
-fn start_notifier() -> Notifier {
-    let notifier = Notifier::default();
-    let worker = Arc::clone(&notifier);
-    if let Err(error) = std::thread::Builder::new().name("files-shellwindows".into()).spawn(move || run_notifier(&worker)) {
+/// Starts the thread that tells the list about one window, until its end.
+fn follow() -> Arc<Mailbox> {
+    let mailbox = Arc::<Mailbox>::default();
+    let mail = Arc::clone(&mailbox);
+    if let Err(error) = std::thread::Builder::new().name("files-shellwindows".into()).spawn(move || deliver(&mail)) {
         log::line(&format!("ShellWindows notifier thread failed: {error}"));
     }
-    notifier
+    mailbox
+}
+
+/// Puts the threads that have no COM apartment of their own in a shared one, for good: the
+/// connection to the list belongs to all of them.
+fn share_com() {
+    static SHARED: OnceLock<()> = OnceLock::new();
+    SHARED.get_or_init(|| {
+        // SAFETY: no pointer; the count stays up for the life of the process.
+        if let Err(error) = unsafe { CoIncrementMTAUsage() } {
+            log::line(&format!("ShellWindows notifier COM init failed: {error}"));
+        }
+    });
+}
+
+fn deliver(mailbox: &Mailbox) {
+    share_com();
+    let mut cookies = Cookies::default();
+    loop {
+        let updates = {
+            let mut waiting = mailbox.waiting.lock().unwrap();
+            loop {
+                match waiting.take() {
+                    Some(updates) => break updates,
+                    None => waiting = mailbox.changed.wait(waiting).unwrap(),
+                }
+            }
+        };
+        let over = updates.revoke;
+        notify(&mut cookies, updates);
+        if over {
+            return;
+        }
+    }
 }
 
 /// The cookies the list gave for a window.
@@ -174,27 +229,6 @@ fn start_notifier() -> Notifier {
 struct Cookies {
     pending: Option<i32>,
     listed: Option<i32>,
-}
-
-fn run_notifier((queue, changed): &(Mutex<Queue<Place, Window>>, Condvar)) {
-    if let Err(error) = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.ok() {
-        log::line(&format!("ShellWindows notifier COM init failed: {error}"));
-        return;
-    }
-    let mut known: HashMap<u32, Cookies> = HashMap::new();
-    loop {
-        let (window, updates) = {
-            let mut waiting = queue.lock().unwrap();
-            loop {
-                match waiting.pop() {
-                    Some(next) => break next,
-                    None => waiting = changed.wait(waiting).unwrap(),
-                }
-            }
-        };
-        notify(known.entry(window).or_default(), updates);
-        known.retain(|_, cookies| cookies.pending.is_some() || cookies.listed.is_some());
-    }
 }
 
 fn notify(cookies: &mut Cookies, updates: Updates<Place, Window>) {

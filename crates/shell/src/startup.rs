@@ -63,8 +63,8 @@ pub fn awaited() -> Awaited {
     if registry::claimed() {
         return awaited;
     }
-    for program in run_entries(safe_mode()).iter().map(Entry::program) {
-        if startup_rules::draws_the_desktop(&program) && Path::new(&program).is_file() {
+    for program in run_entries(safe_mode()).iter().filter_map(Entry::draws_the_desktop) {
+        if Path::new(&program).is_file() {
             let smooth = startup_rules::is_smooth(&program);
             awaited.smooth |= smooth;
             awaited.wallpaper |= !smooth;
@@ -75,7 +75,7 @@ pub fn awaited() -> Awaited {
 
 const LAUNCH_GRACE: Duration = Duration::from_secs(2);
 /// A little more than the shell gives the first ones to show.
-const WELCOME_LIMIT: Duration = Duration::from_secs(5);
+const WELCOME_LIMIT: Duration = Duration::from_secs(7);
 
 #[derive(Default)]
 struct Batch(Vec<JoinHandle<()>>);
@@ -126,7 +126,7 @@ fn launch_all() {
         }
     }
     let (first, others): (Vec<_>, Vec<_>) =
-        run_entries(safe_mode).into_iter().partition(|entry| startup_rules::draws_the_desktop(&entry.program()));
+        run_entries(safe_mode).into_iter().partition(|entry| entry.draws_the_desktop().is_some());
     for entry in first {
         entry.launch(&mut batch, profile.as_deref());
     }
@@ -197,9 +197,15 @@ fn entries(root: HKEY, subkey: &str, view: registry::View, once: bool, safe_mode
 }
 
 impl Entry {
-    /// The program its command names.
-    fn program(&self) -> String {
-        String::from_utf16_lossy(split_command(trim_spaces(&self.command)).0)
+    /// The program its command names, when it is one of those that draw the desktop. The text
+    /// decides first: finding the program in an unquoted command looks for files, and one on a
+    /// network that is away would hold the Welcome screen and all the other entries.
+    fn draws_the_desktop(&self) -> Option<String> {
+        if !startup_rules::names_a_desktop_program(&String::from_utf16_lossy(&self.command)) {
+            return None;
+        }
+        let program = String::from_utf16_lossy(split_command(trim_spaces(&self.command)).0);
+        startup_rules::draws_the_desktop(&program).then_some(program)
     }
 
     fn launch(self, batch: &mut Batch, profile: Option<&Path>) {

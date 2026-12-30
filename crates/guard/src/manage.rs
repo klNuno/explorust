@@ -116,7 +116,13 @@ fn machine_install(from: &Path, packaged: bool) -> Result<PathBuf, String> {
         let added = packaged && package::add(&install::dir())?;
         let enable = || {
             apps::register(guard).map_err(|e| format!("Apps entry: {e}"))?;
-            set_shell(guard, true)
+            set_shell(guard, true)?;
+            // Last: the version that stays after a failed install may not take the Welcome screen
+            // away, and Windows would keep it half a minute at each sign-in.
+            if let Err(e) = reg::set_ends_welcome(&shell_value(guard)) {
+                say(&format!("install: Windows will end the Welcome screen before the desktop is drawn ({e})"));
+            }
+            Ok(())
         };
         if let Err(error) = enable() {
             if added && let Err(cleanup) = package::remove_current() {

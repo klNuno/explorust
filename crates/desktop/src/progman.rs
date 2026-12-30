@@ -396,7 +396,10 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                 workerw::repaint_list();
                 // SAFETY: draws the view now, then marks this window: the shell waits for it at sign-in.
                 unsafe {
-                    let _ = RedrawWindow(defview(), None, None, RDW_UPDATENOW | RDW_ALLCHILDREN);
+                    // None would be the whole screen.
+                    if let Some(view) = defview() {
+                        let _ = RedrawWindow(Some(view), None, None, RDW_UPDATENOW | RDW_ALLCHILDREN);
+                    }
                     let _ = SetPropW(hwnd, &windows_core::HSTRING::from(bus::PAINTED_PROP), Some(HANDLE(1 as _)));
                 }
             }

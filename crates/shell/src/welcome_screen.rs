@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 /// Made by Windows for each session, set once.
 pub const EVENT: &str = "ShellDesktopSwitchEvent";
 /// How long the programs that draw the desktop (Smooth, a live wallpaper) can keep the Welcome
-/// screen once our own desktop is there.
-const LIMIT: Duration = Duration::from_secs(4);
+/// screen once our own desktop is there. A live wallpaper took 4.5 s to come on a fast PC.
+const LIMIT: Duration = Duration::from_secs(6);
 const LOOK: Duration = Duration::from_millis(30);
 
 /// What the startup apps still add to the desktop's look.

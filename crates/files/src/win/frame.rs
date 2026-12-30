@@ -40,8 +40,8 @@ use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::System::Com::IServiceProvider;
 use windows::Win32::UI::Shell::{
-    FOLDERVIEWMODE, FVM_AUTO, IInputObject, IShellView, SIGDN_DESKTOPABSOLUTEEDITING, SVGIO_ALLVIEW, SVGIO_SELECTION,
-    SVSI_DESELECTOTHERS, SVSI_ENSUREVISIBLE, SVSI_FOCUSED, SVSI_SELECT, SVUIA_ACTIVATE_FOCUS,
+    DefSubclassProc, FOLDERVIEWMODE, FVM_AUTO, IInputObject, IShellView, SIGDN_DESKTOPABSOLUTEEDITING, SVGIO_ALLVIEW, SVGIO_SELECTION,
+    SVSI_DESELECTOTHERS, SVSI_ENSUREVISIBLE, SVSI_FOCUSED, SVSI_SELECT, SVUIA_ACTIVATE_FOCUS, SetWindowSubclass,
 };
 use windows_core::Interface;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -585,6 +585,7 @@ pub fn warm(hwnd: HWND) {
             return;
         };
         cloak(stage, true);
+        let _ = SetWindowSubclass(stage, Some(pass_on), 0, hwnd.0 as usize);
         let _ = ShowWindow(stage, SW_SHOWNA);
         set_child(hwnd, true);
         let _ = SetParent(hwnd, Some(stage));
@@ -594,6 +595,18 @@ pub fn warm(hwnd: HWND) {
     };
     STAGE.set(Some((hwnd, stage)));
     repaint(hwnd);
+}
+
+/// The stage hears what Windows and Settings tell every top-level window. The frame is none while it
+/// is a child, and would open in the last language or with the last folder options.
+unsafe extern "system" fn pass_on(stage: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _: usize, frame: usize) -> LRESULT {
+    // SAFETY: a message for both windows of this thread, its text alive until this returns.
+    unsafe {
+        if matches!(msg, WM_SETTINGCHANGE | WM_THEMECHANGED | WM_SYSCOLORCHANGE) {
+            SendMessageW(HWND(frame as _), msg, Some(wp), Some(lp));
+        }
+        DefSubclassProc(stage, msg, wp, lp)
+    }
 }
 
 /// Hides a window after `warm`, as it was. The view keeps its items, their icons and their places.

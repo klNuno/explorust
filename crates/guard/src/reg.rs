@@ -3,7 +3,8 @@
 use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, HKEY_USERS, KEY_READ, REG_DWORD, REG_SZ, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
-    RegCloseKey, RegDeleteKeyValueW, RegDeleteKeyW, RegDeleteTreeW, RegEnumValueW, RegGetValueW, RegOpenKeyExW, RegSetKeyValueW,
+    RegCloseKey, RegDeleteKeyValueW, RegDeleteKeyW, RegDeleteTreeW, RegEnumValueW, RegGetValueW, RegOpenKeyExW, RegQueryInfoKeyW,
+    RegSetKeyValueW,
 };
 use windows::core::{HSTRING, PWSTR};
 
@@ -159,20 +160,40 @@ pub fn set_ends_welcome(shell: &str) -> Result<(), String> {
     set_dword(HKEY_LOCAL_MACHINE, &format!(r"{SHELL_PROGRAMS}\{shell}"), ENDS_WELCOME, 1)
 }
 
-/// Removes what `set_ends_welcome` wrote. A path is a chain of keys: those that hold something
-/// else stay.
+/// Removes what `set_ends_welcome` wrote.
 pub fn delete_ends_welcome(shell: &str) -> Result<bool, String> {
     let had = delete(HKEY_LOCAL_MACHINE, &format!(r"{SHELL_PROGRAMS}\{shell}"), ENDS_WELCOME)?;
-    let mut path = shell;
+    delete_empty(HKEY_LOCAL_MACHINE, SHELL_PROGRAMS, shell);
+    Ok(had)
+}
+
+/// Deletes the keys of `path` under `base`, from the last one up to the first that still holds a
+/// value or a key: a path of files written as a key makes one key for each of its folders, and
+/// other programs may have theirs along the way. `base` stays.
+fn delete_empty(root: HKEY, base: &str, mut path: &str) {
     while !path.is_empty() {
-        // SAFETY: deletes one key, and only when it has no key under it.
-        let rc = unsafe { RegDeleteKeyW(HKEY_LOCAL_MACHINE, &HSTRING::from(format!(r"{SHELL_PROGRAMS}\{path}"))) };
-        if rc.is_err() {
+        let key = HSTRING::from(format!(r"{base}\{path}"));
+        // SAFETY: deletes one key, seen empty just before.
+        if !is_empty(root, &key) || unsafe { RegDeleteKeyW(root, &key) }.is_err() {
             break;
         }
         path = path.rsplit_once('\\').map_or("", |(parent, _)| parent);
     }
-    Ok(had)
+}
+
+/// Whether the key is there and holds nothing.
+fn is_empty(root: HKEY, path: &HSTRING) -> bool {
+    let mut key = HKEY::default();
+    let (mut keys, mut values) = (0, 0);
+    // SAFETY: the key is opened for reading and closed; the counts are locals.
+    unsafe {
+        if RegOpenKeyExW(root, path, None, KEY_READ, &mut key).is_err() {
+            return false;
+        }
+        let read = RegQueryInfoKeyW(key, None, None, None, Some(&mut keys), None, None, Some(&mut values), None, None, None, None);
+        let _ = RegCloseKey(key);
+        read.is_ok() && keys == 0 && values == 0
+    }
 }
 
 /// Lets explorust.exe keep Windows' app list up to date when Explorer is not the shell (why:
@@ -256,4 +277,32 @@ pub fn profile_exists(sid: &str) -> bool {
         let _ = RegCloseKey(key);
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deleting_a_path_of_keys_leaves_what_others_wrote() {
+        let base = format!(r"{STATE}\Test-{}", std::process::id());
+        let shell = r#""C:\Program Files\explorust\explorust-guard.exe""#;
+        let key = |path: &str| format!(r"{base}\{path}");
+        set_dword(HKEY_CURRENT_USER, &key(shell), ENDS_WELCOME, 1).unwrap();
+        set_dword(HKEY_CURRENT_USER, &key(r#""C:\Program Files"#), "Other", 7).unwrap();
+
+        delete_empty(HKEY_CURRENT_USER, &base, shell);
+        assert_eq!(get_dword(HKEY_CURRENT_USER, &key(shell), ENDS_WELCOME), Some(1), "a key with a value stays");
+
+        delete(HKEY_CURRENT_USER, &key(shell), ENDS_WELCOME).unwrap();
+        delete_empty(HKEY_CURRENT_USER, &base, shell);
+        assert_eq!(get_dword(HKEY_CURRENT_USER, &key(r#""C:\Program Files"#), "Other"), Some(7));
+        assert!(!is_empty(HKEY_CURRENT_USER, &HSTRING::from(key(r#""C:\Program Files\explorust"#))), "it is gone");
+
+        delete(HKEY_CURRENT_USER, &key(r#""C:\Program Files"#), "Other").unwrap();
+        delete_empty(HKEY_CURRENT_USER, &base, r#""C:\Program Files"#);
+        assert!(is_empty(HKEY_CURRENT_USER, &HSTRING::from(base.as_str())), "only the base is left");
+        // SAFETY: the key of this test.
+        let _ = unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, &HSTRING::from(base.as_str())) };
+    }
 }

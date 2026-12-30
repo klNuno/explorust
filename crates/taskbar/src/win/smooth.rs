@@ -152,7 +152,8 @@ pub struct Smooth {
     found: Option<Found>,
     config: Config,
     watch: Option<Watch>,
-    keys: Cell<u32>,
+    /// What was published last, none after a start: an open Settings has still to hear it.
+    keys: Cell<Option<u32>>,
     /// It starts with this session and its bar is not up yet.
     expected: bool,
 }
@@ -238,7 +239,7 @@ impl Smooth {
     /// `cover`: the fullscreen window in front.
     pub fn publish_keys(&self, cmd: HWND, cover: Option<HWND>) {
         let keys = if self.found.is_some() { left_to(&self.config, self.in_place(), cover.is_some_and(game)) } else { 0 };
-        if self.keys.replace(keys) != keys {
+        if self.keys.replace(Some(keys)) != Some(keys) {
             bus::yielded::publish(cmd, keys);
         }
     }

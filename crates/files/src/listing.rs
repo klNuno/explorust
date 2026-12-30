@@ -1,8 +1,6 @@
-//! What the shell's window list still has to hear about each window. The windows only queue it:
-//! the list lives in another process, and one thread talks to it (`win::shellwindows`). What waits
-//! for a window is merged, so the thread tells the list where a window is, not where it has been.
-
-use std::collections::{HashMap, VecDeque};
+//! What the shell's window list still has to hear about a window. The window only leaves it here:
+//! the list lives in another process, and a thread talks to it (`win::shellwindows`). What waits
+//! is merged, so the thread tells the list where the window is, not where it has been.
 
 pub enum Update<Place, Window> {
     /// A window for this folder is on its way.
@@ -32,7 +30,7 @@ impl<Place, Window> Default for Updates<Place, Window> {
 }
 
 impl<Place, Window> Updates<Place, Window> {
-    fn merge(&mut self, update: Update<Place, Window>) {
+    pub fn merge(&mut self, update: Update<Place, Window>) {
         match update {
             Update::Announce(place) => self.announce = Some(place),
             Update::Register(window) => self.register = Some(window),
@@ -44,70 +42,31 @@ impl<Place, Window> Updates<Place, Window> {
     }
 }
 
-pub struct Queue<Place, Window> {
-    order: VecDeque<u32>,
-    waiting: HashMap<u32, Updates<Place, Window>>,
-}
-
-impl<Place, Window> Default for Queue<Place, Window> {
-    fn default() -> Self {
-        Self { order: VecDeque::new(), waiting: HashMap::new() }
-    }
-}
-
-impl<Place, Window> Queue<Place, Window> {
-    pub fn push(&mut self, window: u32, update: Update<Place, Window>) {
-        if !self.waiting.contains_key(&window) {
-            self.order.push_back(window);
-        }
-        self.waiting.entry(window).or_default().merge(update);
-    }
-
-    /// The window that has waited longest, and all there is to tell about it.
-    pub fn pop(&mut self) -> Option<(u32, Updates<Place, Window>)> {
-        let window = self.order.pop_front()?;
-        Some((window, self.waiting.remove(&window)?))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    type Names = Queue<&'static str, &'static str>;
+    fn merged(updates: impl IntoIterator<Item = Update<&'static str, &'static str>>) -> Updates<&'static str, &'static str> {
+        updates.into_iter().fold(Updates::default(), |mut all, update| {
+            all.merge(update);
+            all
+        })
+    }
 
     #[test]
-    fn a_window_is_announced_then_registered_then_followed() {
-        let mut queue = Names::default();
-        queue.push(1, Update::Announce("This PC"));
-        assert_eq!(queue.pop(), Some((1, Updates { announce: Some("This PC"), ..Updates::default() })));
-        queue.push(1, Update::Register("window"));
-        queue.push(1, Update::Activated(true));
-        queue.push(1, Update::Navigate("C:"));
-        queue.push(1, Update::Navigate("D:"));
-        assert_eq!(queue.pop(), Some((1, Updates {
-            register: Some("window"), navigate: Some("D:"), activated: Some(true), ..Updates::default()
-        })));
-        assert_eq!(queue.pop(), None);
+    fn the_list_hears_where_a_window_is_not_where_it_has_been() {
+        assert_eq!(merged([Update::Announce("This PC")]), Updates { announce: Some("This PC"), ..Updates::default() });
+        assert_eq!(
+            merged([Update::Register("window"), Update::Activated(true), Update::Navigate("C:"), Update::Navigate("D:")]),
+            Updates { register: Some("window"), navigate: Some("D:"), activated: Some(true), ..Updates::default() }
+        );
     }
 
     #[test]
     fn a_window_closed_before_its_turn_never_reaches_the_list() {
-        let mut queue = Names::default();
-        queue.push(1, Update::Announce("This PC"));
-        queue.push(1, Update::Register("window"));
-        queue.push(1, Update::Revoke);
-        assert_eq!(queue.pop(), Some((1, Updates { revoke: true, ..Updates::default() })));
-    }
-
-    #[test]
-    fn windows_keep_their_turn() {
-        let mut queue = Names::default();
-        queue.push(2, Update::Navigate("C:"));
-        queue.push(1, Update::Navigate("C:"));
-        queue.push(2, Update::Navigate("D:"));
-        assert_eq!(queue.pop().map(|(window, _)| window), Some(2));
-        assert_eq!(queue.pop().map(|(window, _)| window), Some(1));
-        assert_eq!(queue.pop(), None);
+        assert_eq!(
+            merged([Update::Announce("This PC"), Update::Register("window"), Update::Revoke]),
+            Updates { revoke: true, ..Updates::default() }
+        );
     }
 }
