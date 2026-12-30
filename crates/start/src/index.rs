@@ -102,8 +102,7 @@ fn worker(rx: Receiver<(u64, String)>, hwnd: HWND, icon_px: i32) {
     let mut db: Option<Db> = open().ok();
     log::line(&format!("index: provider ready {} in {:.0} ms", db.is_some(), t.elapsed().as_secs_f32() * 1000.0));
     let mut pending: Option<(u64, String)> = None;
-    loop {
-        let Some(mut job) = pending.take().or_else(|| rx.recv().ok()) else { break };
+    while let Some(mut job) = pending.take().or_else(|| rx.recv().ok()) {
         // Only the newest query matters.
         while let Ok(j) = rx.try_recv() {
             job = j;

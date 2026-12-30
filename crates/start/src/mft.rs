@@ -62,8 +62,7 @@ fn icons(rx: Receiver<Rows>, hwnd: HWND, icon_px: i32) {
     // SAFETY: COM for this worker thread (shell items for icons), for its whole life.
     let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
     let mut pending: Option<Rows> = None;
-    loop {
-        let Some(mut job) = pending.take().or_else(|| rx.recv().ok()) else { break };
+    while let Some(mut job) = pending.take().or_else(|| rx.recv().ok()) {
         while let Ok(j) = rx.try_recv() {
             job = j;
         }
@@ -105,8 +104,7 @@ fn worker(rx: Receiver<(u64, String)>, hwnd: HWND, icon_px: i32) {
     let target = hwnd.0 as isize;
     let _ = std::thread::Builder::new().name("start-mft-icons".into()).spawn(move || icons(icons_rx, HWND(target as _), icon_px));
     let mut pending: Option<(u64, String)> = None;
-    loop {
-        let Some(mut job) = pending.take().or_else(|| rx.recv().ok()) else { break };
+    while let Some(mut job) = pending.take().or_else(|| rx.recv().ok()) {
         while let Ok(j) = rx.try_recv() {
             job = j;
         }
@@ -157,7 +155,7 @@ fn worker(rx: Receiver<(u64, String)>, hwnd: HWND, icon_px: i32) {
             reply.micros as f32 / 1000.0,
             reply.names
         ));
-        if trips.len() % 20 == 0 {
+        if trips.len().is_multiple_of(20) {
             log::line(&format!("mft: {} queries, round trip p50 {:.2} ms, p95 {:.2} ms", trips.len(), percentile(&trips, 0.5), percentile(&trips, 0.95)));
         }
     }

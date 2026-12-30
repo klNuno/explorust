@@ -58,6 +58,21 @@ impl Found {
     }
 }
 
+#[derive(PartialEq, Eq)]
+enum VisibleRow {
+    BestHeader,
+    Header(Kind),
+    File(Kind, String, bool),
+    Item(Kind, usize),
+}
+
+#[derive(PartialEq, Eq)]
+struct VisibleSignature {
+    sel: Option<usize>,
+    empty_done: bool,
+    rows: Vec<VisibleRow>,
+}
+
 /// What a button of the selected result or its context menu does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Act {
@@ -120,7 +135,7 @@ impl Start {
             Some(u) => u.1 += 1,
             None => self.usage.push((aumid.to_string(), 1)),
         }
-        self.usage.sort_by(|a, b| b.1.cmp(&a.1));
+        self.usage.sort_by_key(|u| std::cmp::Reverse(u.1));
         self.refresh_uses();
         self.usage.clone()
     }
@@ -186,26 +201,26 @@ impl Start {
         self.scroll_at_once(0.0);
     }
 
-    fn visible_signature(&self) -> (Option<usize>, bool, Vec<(u8, usize, String, bool)>) {
+    fn visible_signature(&self) -> VisibleSignature {
         let rows = self
             .found
             .rows
             .iter()
             .map(|r| match *r {
-                Row::BestHeader => (0, 0, String::new(), false),
-                Row::Header(k) => (1, k as usize, String::new(), false),
+                Row::BestHeader => VisibleRow::BestHeader,
+                Row::Header(k) => VisibleRow::Header(k),
                 Row::Item(h) if matches!(h.kind, Kind::File | Kind::Folder) => {
                     let (path, icon) = self
                         .found
                         .files
                         .get(h.index)
                         .map_or((String::new(), false), |f| (f.path.clone(), f.icon.is_some()));
-                    (2, h.kind as usize, path, icon)
+                    VisibleRow::File(h.kind, path, icon)
                 }
-                Row::Item(h) => (3, (h.kind as usize) << 16 | h.index, String::new(), false),
+                Row::Item(h) => VisibleRow::Item(h.kind, h.index),
             })
             .collect();
-        (self.found.sel, self.found.rows.is_empty() && self.found.files_done, rows)
+        VisibleSignature { sel: self.found.sel, empty_done: self.found.rows.is_empty() && self.found.files_done, rows }
     }
 
     /// Adds a batch of files from the index; false when it belongs to an older query or nothing visible changed.

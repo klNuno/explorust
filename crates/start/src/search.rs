@@ -591,4 +591,64 @@ mod tests {
         let r = rows(false, &apps, &[], &[paint_folder], &[]);
         assert_eq!(r[1], Row::Item(Hit { kind: Kind::App, index: 1, score: apps[0].1 }));
     }
+
+    #[test]
+    #[ignore = "release benchmark for Start per-keystroke ranking (300 apps, 200 settings, 24 files)"]
+    fn typing_rank_benchmark() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let prefixes = ["Windows", "Microsoft", "Visual", "Adobe", "System", "Media", "Network", "Power", "File", "Code"];
+        let nouns = ["Terminal", "Editor", "Player", "Manager", "Viewer", "Studio", "Settings", "Helper", "Monitor", "Notes"];
+        let apps: Vec<Entry> = (0..300)
+            .map(|i| Entry::new(&format!("{} {} {}", prefixes[i % 10], nouns[(i / 10) % 10], i), &[]))
+            .collect();
+        let settings: Vec<Entry> = (0..200)
+            .map(|i| {
+                Entry::new(
+                    &format!("{} {} options {}", prefixes[i % 10], nouns[(i / 10) % 10], i),
+                    &[format!("keyword{}", i % 30), format!("topic{}", i % 50)],
+                )
+            })
+            .collect();
+        let file_names: Vec<String> = (0..24)
+            .map(|i| if i == 0 { "Lisbon".to_string() } else { format!("Lisbon_report_{i}.pdf") })
+            .collect();
+        let queries = ["l", "li", "lis", "lisb", "lisbo", "lisbon", "term", "wt", "2+3*4"];
+
+        let mut samples_us = Vec::with_capacity(200);
+        for iter in 0..220 {
+            let t0 = Instant::now();
+            let mut total_rows = 0usize;
+            for q in queries {
+                let a = rank(&apps, |i| use_bonus((i % 5) as u32), black_box(q), 12);
+                let s = rank(&settings, |_| 0, black_box(q), 12);
+                let folders: Vec<(usize, u32)> = file_names[..4]
+                    .iter()
+                    .enumerate()
+                    .map(|(i, n)| (i, file_score(n, q, false)))
+                    .collect();
+                let files: Vec<(usize, u32)> = file_names[4..]
+                    .iter()
+                    .enumerate()
+                    .map(|(i, n)| (i + 4, file_score(n, q, false)))
+                    .collect();
+                let r = rows(calc(q).is_some(), &a, &s, &folders, &files);
+                total_rows += r.len();
+            }
+            black_box(total_rows);
+            let per_key_us = t0.elapsed().as_secs_f64() * 1e6 / queries.len() as f64;
+            if iter >= 20 {
+                samples_us.push(per_key_us);
+            }
+        }
+        samples_us.sort_by(|a, b| a.total_cmp(b));
+        let p50 = (samples_us[99] + samples_us[100]) / 2.0;
+        let p95 = samples_us[189];
+        eprintln!(
+            "start_rank_per_key p50_us={p50:.1} p95_us={p95:.1} min_us={:.1} max_us={:.1}",
+            samples_us[0],
+            samples_us[199]
+        );
+    }
 }
