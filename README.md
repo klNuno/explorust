@@ -2,11 +2,15 @@
 
 A Windows 11 shell written in Rust that replaces explorer.exe: taskbar, Start and search, Alt+Tab, desktop, File Explorer, context menus, notification cards, an image viewer and a task manager. It aims to look and behave like Windows 11, open everything instantly and stay light, while keeping Windows one step away.
 
+![explorust's desktop and File Explorer under Smooth's bar](docs/with-smooth.jpg)
+
 Status: experimental. Tested on Windows 11 builds 26200 and 26300.
 
 ## Install
 
 Download `explorust-setup.exe` from the [latest release](https://github.com/klNuno/explorust/releases/latest) and run it: explorust takes over at once, without signing out. The installer adds the project's own certificate to the trusted roots of the PC, which `explorust-keys.exe` needs to run. Updates come from the settings window: it shows what is out, installs it and brings explorust back. Nothing is downloaded before you ask.
+
+![The settings window: a live preview of the taskbar over its options](docs/settings.jpg)
 
 ## Rollback first
 
