@@ -81,11 +81,16 @@ pub fn entry(hwnd: HWND, own: HWND) -> Option<Entry> {
         if shelldata::app_views::is_dialog_frame(hwnd) {
             return None;
         }
-        // A frame shows its app's CoreWindow; with none it is an empty or suspended frame.
+        // A frame shows its app's CoreWindow; with none it is an empty or suspended frame, unless
+        // it hangs: its own id was not read then, and it keeps its process path.
         // SAFETY: a child lookup by class.
         let core = unsafe { FindWindowExW(Some(hwnd), None, w!("Windows.UI.Core.CoreWindow"), None) }.ok();
         let core_aumid = core.filter(|c| !c.is_invalid()).and_then(|c| items::process_app_id(pid_of(c)));
-        Some(win_aumid().or(core_aumid)?)
+        let aumid = win_aumid().or(core_aumid);
+        if aumid.is_none() && !hung {
+            return None;
+        }
+        aumid
     } else {
         win_aumid()
             .or_else(|| (class == FILES_CLASS).then(|| EXPLORER_ID.to_string()))
