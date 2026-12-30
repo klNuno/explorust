@@ -2,6 +2,7 @@
 name = "inject-dll"
 edition.workspace = true
 version.workspace = true
+license.workspace = true
 publish.workspace = true
 
 # `explorust_inject.dll`: the hook procedure of `crates/inject` in a crate of its own. Cargo skips

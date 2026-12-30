@@ -2,6 +2,7 @@
 name = "keys"
 edition.workspace = true
 version.workspace = true
+license.workspace = true
 publish.workspace = true
 
 # The shell's keyboard hook. explorust runs it in-process in a dev build; installed, the small

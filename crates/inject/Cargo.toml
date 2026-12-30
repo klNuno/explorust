@@ -2,6 +2,7 @@
 name = "inject"
 edition.workspace = true
 version.workspace = true
+license.workspace = true
 publish.workspace = true
 
 # The hook procedure that styles a window from inside its process, and the loader linked into
