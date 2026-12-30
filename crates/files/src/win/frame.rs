@@ -234,6 +234,8 @@ thread_local! {
     static FRAMES: RefCell<Vec<(HWND, Rc<FrameSlot>)>> = const { RefCell::new(Vec::new()) };
     static SHARED: RefCell<Option<(Rc<Shared>, &'static Strings)>> = const { RefCell::new(None) };
     static NEW_WINDOW: Cell<Option<HWND>> = const { Cell::new(None) };
+    /// A frame that warms up, and the cloaked window around it.
+    static STAGE: Cell<Option<(HWND, HWND)>> = const { Cell::new(None) };
     static BROWSES: RefCell<Vec<(HWND, usize, Pidl)>> = const { RefCell::new(Vec::new()) };
     static NAVIGATION: RefCell<Vec<(HWND, usize, tab::Navigation)>> = const { RefCell::new(Vec::new()) };
 }
@@ -565,31 +567,57 @@ pub fn restore_panes(hwnd: HWND) {
     with(hwnd, Frame::restore_panes);
 }
 
-/// Shows a prepared window to User32 only, DWM keeping it cloaked: Windows' items view lays out,
-/// fetches its icons and free space and paints for a visible window alone, and all of that would
-/// wait for the first opening. A tool window that takes no activation is in no taskbar, no
-/// Alt+Tab and no focus order. `rest` ends it.
+/// Shows a prepared window to User32 only, inside a window that DWM keeps cloaked: Windows' items
+/// view lays out, fetches its icons and free space and paints for a visible window alone, and all
+/// of that would wait for the first opening. The outer one is a tool window that takes no
+/// activation, in no taskbar, no Alt+Tab and no focus order. DWM animates the first show of a
+/// top-level window alone, which is why the frame is a child until `rest`.
 pub fn warm(hwnd: HWND) {
-    set_unlisted(hwnd, true);
-    // SAFETY: shows our own window, on its thread.
-    let _ = unsafe { ShowWindow(hwnd, SW_SHOWNA) };
+    // SAFETY: windows of this thread, and a style of our own window that is hidden while it changes.
+    let stage = unsafe {
+        let mut at = RECT::default();
+        let _ = GetWindowRect(hwnd, &mut at);
+        let Ok(stage) = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("Static"), None, WS_POPUP | WS_CLIPCHILDREN,
+            at.left, at.top, at.right - at.left, at.bottom - at.top, None, None, None, None,
+        ) else {
+            log::line("Files spare: no window to warm it in");
+            return;
+        };
+        cloak(stage, true);
+        let _ = ShowWindow(stage, SW_SHOWNA);
+        set_child(hwnd, true);
+        let _ = SetParent(hwnd, Some(stage));
+        let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        let _ = ShowWindow(hwnd, SW_SHOWNA);
+        stage
+    };
+    STAGE.set(Some((hwnd, stage)));
     repaint(hwnd);
 }
 
-/// Hides a window after `warm`, as it was. Windows takes its surface back; the view keeps its
-/// items, their icons and their places.
+/// Hides a window after `warm`, as it was. The view keeps its items, their icons and their places.
 pub fn rest(hwnd: HWND) {
-    // SAFETY: hides our own window, on its thread.
-    let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
-    set_unlisted(hwnd, false);
+    let Some((_, stage)) = STAGE.take().filter(|&(warmed, _)| warmed == hwnd) else { return };
+    // SAFETY: windows of this thread; the outer one goes once the frame left it.
+    unsafe {
+        let mut at = RECT::default();
+        let _ = GetWindowRect(stage, &mut at);
+        let _ = ShowWindow(hwnd, SW_HIDE);
+        let _ = SetParent(hwnd, None);
+        set_child(hwnd, false);
+        let _ = SetWindowPos(hwnd, None, at.left, at.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        let _ = DestroyWindow(stage);
+    }
+    cloak(hwnd, true);
 }
 
-fn set_unlisted(hwnd: HWND, on: bool) {
-    let unlisted = (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE).0 as isize;
+fn set_child(hwnd: HWND, on: bool) {
+    let child = WS_CHILD.0 as isize;
     // SAFETY: a style of our own window, hidden while it changes.
     unsafe {
-        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, if on { style | unlisted } else { style & !unlisted });
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        SetWindowLongPtrW(hwnd, GWL_STYLE, if on { style | child } else { style & !child });
     }
 }
 
