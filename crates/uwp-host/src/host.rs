@@ -109,6 +109,11 @@ static RELEASED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 static WAITING_WINDOW: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 #[cfg(target_os = "windows")]
 const MSG_HOST_WAKE: u32 = 0x8071;
+/// The host loop's timer on the shell window: the next pass that is due, or a wake that got lost.
+#[cfg(target_os = "windows")]
+const HOST_TIMER: usize = 0x71;
+#[cfg(target_os = "windows")]
+const LOST_WAKE_MS: u32 = 2_000;
 #[cfg(target_os = "windows")]
 const MSG_SYMBOL_WAKE: u32 = 0x8073;
 
@@ -549,10 +554,7 @@ unsafe extern "system" fn on_host_win_event(
     _thread: u32,
     _time: u32,
 ) {
-    use windows::Win32::{
-        Foundation::{HWND, LPARAM, WPARAM},
-        UI::WindowsAndMessaging::{EVENT_OBJECT_DESTROY, OBJID_WINDOW, PostMessageW},
-    };
+    use windows::Win32::UI::WindowsAndMessaging::{EVENT_OBJECT_DESTROY, OBJID_WINDOW};
     if id_object != OBJID_WINDOW.0 || id_child != 0 || hwnd.is_invalid() || HOST_WAKE_PENDING.get() {
         return;
     }
@@ -566,11 +568,25 @@ unsafe extern "system" fn on_host_win_event(
     if !relevant {
         return;
     }
+    ask_host_pass();
+}
+
+/// Wakes the host loop on this thread. The message is lost when the post fails or a nested message
+/// loop takes it: the timer then brings the pass. Every pass sets that timer again or ends it.
+#[cfg(target_os = "windows")]
+fn ask_host_pass() {
+    use windows::Win32::{
+        Foundation::{HWND, LPARAM, WPARAM},
+        UI::WindowsAndMessaging::{PostMessageW, SetTimer},
+    };
     let target = HOST_WAKE_HWND.get();
     if target != 0 {
-        HOST_WAKE_PENDING.set(true);
+        let target = Some(HWND(target as *mut _));
         // SAFETY: target is this thread's live shell window, cleared before destruction.
-        let _ = unsafe { PostMessageW(Some(HWND(target as *mut _)), MSG_HOST_WAKE, WPARAM(0), LPARAM(0)) };
+        unsafe {
+            HOST_WAKE_PENDING.set(SetTimer(target, HOST_TIMER, LOST_WAKE_MS, None) != 0);
+            let _ = PostMessageW(target, MSG_HOST_WAKE, WPARAM(0), LPARAM(0));
+        }
     }
 }
 
@@ -669,7 +685,6 @@ fn run_host_with_parent(
         return ExitCode::FAILURE;
     }
     let mut presenter = auto_present::AutoPresent::new();
-    let mut shell_hook = crate::shell_hook::ShellHookBridge::new();
     // Off by default: no wrapper is keyed by ShellExperienceHost's CoreWindows on 26300 (notify-11),
     // so every try is a 50 MB scan. EXPLORUST_FRAMELESS=1 turns it on for the next trace.
     let mut frameless = std::env::var_os("EXPLORUST_FRAMELESS")
@@ -894,38 +909,11 @@ fn run_host_with_parent(
         if !hooks_ok {
             hlog!("phase=auto-present warning=SetWinEventHook-incomplete; keeping 250 ms fallback timer");
         }
-        let mut armed_ms: Option<u32> = None;
-        let sync_timer = |armed_ms: &mut Option<u32>, next_ms: Option<u32>| {
-            if *armed_ms == next_ms {
-                return;
-            }
-            match next_ms {
-                Some(ms) => {
-                    // SAFETY: this thread owns shell_window.window and consumes timer 0x71.
-                    if unsafe { SetTimer(Some(shell_window.window), 0x71, ms, None) } != 0 {
-                        *armed_ms = Some(ms);
-                    }
-                }
-                None => {
-                    // SAFETY: timer 0x71 was set on this thread's shell_window.window.
-                    let _ = unsafe { KillTimer(Some(shell_window.window), 0x71) };
-                    *armed_ms = None;
-                }
-            }
-        };
         hlog!("phase=host-message-loop ready_ms={}", started.elapsed().as_millis());
         readiness.ready();
         // Run the first shell-hook and AutoPresent pass immediately instead of waiting 250 ms.
-        HOST_WAKE_PENDING.set(true);
-        // SAFETY: shell_window.window is owned by this thread and live for this loop.
-        let _ = unsafe {
-            windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                Some(shell_window.window),
-                MSG_HOST_WAKE,
-                windows::Win32::Foundation::WPARAM(0),
-                windows::Win32::Foundation::LPARAM(0),
-            )
-        };
+        let mut shell_hook = crate::shell_hook::ShellHookBridge::new();
+        ask_host_pass();
         let mut message = MSG::default();
         loop {
             match next_message(parent.as_ref(), &mut message) {
@@ -938,12 +926,10 @@ fn run_host_with_parent(
             }
             let is_timer = message.hwnd == shell_window.window
                 && message.message == WM_TIMER
-                && message.wParam.0 == 0x71;
+                && message.wParam.0 == HOST_TIMER;
             let is_wake = message.hwnd == shell_window.window && message.message == MSG_HOST_WAKE;
             if is_timer || is_wake {
-                if is_wake {
-                    HOST_WAKE_PENDING.set(false);
-                }
+                HOST_WAKE_PENDING.set(false);
                 if parent.as_ref().is_some_and(ParentHandle::exited) {
                     hlog!("phase=host-parent result=exited");
                     break;
@@ -1182,7 +1168,13 @@ fn run_host_with_parent(
                 {
                     want(250);
                 }
-                sync_timer(&mut armed_ms, next_ms);
+                // SAFETY: this thread owns shell_window.window and consumes its timer above.
+                unsafe {
+                    match next_ms {
+                        Some(ms) => _ = SetTimer(Some(shell_window.window), HOST_TIMER, ms, None),
+                        None => _ = KillTimer(Some(shell_window.window), HOST_TIMER),
+                    }
+                }
                 continue;
             }
             if message.hwnd == shell_window.window && message.message == 0x806c {
@@ -1232,7 +1224,7 @@ fn run_host_with_parent(
         }
         hlog!("phase=host-message-loop result=ended");
         // SAFETY: Cancel the timer before the window guard destroys its HWND.
-        let _ = unsafe { KillTimer(Some(shell_window.window), 0x71) };
+        let _ = unsafe { KillTimer(Some(shell_window.window), HOST_TIMER) };
     } else {
         // The one-shot probe kept this thread blocked during activation.
         loop {
