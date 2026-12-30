@@ -56,10 +56,11 @@ static RESTORES: AtomicU32 = AtomicU32::new(0);
 
 /// Checks that the view and the WorkerW still carry their layers. A wallpaper app writes them
 /// from its own process, which sends no message for layered attributes. Checks stay at 500 ms
-/// during a 10 s settle window after raise, style changes, or a restore, then stretch to 10 s.
+/// during a 10 s settle window after raise, style changes, or a restore, then stretch to 1 s: a
+/// wallpaper app that rewrites them hides the wallpaper until the next check.
 const LAYERS_TIMER: usize = 0x4C59;
 const LAYERS_FAST_MS: u32 = 500;
-const LAYERS_IDLE_MS: u32 = 10_000;
+const LAYERS_IDLE_MS: u32 = 1_000;
 const LAYERS_SETTLE_TICKS: u32 = 20;
 
 thread_local! {
