@@ -211,6 +211,10 @@ fn activated(app_id: &str) -> Option<bool> {
     Some(time != 0)
 }
 
+/// How long an app's view may take to say whether the app was opened. Without an answer the app is
+/// shown: a Windows build may no longer tell.
+const FIRST_ANSWER: Duration = Duration::from_secs(1);
+
 struct Pending {
     started: Instant,
     next_attempt: Instant,
@@ -570,15 +574,22 @@ impl AutoPresent {
             let due = now >= pending.next_attempt;
             if !pending.opened && (due || pending.waiting) {
                 let answer = if own().any(|core| self.shown_before.contains(&core)) { Some(true) } else { platform.activated(app_id) };
-                if answer == Some(false) {
+                if answer == Some(false) || answer.is_none() && pending.waiting {
+                    if !pending.waiting {
+                        *pending = Pending { waiting: true, ..Pending::new(now) };
+                    }
                     if now.duration_since(pending.started) >= Duration::from_secs(15) && !pending.slow_reported {
                         hlog!("phase=auto-present app={app_id:?} frame={:#x} result=hidden until its first activation", frame.hwnd);
                         pending.slow_reported = true;
                     }
-                    pending.waiting = true;
                     if due {
                         pending.retry(now);
                     }
+                    continue;
+                }
+                if answer.is_none() && now.duration_since(pending.started) < FIRST_ANSWER {
+                    // Its view is not listed yet: shown now, a prelaunched app could not be hidden again.
+                    pending.next_attempt = now + Duration::from_millis(50);
                     continue;
                 }
                 if pending.waiting {
@@ -1054,18 +1065,49 @@ mod recovery_tests {
     }
 
     #[test]
-    fn an_unanswered_question_is_asked_again() {
+    fn an_unanswered_question_is_asked_again_before_anything_shows() {
         let now = Instant::now();
         let mut host = host();
         let mut platform = platform();
         platform.activated = None;
         tick(&mut host, now, &[core(2, None)], &mut platform);
-        assert_eq!(platform.attempts.len(), 1, "no answer: shown, as a build without the timestamp needs");
+        assert_eq!(host.next_tick_ms(now), Some(50));
         platform.activated = Some(false);
-        for millis in [300, 600, 5_000] {
+        for millis in [50, 300, 5_000] {
             tick(&mut host, now + Duration::from_millis(millis), &[core(2, None)], &mut platform);
         }
-        assert_eq!(platform.attempts.len(), 1, "it is prelaunched after all");
+        // Waiting, a lookup that fails changes nothing.
+        platform.activated = None;
+        tick(&mut host, now + Duration::from_millis(6_000), &[core(2, None)], &mut platform);
+        assert!(platform.attempts.is_empty(), "it is prelaunched after all");
+    }
+
+    #[test]
+    fn a_windows_that_never_answers_still_shows_the_app() {
+        let now = Instant::now();
+        let mut host = host();
+        let mut platform = platform();
+        platform.activated = None;
+        for millis in (0..=1_000).step_by(50) {
+            tick(&mut host, now + Duration::from_millis(millis), &[core(2, None)], &mut platform);
+        }
+        assert_eq!(platform.attempts, vec![window(2)]);
+    }
+
+    #[test]
+    fn an_app_found_prelaunched_late_gets_the_whole_wait() {
+        let now = Instant::now();
+        let mut host = host();
+        let mut platform = platform();
+        platform.activated = None;
+        platform.result = Err("not ready".into());
+        for millis in [0, 1_000, 16_000] {
+            tick(&mut host, now + Duration::from_millis(millis), &[core(2, None)], &mut platform);
+        }
+        platform.activated = Some(false);
+        let late = now + Duration::from_secs(22);
+        tick(&mut host, late, &[core(2, None)], &mut platform);
+        assert_eq!(host.next_tick_ms(late), Some(250));
     }
 
     #[test]
