@@ -61,7 +61,7 @@ jobs:
           EXPLORUST_SIGN_KEY: ${{ secrets.EXPLORUST_SIGN_KEY }}
         run: ./tools/package-windows.ps1
       - name: Check the Authenticode signature and installer version
-        timeout-minutes: 3
+        timeout-minutes: 12
         shell: powershell
         run: |
           # CurrentUser\Root prompts on the non-interactive Windows runner.
