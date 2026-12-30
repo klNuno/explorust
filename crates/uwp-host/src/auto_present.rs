@@ -153,11 +153,12 @@ fn frame_app_id(hwnd: usize) -> Option<String> {
     }
 }
 
-pub(crate) fn uncloak(app_id: &str) -> windows::core::Result<()> {
+/// The application view twinui keeps for an app, found by its AUMID.
+fn application_view(app_id: &str) -> windows::core::Result<IUnknown> {
     const SHELL: GUID = GUID::from_u128(0xc2f03a33_21f5_47fa_b4bb_156362a2f239);
     const COLLECTION: GUID = GUID::from_u128(0x1841c6d7_4f9d_42c0_af41_8747538f10e5);
     type Lookup = unsafe extern "system" fn(*mut c_void, *const u16, *mut *mut c_void) -> HRESULT;
-    type Cloak = unsafe extern "system" fn(*mut c_void, u32, i32) -> HRESULT;
+    let null = || windows::core::Error::from_hresult(HRESULT(0x80004003u32 as i32));
     // SAFETY: Runs on the initialized shell STA. These are the same private
     // interface slots verified and used by switch-view with the validated layout.
     unsafe {
@@ -165,32 +166,49 @@ pub(crate) fn uncloak(app_id: &str) -> windows::core::Result<()> {
         let mut raw = std::ptr::null_mut();
         (shell.vtable().QueryService)(shell.as_raw(), &COLLECTION, &COLLECTION, &mut raw).ok()?;
         if raw.is_null() {
-            return Err(windows::core::Error::from_hresult(HRESULT(
-                0x80004003u32 as i32,
-            )));
+            return Err(null());
         }
         let collection = IUnknown::from_raw(raw);
-        let lookup: Lookup = std::mem::transmute(
-            collection
-                .as_raw()
-                .cast::<*const usize>()
-                .read()
-                .add(8)
-                .read(),
-        );
+        let lookup: Lookup = std::mem::transmute(view_method(&collection, 8));
         let app_id: Vec<u16> = app_id.encode_utf16().chain(Some(0)).collect();
         raw = std::ptr::null_mut();
         lookup(collection.as_raw(), app_id.as_ptr(), &mut raw).ok()?;
         if raw.is_null() {
-            return Err(windows::core::Error::from_hresult(HRESULT(
-                0x80004003u32 as i32,
-            )));
+            return Err(null());
         }
-        let view = IUnknown::from_raw(raw);
-        let cloak: Cloak =
-            std::mem::transmute(view.as_raw().cast::<*const usize>().read().add(12).read());
+        Ok(IUnknown::from_raw(raw))
+    }
+}
+
+/// SAFETY: `slot` must lie inside the interface's method table.
+unsafe fn view_method(object: &IUnknown, slot: usize) -> usize {
+    // SAFETY: the caller's contract; a COM object starts with its method table.
+    unsafe { object.as_raw().cast::<*const usize>().read().add(slot).read() }
+}
+
+pub(crate) fn uncloak(app_id: &str) -> windows::core::Result<()> {
+    type Cloak = unsafe extern "system" fn(*mut c_void, u32, i32) -> HRESULT;
+    let view = application_view(app_id)?;
+    // SAFETY: IApplicationView::SetCloak, on the shell STA that found the view.
+    unsafe {
+        let cloak: Cloak = std::mem::transmute(view_method(&view, 12));
         cloak(view.as_raw(), 1, 0).ok()
     }
+}
+
+/// Whether the app's view was ever brought to the user. Windows starts some apps ahead of time
+/// (Settings about a minute after sign-in): their views exist and wait, never activated, and
+/// Explorer keeps them hidden. `None` when no view answers.
+fn activated(app_id: &str) -> Option<bool> {
+    type Timestamp = unsafe extern "system" fn(*mut c_void, *mut u64) -> HRESULT;
+    let view = application_view(app_id).ok()?;
+    let mut time = 0u64;
+    // SAFETY: IApplicationView::GetLastActivationTimestamp, which writes 64 bits.
+    unsafe {
+        let timestamp: Timestamp = std::mem::transmute(view_method(&view, 23));
+        timestamp(view.as_raw(), &mut time).ok().ok()?;
+    }
+    Some(time != 0)
 }
 
 struct Pending {
@@ -202,6 +220,8 @@ struct Pending {
     slow_reported: bool,
     /// What the app's windows were when only a change of them could still help.
     parked: Option<AppWindows>,
+    /// Started ahead of time by Windows: nothing is shown before its first activation.
+    waiting: bool,
 }
 
 impl Pending {
@@ -214,6 +234,7 @@ impl Pending {
             last_error: String::new(),
             slow_reported: false,
             parked: None,
+            waiting: false,
         }
     }
 
@@ -283,6 +304,7 @@ impl AppWindows {
 }
 
 trait Presentation {
+    fn activated(&mut self, app_id: &str) -> Option<bool>;
     fn wrapper(&mut self, frame: Window) -> Result<crate::wrapper_inspect::Wrapper, String>;
     fn present(
         &mut self,
@@ -385,6 +407,8 @@ const UNLABELLED_GRACE: Duration = Duration::from_secs(5);
 
 pub struct AutoPresent {
     preexisting_cores: HashSet<Window>,
+    /// The ones an earlier shell showed: a new shell knows no activation of theirs.
+    shown_before: HashSet<Window>,
     complete: HashSet<(Window, Window)>,
     pending: HashMap<Window, Pending>,
     /// Frames seen without an AUMID yet: retried briefly in case the property store is populated
@@ -394,12 +418,17 @@ pub struct AutoPresent {
 
 impl AutoPresent {
     pub fn new() -> Self {
+        let preexisting_cores: HashSet<_> = windows()
+            .iter()
+            .filter(|(_, frame)| !frame)
+            .map(|(window, _)| *window)
+            .collect();
+        let shown_before: HashSet<_> =
+            preexisting_cores.iter().filter(|core| cloaked(**core) == Ok(false)).copied().collect();
+        hlog!("phase=auto-present cores-before={} shown-before={shown_before:x?}", preexisting_cores.len());
         Self {
-            preexisting_cores: windows()
-                .iter()
-                .filter(|(_, frame)| !frame)
-                .map(|(window, _)| *window)
-                .collect(),
+            preexisting_cores,
+            shown_before,
             complete: HashSet::new(),
             pending: HashMap::new(),
             unlabelled: HashMap::new(),
@@ -416,6 +445,7 @@ impl AutoPresent {
             .retain(|(frame, core)| live.contains(frame) && live.contains(core));
         self.pending.retain(|frame, _| live.contains(frame));
         self.preexisting_cores.retain(|w| live.contains(w));
+        self.shown_before.retain(|w| live.contains(w));
         self.unlabelled.retain(|frame, _| live.contains(frame));
         let mut pid_apps: HashMap<u32, Option<String>> = HashMap::new();
         let cores: Vec<_> = all
@@ -457,7 +487,7 @@ impl AutoPresent {
     pub fn next_tick_ms(&self, now: Instant) -> Option<u32> {
         let mut soonest: Option<Duration> = None;
         for pending in self.pending.values() {
-            if pending.parked.is_some() {
+            if pending.parked.is_some() || pending.waiting && pending.slow_reported {
                 continue;
             }
             let delay = pending.next_attempt.saturating_duration_since(now);
@@ -513,6 +543,26 @@ impl AutoPresent {
                     continue;
                 }
                 *pending = Pending::new(now);
+            }
+            // Asked at every pass while it waits: the activation is what the user waits for.
+            let due = now >= pending.next_attempt;
+            if (due || pending.waiting) && pending.core.is_none() {
+                let shown = cores.iter().any(|core| core.app_id == *app_id && self.shown_before.contains(&core.window));
+                let waiting = !shown && platform.activated(app_id) == Some(false);
+                if waiting {
+                    if now.duration_since(pending.started) >= Duration::from_secs(15) && !pending.slow_reported {
+                        hlog!("phase=auto-present app={app_id:?} frame={:#x} result=hidden until its first activation", frame.hwnd);
+                        pending.slow_reported = true;
+                    }
+                    pending.waiting = true;
+                    if due {
+                        pending.retry(now);
+                    }
+                    continue;
+                }
+                if pending.waiting {
+                    *pending = Pending::new(now);
+                }
             }
             if now < pending.next_attempt {
                 continue;
@@ -614,6 +664,10 @@ fn cloaked(window: Window) -> Result<bool, String> {
 }
 
 impl Presentation for NativePresentation {
+    fn activated(&mut self, app_id: &str) -> Option<bool> {
+        activated(app_id)
+    }
+
     fn wrapper(&mut self, frame: Window) -> Result<crate::wrapper_inspect::Wrapper, String> {
         use windows::Win32::UI::WindowsAndMessaging::GetShellWindow;
         let mut pid = 0;
@@ -877,8 +931,12 @@ mod recovery_tests {
         attempts: Vec<Window>,
         /// Calls to `wrapper`, each a scan of this process's memory in the real one.
         scans: usize,
+        activated: Option<bool>,
     }
     impl Presentation for FakePresentation {
+        fn activated(&mut self, _: &str) -> Option<bool> {
+            self.activated
+        }
         fn wrapper(&mut self, _: Window) -> Result<Wrapper, String> {
             self.scans += 1;
             Ok(Wrapper {
@@ -915,6 +973,7 @@ mod recovery_tests {
             complete: HashSet::new(),
             pending: HashMap::new(),
             unlabelled: HashMap::new(),
+            shown_before: HashSet::new(),
         }
     }
     fn platform() -> FakePresentation {
@@ -923,6 +982,7 @@ mod recovery_tests {
             result: Ok(false),
             attempts: Vec::new(),
             scans: 0,
+            activated: Some(true),
         }
     }
     fn tick(
@@ -958,6 +1018,34 @@ mod recovery_tests {
         );
         assert!(host.complete.contains(&(window(1), window(2))));
         assert_eq!(platform.attempts, vec![window(2); 3]);
+    }
+
+    #[test]
+    fn an_app_windows_starts_ahead_of_time_stays_hidden_until_its_first_activation() {
+        let now = Instant::now();
+        let mut host = host();
+        let mut platform = platform();
+        platform.activated = Some(false);
+        for millis in [0, 300, 5_000, 16_000, 60_000] {
+            tick(&mut host, now + Duration::from_millis(millis), &[core(2, None)], &mut platform);
+        }
+        assert!(platform.attempts.is_empty() && platform.scans == 0);
+        assert_eq!(host.next_tick_ms(now + Duration::from_secs(60)), None, "nothing to poll for");
+        // The user opens it: the pass its window event brings shows it, whatever the last one planned.
+        platform.activated = Some(true);
+        tick(&mut host, now + Duration::from_millis(60_010), &[core(2, None)], &mut platform);
+        assert_eq!(platform.attempts, vec![window(2)]);
+    }
+
+    #[test]
+    fn an_app_shown_by_an_earlier_shell_needs_no_activation() {
+        let mut host = host();
+        host.preexisting_cores.insert(window(2));
+        host.shown_before.insert(window(2));
+        let mut platform = platform();
+        platform.activated = Some(false);
+        tick(&mut host, Instant::now(), &[core(2, None)], &mut platform);
+        assert_eq!(platform.attempts, vec![window(2)]);
     }
 
     #[test]

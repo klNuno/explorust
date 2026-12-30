@@ -495,7 +495,7 @@ thread_local! {
 
 #[cfg(target_os = "windows")]
 struct HostWinEventHooks {
-    hooks: [windows::Win32::UI::Accessibility::HWINEVENTHOOK; 3],
+    hooks: [windows::Win32::UI::Accessibility::HWINEVENTHOOK; 4],
 }
 
 #[cfg(target_os = "windows")]
@@ -505,7 +505,8 @@ impl HostWinEventHooks {
             Accessibility::SetWinEventHook,
             WindowsAndMessaging::{
                 EVENT_OBJECT_CLOAKED, EVENT_OBJECT_CREATE, EVENT_OBJECT_PARENTCHANGE,
-                EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED, WINEVENT_OUTOFCONTEXT,
+                EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND,
+                WINEVENT_OUTOFCONTEXT,
             },
         };
         HOST_WAKE_HWND.set(window.0 as isize);
@@ -514,6 +515,8 @@ impl HostWinEventHooks {
             (EVENT_OBJECT_CREATE, EVENT_OBJECT_SHOW),
             (EVENT_OBJECT_PARENTCHANGE, EVENT_OBJECT_PARENTCHANGE),
             (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
+            // The first activation of an app Windows started ahead of time.
+            (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
         ];
         // SAFETY: out-of-context WinEvent hooks run on this STA thread's message loop and are
         // unhooked on Drop before the window is destroyed.
