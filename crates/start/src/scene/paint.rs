@@ -175,13 +175,19 @@ impl Paint {
         }
     }
 
+    /// The brush in an already-resolved colour (never recoloured for High Contrast again).
+    pub fn raw_color(&self, c: Rgba) -> &ID2D1Brush {
+        // SAFETY: recolours our own brush.
+        unsafe { self.brush.SetColor(&style::color(c)) };
+        &self.base
+    }
+
     /// The highlight, in High Contrast's selection colour while that is on.
     pub fn highlight(&self, b: &Rect, radius: f32, accent: Rgba, opacity: f32) {
         let [r, g, b_, a] = self.surface.roles().selection(accent, TEXT).0;
-        let Ok(brush) = self.surface.resolved_brush([r, g, b_, a * opacity]) else { return };
         let shape = D2D1_ROUNDED_RECT { rect: rect(b), radiusX: radius, radiusY: radius };
         // SAFETY: inside BeginDraw.
-        unsafe { self.surface.ctx.FillRoundedRectangle(&shape, &brush) };
+        unsafe { self.surface.ctx.FillRoundedRectangle(&shape, self.raw_color([r, g, b_, a * opacity])) };
     }
 
     pub fn dot(&self, x: f32, y: f32, radius: (f32, f32), c: Rgba) {
@@ -251,6 +257,20 @@ impl Paint {
     /// Draws `content` cut at `area`'s top and bottom, where it fades by `above` and `below` (0 to
     /// 1: how much of it goes on past that edge).
     pub fn faded(&self, area: &Rect, above: f32, below: f32, opacity: f32, content: impl FnOnce()) {
+        let ctx = &self.surface.ctx;
+        let bounds = Rect::new(0.0, area.y, L::W, area.h);
+        // Fast path: when nothing is scrolled past an edge and the page is opaque, a clip avoids
+        // allocating a gradient brush and an offscreen D2D layer on every search keystroke.
+        if above <= 0.0 && below <= 0.0 && opacity >= 1.0 {
+            let clip = rect(&bounds);
+            // SAFETY: balanced clip inside BeginDraw.
+            unsafe {
+                ctx.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_ALIASED);
+                content();
+                ctx.PopAxisAlignedClip();
+            }
+            return;
+        }
         let edge = FADE / area.h;
         let stop = |position, alpha| D2D1_GRADIENT_STOP { position, color: style::color(white(alpha)) };
         let stops = [stop(0.0, 1.0 - above), stop(edge, 1.0), stop(1.0 - edge, 1.0), stop(1.0, 1.0 - below)];
@@ -258,8 +278,6 @@ impl Paint {
             startPoint: Vector2 { X: 0.0, Y: area.y },
             endPoint: Vector2 { X: 0.0, Y: area.bottom() },
         };
-        let ctx = &self.surface.ctx;
-        let bounds = Rect::new(0.0, area.y, L::W, area.h);
         // SAFETY: a layer pushed and popped around `content`, inside BeginDraw.
         unsafe {
             let mask = ctx

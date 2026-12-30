@@ -109,7 +109,7 @@ fn run_native(hwnd: HWND, app: &str, menu: &NativeMenu, id: u32) {
 }
 
 fn start_pin(id: u32, app: String) {
-    with(|s| {
+    let pins = with(|s| {
         let highlighted = s.highlighted_app();
         let before = s.pins.len();
         s.pins.retain(|p| !p.eq_ignore_ascii_case(&app));
@@ -128,9 +128,15 @@ fn start_pin(id: u32, app: String) {
             "pins: {change} {app} ({before} -> {})",
             s.pins.len()
         ));
-        apps::save_pins(&s.pins);
         s.highlight_again(highlighted);
+        s.pins.clone()
     });
+    if let Some(pins) = pins {
+        super::search::background("save pins", move || {
+            apps::save_pins(&pins);
+            Ok(())
+        });
+    }
     redraw();
 }
 
