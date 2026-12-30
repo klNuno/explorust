@@ -4,11 +4,12 @@
 
 use super::{log, notification_state, tray_settings};
 use crate::appbar::Rect;
-use crate::smooth::{Config, is_game, left_to};
+use crate::smooth::{Config, is_game, left_to, still_expected};
 use std::cell::Cell;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WAIT_OBJECT_0, WPARAM};
 use windows::Win32::Storage::FileSystem::{
     FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FindCloseChangeNotification, FindFirstChangeNotificationW, FindNextChangeNotification,
@@ -21,6 +22,23 @@ use windows_core::{HSTRING, PCWSTR, PWSTR, w};
 thread_local! {
     /// Its tray window, whose end the bar's window events tell.
     static TRAY: Cell<isize> = const { Cell::new(0) };
+}
+
+/// Set by the shell before the bar exists: Windows starts Smooth with this session.
+static STARTS: AtomicBool = AtomicBool::new(false);
+/// The place is kept for a Smooth whose bar is not up, as the shell asks.
+static AWAITED: AtomicBool = AtomicBool::new(false);
+
+/// How long the place stays empty for a Smooth that does not come. Its bar was up 4 to 6 s after
+/// ours in the slowest sign-ins seen.
+pub const EXPECT_MS: u32 = 20_000;
+
+pub fn starts_with_session() {
+    STARTS.store(true, Ordering::Release);
+}
+
+pub fn is_awaited() -> bool {
+    STARTS.load(Ordering::Acquire) || AWAITED.load(Ordering::Acquire)
 }
 
 /// Whether `window` is the tray window of the Smooth that runs.
@@ -91,6 +109,13 @@ fn config_text(dir: &Path) -> Option<String> {
     }
 }
 
+/// Where Smooth keeps its settings, known before it runs.
+fn data_dir() -> Option<PathBuf> {
+    std::env::var_os("SMOOTH_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("LOCALAPPDATA").map(|local| PathBuf::from(local).join("Smooth")))
+}
+
 /// The programs Windows has seen as games.
 fn listed_games() -> Vec<String> {
     let mut out = Vec::new();
@@ -128,17 +153,44 @@ pub struct Smooth {
     config: Config,
     watch: Option<Watch>,
     keys: Cell<u32>,
+    /// It starts with this session and its bar is not up yet.
+    expected: bool,
 }
 
 impl Smooth {
+    /// The first look, for a bar that is being created.
+    pub fn at_start(bar: HWND, msg: u32) -> Smooth {
+        let mut smooth = Smooth::default();
+        smooth.refresh(bar, msg);
+        // Without its file it never ran: it asks first whether to take the place.
+        let settings = || data_dir().and_then(|dir| config_text(&dir)).filter(|text| !text.is_empty());
+        if STARTS.swap(false, Ordering::AcqRel)
+            && !smooth.in_place()
+            && let Some(config) = settings().map(|text| Config::parse(&text)).filter(|config| config.replace_taskbar)
+        {
+            smooth.config = config;
+            smooth.expect(true);
+            log::line(&format!("smooth: starts with the session, its place is kept for {} s at most", EXPECT_MS / 1000));
+        }
+        smooth
+    }
+
     /// Looks for it again; `bar` hears `msg` at its next change. True when something changed.
     pub fn refresh(&mut self, bar: HWND, msg: u32) -> bool {
         let found = find();
-        let text = found.as_ref().map_or(Some(String::new()), |f| config_text(&f.dir));
+        let text = match &found {
+            Some(f) => config_text(&f.dir),
+            // Its settings are known before it runs.
+            None if self.expected => None,
+            None => Some(String::new()),
+        };
         let config = text.as_deref().map_or(self.config, Config::parse);
-        if found == self.found && config == self.config {
+        let now = found.as_ref().map(|f| f.tray != 0);
+        let expected = still_expected(self.expected, self.found.is_some(), now, &config);
+        if found == self.found && config == self.config && expected == self.expected {
             return false;
         }
+        self.expect(expected);
         let watched = |f: &Option<Found>| f.as_ref().map(|f| (f.pid, f.dir.clone()));
         if watched(&found) != watched(&self.found) {
             self.watch = found.as_ref().and_then(|f| Watch::start(bar, msg, f, text.unwrap_or_default()));
@@ -155,6 +207,27 @@ impl Smooth {
     /// Its bar runs in the taskbar's place.
     pub fn in_place(&self) -> bool {
         self.found.as_ref().is_some_and(|f| f.tray != 0)
+    }
+
+    pub fn expected(&self) -> bool {
+        self.expected
+    }
+
+    fn expect(&mut self, yes: bool) {
+        self.expected = yes;
+        AWAITED.store(yes, Ordering::Release);
+    }
+
+    /// The taskbar's place is its own, or kept for it.
+    pub fn has_place(&self) -> bool {
+        self.in_place() || self.expected
+    }
+
+    /// It did not come in time. True when it was still expected.
+    pub fn give_up(&mut self) -> bool {
+        let was = self.expected;
+        self.expect(false);
+        was
     }
 
     pub fn strip(&self, monitor: Rect, dpi: u32, primary: bool) -> Rect {

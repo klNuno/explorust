@@ -101,6 +101,9 @@ pub fn register(guard: &Path) -> Result<String, String> {
     if let Err(e) = reg::set_app_list_host() {
         errors.push(format!("app list role: {e}"));
     }
+    if let Err(e) = reg::set_ends_welcome(&crate::manage::shell_value(guard)) {
+        errors.push(format!("Welcome screen: {e}"));
+    }
     if let Err(e) = std::fs::create_dir_all(&folder) {
         errors.push(format!("create {}: {e}", folder.display()));
     }
@@ -137,8 +140,11 @@ pub fn register(guard: &Path) -> Result<String, String> {
 
 /// Removes the Apps entry and the Start menu folder; Err when the entry stays.
 pub fn unregister() -> Result<String, String> {
-    if let Err(e) = reg::delete_app_list_host() {
-        log::line(&format!("uninstall: {e}"));
+    let shell = crate::manage::shell_value(&crate::install::dir().join(crate::install::GUARD_EXE));
+    for removed in [reg::delete_app_list_host(), reg::delete_ends_welcome(&shell)] {
+        if let Err(e) = removed {
+            log::line(&format!("uninstall: {e}"));
+        }
     }
     let entry = match reg::delete_uninstall_entry() {
         Ok(true) => "removed".to_string(),

@@ -77,6 +77,7 @@ pub fn run(adopt: Option<(u32, Option<String>)>, mut rollback: Option<Event>, ex
         }
     } else {
         log::line(&format!("guard start: windows {build}, shell {}", exe.display()));
+        end_welcome_screen_late();
         if !live && hotkey::shift_held() {
             log::line("Shift held at logon: plain explorer");
             return explorer(None);
@@ -163,6 +164,20 @@ pub fn run(adopt: Option<(u32, Option<String>)>, mut rollback: Option<Event>, ex
         }
         return explorer(Some(Notice::Problem(why)));
     }
+}
+
+/// Takes Windows' Welcome screen away when explorust has not (`reg::set_ends_welcome`): the user must
+/// see what holds the start up, and this session's messages. Explorer does it by itself.
+fn end_welcome_screen_late() {
+    const EVENT: &str = "ShellDesktopSwitchEvent";
+    const LIMIT_MS: u32 = 15_000;
+    let _ = std::thread::Builder::new().name("welcome-screen".into()).spawn(|| {
+        if let Ok(event) = Event::open_for_wait(EVENT)
+            && wait_any(&[event.0], Some(LIMIT_MS)).is_none()
+        {
+            log::line(&format!("the Welcome screen is still there after {} s, taken away: {:?}", LIMIT_MS / 1000, Event::set_existing(EVENT)));
+        }
+    });
 }
 
 /// Deletes the Shell value so the next logon is plain Windows. The notice says what happened: off

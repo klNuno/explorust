@@ -36,6 +36,14 @@ pub fn claim() -> windows::core::Result<bool> {
     Ok(first)
 }
 
+/// Whether the startup apps of this logon were started already.
+pub fn claimed() -> bool {
+    let mut session = 0;
+    // SAFETY: session is a writable DWORD.
+    unsafe { ProcessIdToSessionId(std::process::id(), &mut session) }.is_ok()
+        && Key::open(HKEY_CURRENT_USER, &HSTRING::from(format!(r"{}\{STARTUP_MARKER}", startup_session_key(session))), KEY_QUERY_VALUE).is_some()
+}
+
 fn create_key(root: HKEY, path: &str, access: REG_SAM_FLAGS) -> windows::core::Result<(Key, bool)> {
     let mut raw = HKEY::default();
     let mut created = Default::default();

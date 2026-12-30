@@ -132,6 +132,11 @@ fn machine_install(from: &Path, packaged: bool) -> Result<PathBuf, String> {
     })
 }
 
+/// The `Shell` value, to the character: Windows looks the shell up by it (`reg::set_ends_welcome`).
+pub fn shell_value(guard: &Path) -> String {
+    format!("\"{}\"", guard.display())
+}
+
 fn set_shell(guard: &Path, register_user: bool) -> Result<(), String> {
     let sid = if register_user {
         let sid = account::own_sid().ok_or("users list: this account's SID is unknown")?;
@@ -140,7 +145,7 @@ fn set_shell(guard: &Path, register_user: bool) -> Result<(), String> {
     } else {
         None
     };
-    let result = reg::set_shell(&format!("\"{}\"", guard.display())).map_err(|e| format!("Shell value: {e}"));
+    let result = reg::set_shell(&shell_value(guard)).map_err(|e| format!("Shell value: {e}"));
     if result.is_err() && let Some(sid) = sid && reg::shell().is_none() {
         let _ = reg::remove_machine_user(&sid);
     }

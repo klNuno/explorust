@@ -4,6 +4,7 @@ mod registry;
 #[cfg(test)]
 mod tests;
 
+use crate::welcome_screen::{self, Awaited};
 use crate::{events, launch_timing, log, startup_rules};
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
@@ -56,7 +57,25 @@ pub fn run(ack: Option<&str>) -> i32 {
     0
 }
 
+/// What the startup apps, when they are still to come, will add to the desktop's look.
+pub fn awaited() -> Awaited {
+    let mut awaited = Awaited::default();
+    if registry::claimed() {
+        return awaited;
+    }
+    for program in run_entries(safe_mode()).iter().map(Entry::program) {
+        if startup_rules::draws_the_desktop(&program) && Path::new(&program).is_file() {
+            let smooth = startup_rules::is_smooth(&program);
+            awaited.smooth |= smooth;
+            awaited.wallpaper |= !smooth;
+        }
+    }
+    awaited
+}
+
 const LAUNCH_GRACE: Duration = Duration::from_secs(2);
+/// A little more than the shell gives the first ones to show.
+const WELCOME_LIMIT: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
 struct Batch(Vec<JoinHandle<()>>);
@@ -84,21 +103,40 @@ impl Batch {
     }
 }
 
-fn launch_all() {
+fn safe_mode() -> bool {
     // SAFETY: system metric for the current boot mode.
-    let safe_mode = unsafe { GetSystemMetrics(SM_CLEANBOOT) } != 0;
+    (unsafe { GetSystemMetrics(SM_CLEANBOOT) }) != 0
+}
+
+/// The commands of the Run keys, in Explorer's order.
+fn run_entries(safe_mode: bool) -> Vec<Entry> {
+    [(HKEY_LOCAL_MACHINE, registry::NATIVE), (HKEY_LOCAL_MACHINE, registry::WOW32), (HKEY_CURRENT_USER, registry::NATIVE)]
+        .into_iter()
+        .flat_map(|(root, view)| entries(root, "Run", view, false, safe_mode))
+        .collect()
+}
+
+fn launch_all() {
+    let safe_mode = safe_mode();
     let mut batch = Batch::default();
     let profile = known_folder(&FOLDERID_Profile);
     if machine_run_once_allowed() {
-        launch_registry(&mut batch, HKEY_LOCAL_MACHINE, "RunOnce", registry::NATIVE, true, safe_mode, profile.as_deref());
+        for entry in entries(HKEY_LOCAL_MACHINE, "RunOnce", registry::NATIVE, true, safe_mode) {
+            entry.launch(&mut batch, profile.as_deref());
+        }
     }
-    for (root, subkey, view, once) in [
-        (HKEY_LOCAL_MACHINE, "Run", registry::NATIVE, false),
-        (HKEY_LOCAL_MACHINE, "Run", registry::WOW32, false),
-        (HKEY_CURRENT_USER, "Run", registry::NATIVE, false),
-        (HKEY_CURRENT_USER, "RunOnce", registry::NATIVE, true),
-    ] {
-        launch_registry(&mut batch, root, subkey, view, once, safe_mode, profile.as_deref());
+    let (first, others): (Vec<_>, Vec<_>) =
+        run_entries(safe_mode).into_iter().partition(|entry| startup_rules::draws_the_desktop(&entry.program()));
+    for entry in first {
+        entry.launch(&mut batch, profile.as_deref());
+    }
+    // The others would only push back what the Welcome screen waits for.
+    welcome_screen::wait_end(WELCOME_LIMIT);
+    for entry in others {
+        entry.launch(&mut batch, profile.as_deref());
+    }
+    for entry in entries(HKEY_CURRENT_USER, "RunOnce", registry::NATIVE, true, safe_mode) {
+        entry.launch(&mut batch, profile.as_deref());
     }
     if !safe_mode {
         for (id, common, label) in [(FOLDERID_CommonStartup, true, "Common Startup"), (FOLDERID_Startup, false, "user Startup")] {
@@ -128,35 +166,44 @@ fn machine_run_once_allowed() -> bool {
     }.is_ok() && member.as_bool()
 }
 
-fn launch_registry(
-    batch: &mut Batch,
+/// One command of a Run or RunOnce key, enabled and meant for this boot mode.
+struct Entry {
     root: HKEY,
-    subkey: &str,
+    path: HSTRING,
     view: registry::View,
     once: bool,
-    safe_mode: bool,
-    profile: Option<&Path>,
-) {
+    /// A RunOnce value that goes only after its command ran.
+    deferred: bool,
+    label: String,
+    value: registry::Value,
+    command: Vec<u16>,
+}
+
+fn entries(root: HKEY, subkey: &str, view: registry::View, once: bool, safe_mode: bool) -> Vec<Entry> {
     let path = registry::version_path(subkey);
     let Some(key) = registry::Key::open(root, &path, KEY_QUERY_VALUE | view) else {
-        return;
+        return Vec::new();
     };
-    let approval = if view == registry::WOW32 {
-        "Run32"
-    } else {
-        "Run"
-    };
-    for value in key.values() {
+    let approval = if view == registry::WOW32 { "Run32" } else { "Run" };
+    let entry = |value: registry::Value| {
         let (deferred, safe_once) = startup_rules::run_once_flags(&value.name);
-        if safe_mode && !(once && safe_once) {
-            continue;
+        if safe_mode && !(once && safe_once) || !once && registry::disabled(root, approval, &value.name) {
+            return None;
         }
-        if !once && registry::disabled(root, approval, &value.name) {
-            continue;
-        }
-        let Some(command) = command_line(&value.data, value.kind == REG_EXPAND_SZ.0) else {
-            continue;
-        };
+        let command = command_line(&value.data, value.kind == REG_EXPAND_SZ.0)?;
+        Some(Entry { root, path: path.clone(), view, once, deferred, label: format!("{subkey} {}", value.name), value, command })
+    };
+    key.values().into_iter().filter_map(entry).collect()
+}
+
+impl Entry {
+    /// The program its command names.
+    fn program(&self) -> String {
+        String::from_utf16_lossy(split_command(trim_spaces(&self.command)).0)
+    }
+
+    fn launch(self, batch: &mut Batch, profile: Option<&Path>) {
+        let Entry { root, path, view, once, deferred, label, value, command } = self;
         let writer = match once
             .then(|| registry::Key::writer(root, &path, view))
             .transpose()
@@ -164,10 +211,9 @@ fn launch_registry(
             Ok(writer) => writer,
             Err(e) => {
                 log::line(&format!("startup: could not consume {}: {e}", value.name));
-                continue;
+                return;
             }
         };
-        let label = format!("{subkey} {}", value.name);
         let description = label.clone();
         let profile = profile.map(Path::to_path_buf);
         batch.step(&label, move |done| {

@@ -7,20 +7,20 @@ use crate::view::{self, Desk};
 use crate::wallpaper::{self, Frame, Surface, WM_WALLPAPER};
 use crate::{bottom, command, log, screen, workerw};
 use std::cell::RefCell;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_EXCLUDED_FROM_PEEK, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, GetSysColorBrush, COLOR_BACKGROUND, HDC, PAINTSTRUCT, RDW_ALLCHILDREN, RDW_ERASE,
-    RDW_INVALIDATE, RedrawWindow,
+    RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow,
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, SetFocus, VIRTUAL_KEY, VK_CONTROL, VK_MENU, VK_SHIFT};
 use windows::Win32::UI::Shell::IShellView;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW, GetParent, GetShellWindow,
+    CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumChildWindows, FindWindowW, GetCursorPos, GetMessageW, GetParent, GetShellWindow, GetWindowThreadProcessId, IsWindowVisible,
     HWND_BOTTOM, IDC_ARROW, IsWindow, LoadCursorW, MSG, MoveWindow, PostQuitMessage, RegisterClassExW, SPI_SETDESKWALLPAPER,
-    SPI_SETWORKAREA, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetWindowPos,
+    SPI_SETWORKAREA, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetPropW, SetWindowPos,
     ShowWindow, TranslateMessage, UnregisterClassW, WA_INACTIVE, WINDOWPOS, WM_ACTIVATE, WM_CLOSE, WM_DESTROY,
     WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYFIRST, WM_KEYLAST, WM_MOUSEACTIVATE, WM_PAINT, WM_PRINTCLIENT, WM_SETFOCUS, WM_SETTINGCHANGE,
     WM_SIZE, WM_SYSCOLORCHANGE, WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_NOREDIRECTIONBITMAP,
@@ -58,6 +58,30 @@ pub fn hwnd() -> Option<HWND> {
 
 pub fn defview() -> Option<HWND> {
     with(|s| s.desk.as_ref().map(|d| d.hwnd)).flatten()
+}
+
+/// A wallpaper app's window is on the desktop: a visible one of another process inside Progman.
+pub fn wallpaper_app_shown() -> bool {
+    unsafe extern "system" fn foreign(window: HWND, found: LPARAM) -> BOOL {
+        let mut pid = 0;
+        // SAFETY: reads of a window that may be gone; `found` is the caller's bool.
+        unsafe {
+            GetWindowThreadProcessId(window, Some(&mut pid));
+            let shown = pid != std::process::id() && IsWindowVisible(window).as_bool();
+            if shown {
+                *(found.0 as *mut bool) = true;
+            }
+            BOOL::from(!shown)
+        }
+    }
+    let mut found = false;
+    // SAFETY: the callback only runs during this call, with `found` alive.
+    unsafe {
+        if let Ok(progman) = FindWindowW(CLASS, None) {
+            let _ = EnumChildWindows(Some(progman), Some(foreign), LPARAM(&raw mut found as isize));
+        }
+    }
+    found
 }
 
 pub fn run() {
@@ -370,6 +394,11 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                     let _ = unsafe { windows::Win32::Graphics::Gdi::InvalidateRect(Some(w), None, true) };
                 }
                 workerw::repaint_list();
+                // SAFETY: draws the view now, then marks this window: the shell waits for it at sign-in.
+                unsafe {
+                    let _ = RedrawWindow(defview(), None, None, RDW_UPDATENOW | RDW_ALLCHILDREN);
+                    let _ = SetPropW(hwnd, &windows_core::HSTRING::from(bus::PAINTED_PROP), Some(HANDLE(1 as _)));
+                }
             }
             Some(LRESULT(0))
         }

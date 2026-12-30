@@ -3,7 +3,7 @@
 use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, HKEY_USERS, KEY_READ, REG_DWORD, REG_SZ, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
-    RegCloseKey, RegDeleteKeyValueW, RegDeleteTreeW, RegEnumValueW, RegGetValueW, RegOpenKeyExW, RegSetKeyValueW,
+    RegCloseKey, RegDeleteKeyValueW, RegDeleteKeyW, RegDeleteTreeW, RegEnumValueW, RegGetValueW, RegOpenKeyExW, RegSetKeyValueW,
 };
 use windows::core::{HSTRING, PWSTR};
 
@@ -146,6 +146,33 @@ fn delete_tree(key: &str, what: &str) -> Result<bool, String> {
 
 pub fn has_uninstall_entry() -> bool {
     get_sz(HKEY_LOCAL_MACHINE, UNINSTALL, "UninstallString").is_some()
+}
+
+const SHELL_PROGRAMS: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\ShellPrograms";
+/// Read by userinit.exe for a shell other than Explorer: without it the Welcome screen goes as soon
+/// as the shell's process starts, and seconds of an empty screen show.
+const ENDS_WELCOME: &str = "HandlesShellDesktopSwitchEvent";
+
+/// Tells Windows that the shell started by `shell`, the exact text of the `Shell` value, takes the
+/// Welcome screen away itself once it is drawn (`welcome_screen`). Under HKLM (elevated only).
+pub fn set_ends_welcome(shell: &str) -> Result<(), String> {
+    set_dword(HKEY_LOCAL_MACHINE, &format!(r"{SHELL_PROGRAMS}\{shell}"), ENDS_WELCOME, 1)
+}
+
+/// Removes what `set_ends_welcome` wrote. A path is a chain of keys: those that hold something
+/// else stay.
+pub fn delete_ends_welcome(shell: &str) -> Result<bool, String> {
+    let had = delete(HKEY_LOCAL_MACHINE, &format!(r"{SHELL_PROGRAMS}\{shell}"), ENDS_WELCOME)?;
+    let mut path = shell;
+    while !path.is_empty() {
+        // SAFETY: deletes one key, and only when it has no key under it.
+        let rc = unsafe { RegDeleteKeyW(HKEY_LOCAL_MACHINE, &HSTRING::from(format!(r"{SHELL_PROGRAMS}\{path}"))) };
+        if rc.is_err() {
+            break;
+        }
+        path = path.rsplit_once('\\').map_or("", |(parent, _)| parent);
+    }
+    Ok(had)
 }
 
 /// Lets explorust.exe keep Windows' app list up to date when Explorer is not the shell (why:

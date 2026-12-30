@@ -91,10 +91,13 @@ impl Owned {
         unsafe { WaitForSingleObject(self.0, ms) == WAIT_OBJECT_0 }
     }
 
+    pub fn open_for_wait(name: &str) -> Option<Self> {
+        // SAFETY: the returned handle is closed by the owner.
+        unsafe { OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, false, &HSTRING::from(name)) }.ok().map(Self)
+    }
+
     pub fn is_signalled(name: &str) -> bool {
-        // SAFETY: the returned handle, when present, is closed by the owner.
-        unsafe { OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, false, &HSTRING::from(name)) }
-            .is_ok_and(|handle| Self(handle).wait(0))
+        Self::open_for_wait(name).is_some_and(|event| event.wait(0))
     }
 
     pub fn signal(&self) -> Result<(), String> {
