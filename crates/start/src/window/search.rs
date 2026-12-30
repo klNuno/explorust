@@ -109,6 +109,16 @@ pub fn reset_input() {
     HIGH_SURROGATE.set(None);
 }
 
+fn qpc_freq() -> i64 {
+    static FREQ: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    *FREQ.get_or_init(|| {
+        let mut freq = 0;
+        // SAFETY: writes the constant boot frequency into a local.
+        let _ = unsafe { QueryPerformanceFrequency(&mut freq) };
+        freq.max(1)
+    })
+}
+
 fn qpc() -> i64 {
     let mut v = 0;
     // SAFETY: writes the counter into a local.
@@ -133,10 +143,6 @@ fn next_vblank(at: i64) -> Option<(i64, i64)> {
     Some((v, period))
 }
 
-/// How long a key waits for explorust-index's rows before its frame is drawn without them: the
-/// pipe answers in 1 to 8 ms while apps rank, so most keys show their files in their own frame.
-const MFT_WAIT_MS: f32 = 6.0;
-
 fn to_entries(s: &crate::scene::Start, hits: Vec<crate::index::FileHit>) -> Vec<crate::scene::FileEntry> {
     hits.into_iter()
         .map(|h| crate::scene::FileEntry {
@@ -151,40 +157,37 @@ fn to_entries(s: &crate::scene::Start, hits: Vec<crate::index::FileHit>) -> Vec<
         .collect()
 }
 
-/// Waits up to `MFT_WAIT_MS` after `t0` for the MFT rows of `generation` and adds them; other file
-/// batches that come meanwhile are handled as usual. True when the rows came.
-fn wait_mft_rows(hwnd: HWND, generation: u64, t0: Instant) -> bool {
-    let up = MFT.with(|m| m.borrow().as_ref().is_some_and(Mft::up));
-    if !up {
-        return false;
-    }
+/// Drains any file batches already queued for `generation` without waiting: apps and settings
+/// draw at once on every keystroke, and files that are not here yet paint when their message lands.
+fn drain_mft_rows(hwnd: HWND, generation: u64) -> bool {
     let mut msg = MSG::default();
-    while t0.elapsed().as_secs_f32() * 1000.0 < MFT_WAIT_MS {
-        // SAFETY: takes only the file batches posted to this window; the box is made by `index::post`.
-        if unsafe { PeekMessageW(&mut msg, Some(hwnd), crate::index::WM_FILES, crate::index::WM_FILES, PM_REMOVE) }.as_bool() {
-            // SAFETY: made by Box::into_raw in a worker and posted once.
-            let b = *unsafe { Box::from_raw(msg.lParam.0 as *mut Batch) };
-            if b.source == "mft" && b.generation == generation {
-                return with(|s| {
-                    let e = to_entries(s, b.hits);
-                    s.add_files(generation, e, false)
-                })
-                .unwrap_or(false);
+    let mut got_mft = false;
+    // SAFETY: takes only already-posted file batches for this window; each box comes from `index::post`.
+    while unsafe { PeekMessageW(&mut msg, Some(hwnd), crate::index::WM_FILES, crate::index::WM_FILES, PM_REMOVE) }.as_bool() {
+        // SAFETY: made by Box::into_raw in a worker and posted once.
+        let b = *unsafe { Box::from_raw(msg.lParam.0 as *mut Batch) };
+        if b.source == "mft" && b.generation == generation {
+            if with(|s| {
+                let e = to_entries(s, b.hits);
+                s.add_files(generation, e, false)
+            })
+            .unwrap_or(false)
+            {
+                got_mft = true;
             }
+        } else {
             // The key's frame follows: no draw of its own.
             apply_files(b, false);
-        } else {
-            std::thread::yield_now();
         }
     }
-    false
+    got_mft
 }
 
 pub(super) fn answer(key: &str, edit: impl FnOnce(&mut crate::edit::Edit, &str) -> String) {
-    let mut freq = 0;
-    // SAFETY: writes the frequency into a local.
-    let _ = unsafe { QueryPerformanceFrequency(&mut freq) };
-    let ms = |a: i64, b: i64| (b - a) as f32 * 1000.0 / freq.max(1) as f32;
+    // Finish any opening slide at once so its vsync wait never delays typing.
+    super::snap_opening();
+    let freq = qpc_freq();
+    let ms = |a: i64, b: i64| (b - a) as f32 * 1000.0 / freq as f32;
     let q0 = qpc();
     // SAFETY: the time of the key message being handled and the tick now, both in ms.
     let queued = unsafe { (GetTickCount() as i32).wrapping_sub(GetMessageTime()) };
@@ -233,8 +236,8 @@ pub(super) fn answer(key: &str, edit: impl FnOnce(&mut crate::edit::Edit, &str) 
         log::line(&format!("search key {key}, {typed} typed: queue {} ms, ranked {ranked:.2} ms, frame left to the queued key ({n} so far)", queued.max(0)));
         return;
     }
-    let rows = !q.trim().is_empty() && wait_mft_rows(hwnd, generation, t0);
-    let waited = t0.elapsed().as_secs_f32() * 1000.0;
+    let rows = !q.trim().is_empty() && drain_mft_rows(hwnd, generation);
+    let ready = t0.elapsed().as_secs_f32() * 1000.0;
     let Some(Some((coalesced, apps, settings, calc, files_n))) = with(|s| {
         let coalesced = s.pending_search_keys;
         if let Err(e) = s.draw() {
@@ -257,7 +260,7 @@ pub(super) fn answer(key: &str, edit: impl FnOnce(&mut crate::edit::Edit, &str) 
     let total = queued + frame + since_oldest;
     log::line(&format!(
         "search key {key}, {typed} typed: queue {queued} ms, ranked {ranked:.2} ms, mft rows {}, presented {present:.1} ms, shown at the vblank {frame:.1} ms (refresh {refresh:.1} ms), key to frame {total:.1} ms{}{}; apps {apps}, settings {settings}, files {files_n}{}",
-        if rows { format!("in this frame at {waited:.1} ms") } else { format!("not in this frame (waited {waited:.1} ms)") },
+        if rows { format!("in this frame at {ready:.1} ms") } else { "async".into() },
         coalesced.map(|(n, _)| format!(" from the oldest of {} keys ({since_oldest:.0} ms before this one)", n + 1)).unwrap_or_default(),
         if total <= 16.0 { "" } else { " (over 16)" },
         if calc { ", calculator" } else { "" }
@@ -310,11 +313,9 @@ fn apply_files(b: Batch, draw: bool) {
     let Some(generation) = shown else { return };
     let drawn = t.elapsed().as_secs_f32() * 1000.0;
     if b.source == "mft" && n > 0 && draw {
-        let mut freq = 0;
-        // SAFETY: writes the frequency into a local.
-        let _ = unsafe { QueryPerformanceFrequency(&mut freq) };
+        let freq = qpc_freq();
         let now = qpc();
-        let wait = next_vblank(now).map_or(0.0, |(v, _)| (v - now) as f32 * 1000.0 / freq.max(1) as f32);
+        let wait = next_vblank(now).map_or(0.0, |(v, _)| (v - now) as f32 * 1000.0 / freq as f32);
         mft_timed(generation, after + drawn + wait, n, &format!("a later frame (batch at {after:.1} ms, drawn {drawn:.1} ms)"));
     } else if n > 0 || b.done {
         log::line(&format!(
@@ -376,15 +377,21 @@ fn run(what: Do) {
             folder_action(move || sources::shell_execute(&format!("shell:AppsFolder\\{aumid}"), Some("openfilelocation"), None));
         }
         Do::App(aumid, a @ (Act::Pin | Act::Unpin)) => {
-            with(|s| {
+            let pins = with(|s| {
                 if a == Act::Pin {
                     s.pins.push(aumid.clone());
                 } else {
                     s.pins.retain(|p| !p.eq_ignore_ascii_case(&aumid));
                 }
-                apps::save_pins(&s.pins);
                 s.dirty = true;
+                s.pins.clone()
             });
+            if let Some(pins) = pins {
+                background("save pins", move || {
+                    apps::save_pins(&pins);
+                    Ok(())
+                });
+            }
             super::redraw();
             log::line(&format!("search action {}: {aumid}", if a == Act::Pin { "pin" } else { "unpin" }));
         }

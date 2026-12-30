@@ -144,6 +144,16 @@ fn moving() -> bool {
     OPENING.with_borrow(Option::is_some) || with(|s| s.moving()) == Some(true)
 }
 
+fn input_queued() -> bool {
+    let mut msg = MSG::default();
+    // SAFETY: inspects this thread's queue without removing messages.
+    unsafe {
+        PeekMessageW(&mut msg, None, WM_KEYFIRST, WM_KEYLAST, PM_NOREMOVE | PM_NOYIELD).as_bool()
+            || PeekMessageW(&mut msg, None, index::WM_FILES, index::WM_FILES, PM_NOREMOVE | PM_NOYIELD).as_bool()
+            || PeekMessageW(&mut msg, None, bus::MSG_COMMAND, bus::MSG_COMMAND, PM_NOREMOVE | PM_NOYIELD).as_bool()
+    }
+}
+
 /// One frame of everything that moves, then the wait for the screen to show it.
 fn frame(last: &mut Option<Instant>) {
     /// The first step of a movement, which has no frame before it.
@@ -161,8 +171,10 @@ fn frame(last: &mut Option<Instant>) {
             s.settle();
         }
     });
-    // SAFETY: waits for DWM's next composition.
-    let _ = unsafe { DwmFlush() };
+    if !input_queued() {
+        // SAFETY: waits for DWM's next composition.
+        let _ = unsafe { DwmFlush() };
+    }
 }
 
 /// Moves the opening window one step up.
@@ -185,6 +197,13 @@ fn slide() {
 /// The window goes somewhere else, or away: it no longer slides to where it was opening.
 fn end_opening() {
     OPENING.take();
+}
+
+/// Snaps an in-progress opening slide to its resting position so typing is never delayed by it.
+pub(super) fn snap_opening() {
+    let Some(o) = OPENING.take() else { return };
+    // SAFETY: moves our own window to its target position; no state is borrowed.
+    let _ = unsafe { SetWindowPos(menu_hwnd(), None, o.at.0, o.at.1, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) };
 }
 
 fn create() -> windows_core::Result<()> {

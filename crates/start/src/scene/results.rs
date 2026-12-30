@@ -186,11 +186,38 @@ impl Start {
         self.scroll_at_once(0.0);
     }
 
-    /// Adds a batch of files from the index; false when it belongs to an older query.
-    pub fn add_files(&mut self, generation: u64, files: Vec<FileEntry>, done: bool) -> bool {
+    fn visible_signature(&self) -> (Option<usize>, bool, Vec<(u8, usize, String, bool)>) {
+        let rows = self
+            .found
+            .rows
+            .iter()
+            .map(|r| match *r {
+                Row::BestHeader => (0, 0, String::new(), false),
+                Row::Header(k) => (1, k as usize, String::new(), false),
+                Row::Item(h) if matches!(h.kind, Kind::File | Kind::Folder) => {
+                    let (path, icon) = self
+                        .found
+                        .files
+                        .get(h.index)
+                        .map_or((String::new(), false), |f| (f.path.clone(), f.icon.is_some()));
+                    (2, h.kind as usize, path, icon)
+                }
+                Row::Item(h) => (3, (h.kind as usize) << 16 | h.index, String::new(), false),
+            })
+            .collect();
+        (self.found.sel, self.found.rows.is_empty() && self.found.files_done, rows)
+    }
+
+    /// Adds a batch of files from the index; false when it belongs to an older query or nothing visible changed.
+    pub fn add_files(&mut self, generation: u64, mut files: Vec<FileEntry>, done: bool) -> bool {
         if generation != self.found.generation || self.view != View::Search {
             return false;
         }
+        // Keep retained matching rows until a non-empty batch or the final empty reply lands.
+        if self.found.files_stale && files.is_empty() && !done {
+            return false;
+        }
+        let before = self.visible_signature();
         let keep = self.selected();
         // The first row is the best match and stays the first row; a row the arrows moved to, or
         // one of whose buttons they are on, stays selected by its path, since the merge reorders the
@@ -201,7 +228,24 @@ impl Start {
             .and_then(|h| self.found.files.get(h.index))
             .map(|f| f.path.clone());
         if self.found.files_stale {
-            self.found.files.clear();
+            // Carry over already-loaded icons and type names so rows staying on screen do not flash.
+            let prior: Vec<(String, Option<ID2D1Bitmap1>, String)> = self
+                .found
+                .files
+                .drain(..)
+                .filter(|e| e.icon.is_some() || !e.type_text.is_empty())
+                .map(|e| (e.path, e.icon, e.type_text))
+                .collect();
+            for e in &mut files {
+                if let Some((_, icon, type_text)) = prior.iter().find(|(p, _, _)| p.eq_ignore_ascii_case(&e.path)) {
+                    if e.icon.is_none() && icon.is_some() {
+                        e.icon = icon.clone();
+                    }
+                    if e.type_text.is_empty() && !type_text.is_empty() {
+                        e.type_text = type_text.clone();
+                    }
+                }
+            }
             self.found.files_stale = false;
         }
         // A row shown first without an icon (explorust-index's first batch) takes the icon of the
@@ -223,9 +267,12 @@ impl Start {
             (k, _) if moved => k,
             _ => None,
         };
-        self.found.files_done = done;
+        self.found.files_done = self.found.files_done || done;
         self.rebuild_rows(keep);
         self.keep_in_bounds();
+        if self.visible_signature() == before {
+            return false;
+        }
         self.dirty = true;
         true
     }
@@ -286,36 +333,38 @@ impl Start {
         self.focus_search();
         self.found.sel = search::next_item(&self.found.rows, self.found.sel, dir);
         let Some(i) = self.found.sel else { return };
-        let boxes = self.result_boxes();
+        let Some(cur) = self.row_rect(i) else { return };
         // With the heading above it, when it is the first of its group.
-        let top = if matches!(self.found.rows[i - 1], Row::Item(_)) { boxes[i].y } else { boxes[i - 1].y };
-        self.reveal(top, boxes[i].bottom());
+        let top = if matches!(self.found.rows[i - 1], Row::Item(_)) {
+            cur.y
+        } else {
+            self.row_rect(i - 1).map_or(cur.y, |b| b.y)
+        };
+        self.reveal(top, cur.bottom());
     }
 
-    /// The box of every row in the list's content. The best match needs no heading.
-    fn result_boxes(&self) -> Vec<Rect> {
-        let mut y = 0.0;
-        let heights = self.found.rows.iter().enumerate().map(|(i, row)| match row {
+    fn row_height(i: usize, row: Row) -> f32 {
+        match row {
             Row::BestHeader => 0.0,
             Row::Header(_) => L::HEADING_H,
             Row::Item(_) if i == 1 => L::HERO_H,
             Row::Item(_) => L::ROW_H,
-        });
-        heights
-            .map(|h| {
-                y += h;
-                Rect::new(0.0, y - h, L::CONTENT_W, h)
-            })
-            .collect()
+        }
+    }
+
+    fn row_rect(&self, index: usize) -> Option<Rect> {
+        let row = *self.found.rows.get(index)?;
+        let y: f32 = self.found.rows[..index].iter().enumerate().map(|(i, &r)| Self::row_height(i, r)).sum();
+        Some(Rect::new(0.0, y, L::CONTENT_W, Self::row_height(index, row)))
     }
 
     pub(super) fn results_height(&self) -> f32 {
-        self.result_boxes().last().map_or(0.0, Rect::bottom)
+        self.found.rows.iter().enumerate().map(|(i, &r)| Self::row_height(i, r)).sum()
     }
 
     /// Result row `i` where it is drawn now.
     pub fn result_box(&self, i: usize) -> Option<Rect> {
-        Some(self.on_screen(*self.result_boxes().get(i)?))
+        Some(self.on_screen(self.row_rect(i)?))
     }
 
     pub(super) fn hit_results(&self, x: f32, y: f32) -> Hit {
@@ -403,8 +452,11 @@ impl Start {
             self.paint.write(&self.paint.fonts.row, self.s.no_results, x, list.right(), list.y + 27.0, TEXT_SECOND);
         }
         let current = self.current();
-        for (i, (row, b)) in self.found.rows.iter().zip(self.result_boxes()).enumerate() {
-            let b = self.on_screen(b);
+        let mut y = 0.0;
+        for (i, row) in self.found.rows.iter().enumerate() {
+            let h = Self::row_height(i, *row);
+            let b = self.on_screen(Rect::new(0.0, y, L::CONTENT_W, h));
+            y += h;
             if b.bottom() < list.y || b.y > list.bottom() {
                 continue;
             }
