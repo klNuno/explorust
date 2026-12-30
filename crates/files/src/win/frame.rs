@@ -97,12 +97,10 @@ fn resolve_new_tab(hwnd: HWND, folder: crate::start_folder::StartFolder, queue: 
         log::line(&format!("new tab: no resolver thread: {e}"));
     }
 }
-const TIMER_SEARCH: usize = 2;
 const TIMER_CLIPBOARD_NOTICE: usize = 3;
 const TIMER_ADDRESS_SCROLL: usize = 4;
 const TIMER_TIP: usize = 5;
 const TIMER_REVEAL: usize = 6;
-const SEARCH_DELAY_MS: u32 = 125;
 const ADDRESS_SCROLL_INTERVAL_MS: u32 = 30;
 
 pub struct Frame {
@@ -138,7 +136,6 @@ pub struct Frame {
     extras_for: Option<extras::Made>,
     extra_spans: Vec<L::HitSpan>,
     selection_changes: usize,
-    search_timer: bool,
     search_worker: Option<search::Worker>,
     operations: Option<operations::Worker>,
     clipboard_notice: Option<menu::TrackingTip>,
@@ -415,7 +412,6 @@ pub fn create(place: &Pidl, x: i32, y: i32, reload_folder: Arc<Mutex<Option<Stri
             extras_for: None,
             extra_spans: Vec::new(),
             selection_changes: 0,
-            search_timer: false,
             search_worker: None,
             operations: None,
             clipboard_notice: None,
@@ -845,7 +841,7 @@ impl Frame {
             t.show(true);
         }
         self.sync_edit();
-        self.submit_search();
+        self.submit_search(true);
         self.title();
         self.tell_list();
     }
@@ -876,7 +872,7 @@ impl Frame {
         }
         self.sync_edit();
         if active_closed {
-            self.submit_search();
+            self.submit_search(true);
             self.tell_list();
         }
         self.title();
@@ -1575,7 +1571,7 @@ impl Frame {
             VK_RETURN => {
                 if searching {
                     self.end_edit();
-                    self.submit_search();
+                    self.submit_search(true);
                     self.focus_view();
                 } else {
                     let text = self.addresses.selected().map(str::to_owned).unwrap_or_else(|| e.text());
@@ -1715,10 +1711,6 @@ impl Frame {
     }
 
     fn cancel_search_work(&mut self) {
-        self.search_timer = false;
-        unsafe {
-            let _ = KillTimer(Some(self.hwnd), TIMER_SEARCH);
-        }
         if let Some(worker) = &self.search_worker {
             worker.cancel();
         }
@@ -1751,7 +1743,7 @@ impl Frame {
         if self.tab().is_none_or(|tab| tab.query == query) {
             return;
         }
-        self.suspend_search();
+        self.cancel_search_work();
         let tab = &mut self.tabs[self.active];
         let first = tab.query.is_empty();
         tab.query = query;
@@ -1759,20 +1751,13 @@ impl Frame {
         if first {
             self.tell_list();
         }
-        self.search_timer = unsafe { SetTimer(Some(self.hwnd), TIMER_SEARCH, SEARCH_DELAY_MS, None) } != 0;
-        if !self.search_timer {
-            self.submit_search();
-        }
+        self.submit_search(false);
     }
 
-    fn submit_search(&mut self) {
-        self.search_timer = false;
-        unsafe {
-            let _ = KillTimer(Some(self.hwnd), TIMER_SEARCH);
-        }
+    fn submit_search(&mut self, immediate: bool) {
         let Some(tab) = self.tabs.get_mut(self.active).filter(|tab| !tab.query.is_empty()) else { return };
         let Some(folder) = tab.history.current().cloned() else { return };
-        tab.invalidate_search(true);
+        tab.bump_search_generation();
         tab.begin_search();
         let request = search::Request {
             tab: tab.id,
@@ -1780,6 +1765,7 @@ impl Frame {
             folder,
             path: tab.path.clone(),
             query: tab.query.trim().to_owned(),
+            immediate,
         };
         if self.search_worker.is_none() {
             match search::Worker::new(self.hwnd) {
@@ -2337,14 +2323,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_CLIPBOARDUPDATE => {
                 with(hwnd, |f| f.draw());
-                LRESULT(0)
-            }
-            WM_TIMER if wp.0 == TIMER_SEARCH => {
-                with(hwnd, |f| {
-                    if f.search_timer {
-                        f.submit_search();
-                    }
-                });
                 LRESULT(0)
             }
             search::MSG_RESULTS => {

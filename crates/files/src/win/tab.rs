@@ -423,8 +423,12 @@ impl Tab {
         self.invalidate_search(active);
     }
 
-    pub fn invalidate_search(&mut self, active: bool) {
+    pub fn bump_search_generation(&mut self) {
         self.generation = self.generation.wrapping_add(1);
+    }
+
+    pub fn invalidate_search(&mut self, active: bool) {
+        self.bump_search_generation();
         self.dismiss_results(active);
     }
 
