@@ -50,3 +50,7 @@ cargo build --release --target x86_64-pc-windows-gnu
 ```
 
 `tools/package.sh` builds the signed installer `dist/explorust-setup.exe`. It needs your own code-signing key: `explorust-keys.exe` runs with uiAccess, which Windows only allows for a signed exe in Program Files.
+
+## License
+
+[MIT](LICENSE). Code and data from other projects keep their own: `crates/uwp-host` is MIT OR Apache-2.0, `crates/panels/data` holds Unicode data under the Unicode License.
