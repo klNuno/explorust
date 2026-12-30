@@ -32,23 +32,36 @@ pub struct Settings {
     pub color: u32,
 }
 
-/// Decoded wallpaper bitmap transferred from the worker thread to Progman, or `None` when the
+/// Decoded wallpaper bitmap transferred from the worker thread to Progman, or empty when the
 /// desktop uses a solid background color (zero bitmap memory).
 pub struct Frame {
     pub area: Rect,
-    bmp: Option<OwnedBitmap>,
+    bmp: OwnedBitmap,
 }
 
-struct OwnedBitmap(HBITMAP);
+struct OwnedBitmap(std::sync::atomic::AtomicIsize);
 
-// SAFETY: an unselected HBITMAP GDI handle can be created on a worker thread and selected into
-// Progman's memory DC on the UI thread; ownership transfers uniquely through `Box<Frame>`.
-unsafe impl Send for OwnedBitmap {}
+impl OwnedBitmap {
+    fn none() -> Self {
+        Self(std::sync::atomic::AtomicIsize::new(0))
+    }
+
+    fn new(bmp: HBITMAP) -> Self {
+        Self(std::sync::atomic::AtomicIsize::new(bmp.0 as isize))
+    }
+
+    fn take(&self) -> Option<HBITMAP> {
+        let raw = self.0.swap(0, std::sync::atomic::Ordering::AcqRel);
+        (raw != 0).then_some(HBITMAP(raw as *mut _))
+    }
+}
 
 impl Drop for OwnedBitmap {
     fn drop(&mut self) {
-        // SAFETY: self exclusively owns this unselected HBITMAP.
-        let _ = unsafe { DeleteObject(self.0.into()) };
+        if let Some(bmp) = self.take() {
+            // SAFETY: self exclusively owns this unselected HBITMAP.
+            let _ = unsafe { DeleteObject(bmp.into()) };
+        }
     }
 }
 
@@ -140,7 +153,7 @@ pub fn render(s: &Settings, monitors: &[Rect], virt: Rect) -> Frame {
     let h = virt.h.max(1);
     let area = Rect::new(virt.x, virt.y, w, h);
     let Some(path) = &s.path else {
-        return Frame { area, bmp: None };
+        return Frame { area, bmp: OwnedBitmap::none() };
     };
     let bmi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
@@ -158,14 +171,14 @@ pub fn render(s: &Settings, monitors: &[Rect], virt: Rect) -> Frame {
     // SAFETY: creates a top-down 24bpp BGR DIB section directly so WIC decodes into the final
     // GDI backing store without an intermediate heap Vec<u8> allocation.
     let bmp = match unsafe { CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) } {
-        Ok(bmp) if !bits.is_null() => OwnedBitmap(bmp),
+        Ok(bmp) if !bits.is_null() => OwnedBitmap::new(bmp),
         Ok(bmp) => {
             let _ = unsafe { DeleteObject(bmp.into()) };
-            return Frame { area, bmp: None };
+            return Frame { area, bmp: OwnedBitmap::none() };
         }
         Err(e) => {
             log::line(&format!("wallpaper DIB {w}x{h} failed: {e}"));
-            return Frame { area, bmp: None };
+            return Frame { area, bmp: OwnedBitmap::none() };
         }
     };
     let stride = stride_24bpp(w);
@@ -175,9 +188,9 @@ pub fn render(s: &Settings, monitors: &[Rect], virt: Rect) -> Frame {
     fill_bgr(pixels, w as usize, h as usize, stride, bgr(s.color));
     if let Err(e) = draw_image(pixels, area, stride, path, s.fit, monitors) {
         log::line(&format!("wallpaper {path:?} not drawn: {e}"));
-        return Frame { area, bmp: None };
+        return Frame { area, bmp: OwnedBitmap::none() };
     }
-    Frame { area, bmp: Some(bmp) }
+    Frame { area, bmp }
 }
 
 fn draw_image(
@@ -256,10 +269,8 @@ pub struct Surface {
 }
 
 impl Surface {
-    pub fn new(mut frame: Frame) -> Option<Surface> {
-        let owned = frame.bmp.take()?;
-        let bmp = owned.0;
-        std::mem::forget(owned);
+    pub fn new(frame: &Frame) -> Option<Surface> {
+        let bmp = frame.bmp.take()?;
         // SAFETY: selects the owned 24bpp DIB into a fresh memory DC; Drop restores and frees both.
         unsafe {
             let dc = CreateCompatibleDC(None);

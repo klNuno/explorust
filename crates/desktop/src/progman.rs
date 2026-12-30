@@ -359,7 +359,7 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             let frame = unsafe { Box::from_raw(lp.0 as *mut Frame) };
             let current = with(|s| s.generation == wp.0).unwrap_or(false);
             if current {
-                let sf = Surface::new(*frame);
+                let sf = Surface::new(&frame);
                 log::line(&format!("wallpaper shown: {}", sf.is_some()));
                 with(|s| s.surface = sf);
                 // SAFETY: repaints this window and the view over it.
