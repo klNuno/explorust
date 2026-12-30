@@ -121,7 +121,7 @@ fn run_sessions(rx: &mpsc::Receiver<SiteChange<Site>>, wake: &Arc<Wake>) {
             }
             if let Some(changes) = &s.changes {
                 directory_event = Some(WAIT_OBJECT_0.0 + len as u32);
-                events[len] = changes.0;
+                events[len] = changes.handle();
                 len += 1;
             }
         }
@@ -209,10 +209,14 @@ impl Session {
     }
 
     fn changed(&mut self) {
-        if self.changes.as_ref().is_some_and(|c| !c.rearm()) {
-            self.changes = None;
+        let Some(changes) = self.changes.as_mut() else {
+            return;
+        };
+        match changes.poll() {
+            Ok(true) => self.refresh = true,
+            Ok(false) => {}
+            Err(()) => self.changes = None,
         }
-        self.refresh = true;
     }
 
     fn refresh_owner(&mut self) {
