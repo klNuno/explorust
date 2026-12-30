@@ -4,7 +4,7 @@ members = ["crates/bus", "crates/logfile", "crates/taskbar", "crates/desktop", "
 
 [workspace.package]
 edition = "2024"
-version = "0.2.3"
+version = "0.2.4"
 publish = false
 
 [workspace.dependencies]
