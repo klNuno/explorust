@@ -490,15 +490,28 @@ pub enum Preparation {
     Failed,
 }
 
-/// Rebuild the initial tab while keeping its prepared frame hidden.
-pub fn retarget_spare(hwnd: HWND, place: &Pidl, requested: Instant) -> bool {
+/// Retarget the initial tab while keeping its prepared frame and ExplorerBrowser alive.
+pub fn retarget_spare(hwnd: HWND, place: &Pidl, selection: Option<Pidl>, requested: Instant) -> bool {
     with(hwnd, |f| {
         f.parked = true;
         f.initial_view_themed = false;
+        f.initial_navigation_failed = false;
         f.opened = Some(requested);
-        f.tabs.clear();
+        f.select = selection;
         f.icons.clear();
         f.active = 0;
+        if let Some(tab) = f.tabs.first_mut() {
+            tab.history.clear();
+            tab.title.clear();
+            tab.crumbs.clear();
+            tab.item = None;
+            tab.path = None;
+            tab.clear_search(false);
+            if tab.browse(place).is_ok() {
+                return true;
+            }
+        }
+        f.tabs.clear();
         f.add_tab(place).is_ok()
     }).unwrap_or(false)
 }
@@ -571,7 +584,10 @@ fn cloak(hwnd: HWND, hide: bool) {
 
 /// Selects `item` (absolute) once the active tab shows its folder.
 pub fn select_after(hwnd: HWND, item: Pidl) {
-    with(hwnd, |f| f.select = Some(item));
+    with(hwnd, |f| {
+        f.select = Some(item);
+        f.select_pending();
+    });
 }
 
 /// The file system path (if any) and the display name of the folder `hwnd` shows.
@@ -2271,14 +2287,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 if !IsWindowVisible(hwnd).as_bool() {
                     return DefWindowProcW(hwnd, msg, wp, lp);
                 }
+                let active = (wp.0 & 0xffff) != 0;
                 let cookie = with(hwnd, |f| {
-                    f.window_active = (wp.0 & 0xffff) != 0;
+                    let changed = f.window_active != active;
+                    f.window_active = active;
                     f.hide_tip();
-                    f.draw();
+                    if changed {
+                        f.draw();
+                    }
                     f.sw_cookie
                 });
                 if let Some(Some(c)) = cookie {
-                    shellwindows::activated(c, (wp.0 & 0xffff) != 0);
+                    shellwindows::activated(c, active);
                 }
                 DefWindowProcW(hwnd, msg, wp, lp)
             }

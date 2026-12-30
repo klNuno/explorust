@@ -34,7 +34,7 @@ mod web_browser;
 
 use crate::handover;
 use crate::placement::Placement;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::{Arc, Mutex, Weak};
 use views::{Destination, Open, Windows};
 use std::time::{Duration, Instant};
@@ -48,9 +48,11 @@ use windows_core::HSTRING;
 
 const TIMER_SPARE: usize = 1;
 const SPARE_DELAY_MS: u32 = 800;
+pub(super) const MSG_REARM_SPARE: u32 = WM_APP + 0x133;
 
 thread_local! {
     static VIEWS: RefCell<Option<Arc<Windows>>> = const { RefCell::new(None) };
+    static PREWARM_ENABLED: Cell<bool> = const { Cell::new(false) };
 }
 
 static RUNNING: Mutex<Weak<Windows>> = Mutex::new(Weak::new());
@@ -141,6 +143,12 @@ unsafe extern "system" fn cmd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 clipboard::execute(wp.0);
                 LRESULT(0)
             }
+            MSG_REARM_SPARE => {
+                if PREWARM_ENABLED.with(Cell::get) {
+                    let _ = SetTimer(Some(hwnd), TIMER_SPARE, SPARE_DELAY_MS, None);
+                }
+                LRESULT(0)
+            }
             WM_TIMER if wp.0 == TIMER_SPARE => {
                 let _ = KillTimer(Some(hwnd), TIMER_SPARE);
                 VIEWS.with(|views| {
@@ -214,6 +222,7 @@ pub fn run_with_initial(initial: Option<&str>) {
     let windows = Windows::new(cmd);
     *RUNNING.lock().unwrap() = Arc::downgrade(&windows);
     VIEWS.with(|views| *views.borrow_mut() = Some(windows.clone()));
+    PREWARM_ENABLED.with(|enabled| enabled.set(initial.is_none()));
     log::line(&format!("files: listening in {:.1} ms", t0.elapsed().as_secs_f64() * 1000.0));
     if let Some(path) = initial {
         request_open(Destination::Path(path.to_owned(), false), Instant::now(), 0);
