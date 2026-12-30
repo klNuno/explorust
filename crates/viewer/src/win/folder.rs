@@ -33,25 +33,27 @@ pub fn images(hwnd: HWND, dir: &str) -> Vec<String> {
         }
         let Some(en) = en else { return out };
         let mut items: Vec<(Child, String)> = Vec::new();
+        let mut batch = [std::ptr::null_mut(); 64];
         loop {
-            let mut one = [std::ptr::null_mut(); 1];
             let mut got = 0u32;
-            if en.Next(&mut one, Some(&mut got)).is_err() || got == 0 {
+            if en.Next(&mut batch, Some(&mut got)).is_err() || got == 0 {
                 break;
             }
-            let child = Child(one[0]);
-            let mut sr = STRRET::default();
-            if folder.GetDisplayNameOf(child.0, SHGDNF(SHGDN_INFOLDER.0 | SHGDN_FORPARSING.0), &mut sr).is_err() {
-                continue;
-            }
-            let mut name = PWSTR::null();
-            if StrRetToStrW(&mut sr, Some(child.0), &mut name).is_err() {
-                continue;
-            }
-            let s = name.to_string().unwrap_or_default();
-            CoTaskMemFree(Some(name.0 as _));
-            if is_image(&s) {
-                items.push((child, s));
+            for &raw in &batch[..got as usize] {
+                let child = Child(raw);
+                let mut sr = STRRET::default();
+                if folder.GetDisplayNameOf(child.0, SHGDNF(SHGDN_INFOLDER.0 | SHGDN_FORPARSING.0), &mut sr).is_err() {
+                    continue;
+                }
+                let mut name = PWSTR::null();
+                if StrRetToStrW(&mut sr, Some(child.0), &mut name).is_err() {
+                    continue;
+                }
+                let s = name.to_string().unwrap_or_default();
+                CoTaskMemFree(Some(name.0 as _));
+                if is_image(&s) {
+                    items.push((child, s));
+                }
             }
         }
         items.sort_by(|a, b| {
