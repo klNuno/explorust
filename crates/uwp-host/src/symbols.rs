@@ -220,10 +220,13 @@ pub(crate) fn fetch_in_background(stop: &dyn Fn() -> bool) -> Option<Result<(), 
     }
 }
 
-fn cache_pdb(module_name: &str, image_path: &Path, verbose: bool) -> Result<(PathBuf, PathBuf), SymbolError> {
-    let image =
-        fs::read(&image_path).map_err(|error| format!("read {}: {error}", image_path.display()))?;
-    let pe = object::File::parse(image.as_slice())
+static CACHED_PDBS: OnceLock<Mutex<HashMap<PathBuf, (PathBuf, PathBuf)>>> = OnceLock::new();
+
+fn read_codeview(image_path: &Path) -> Result<(String, [u8; 16], u32), SymbolError> {
+    let file =
+        fs::File::open(image_path).map_err(|error| format!("open {}: {error}", image_path.display()))?;
+    let cache = object::ReadCache::new(file);
+    let pe = object::File::parse(&cache)
         .map_err(|error| format!("parse {}: {error}", image_path.display()))?;
     let codeview = pe
         .pdb_info()
@@ -235,16 +238,29 @@ fn cache_pdb(module_name: &str, image_path: &Path, verbose: bool) -> Result<(Pat
             .ok_or("CodeView record has no PDB filename")?
             .to_string_lossy()
             .into_owned();
-    let key = symbol_key(codeview.guid(), codeview.age());
+    Ok((pdb_name, codeview.guid(), codeview.age()))
+}
+
+fn cache_pdb(module_name: &str, image_path: &Path, verbose: bool) -> Result<(PathBuf, PathBuf), SymbolError> {
+    let cached = CACHED_PDBS.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(entry) = cached.lock().unwrap_or_else(|e| e.into_inner()).get(image_path).cloned() {
+        return Ok(entry);
+    }
+    let (pdb_name, guid, age) = read_codeview(image_path)?;
+    let key = symbol_key(guid, age);
     let cache = symbol_cache()?.join(&pdb_name).join(&key);
     clean_downloads(&cache, &pdb_name, downloader_ended);
     let pdb_path = cache.join(&pdb_name);
     let manifest = cache.join("nickel-uwu-symbols.txt");
     let version = file_version(image_path).unwrap_or_else(|| "?".into());
-    if validate_pdb(&pdb_path, &key, codeview.age()).is_ok() {
+    if validate_pdb(&pdb_path, &key, age).is_ok() {
         if verbose {
             hlog!("phase=symbols module={module_name} version={version} pdb={pdb_name}/{key} result=cached");
         }
+        cached
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(image_path.to_path_buf(), (pdb_path.clone(), manifest.clone()));
         return Ok((pdb_path, manifest));
     }
     if pdb_path.exists() {
@@ -267,7 +283,7 @@ fn cache_pdb(module_name: &str, image_path: &Path, verbose: bool) -> Result<(Pat
         };
         attempt += 1;
         let tried = Instant::now();
-        let (failure, error) = match download_pdb(&pdb_name, &key, codeview.age(), &pdb_path, limit) {
+        let (failure, error) = match download_pdb(&pdb_name, &key, age, &pdb_path, limit) {
             Ok(()) => break,
             Err(failed) => failed,
         };
@@ -298,6 +314,10 @@ fn cache_pdb(module_name: &str, image_path: &Path, verbose: bool) -> Result<(Pat
         "phase=symbols module={module_name} result=downloaded in {} ms attempts={attempt}",
         started.elapsed().as_millis()
     );
+    cached
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(image_path.to_path_buf(), (pdb_path.clone(), manifest.clone()));
     Ok((pdb_path, manifest))
 }
 
