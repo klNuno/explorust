@@ -251,11 +251,8 @@ fn create() -> windows_core::Result<()> {
         let (scale, geometry) = placement.as_ref().map_or((scale, L::Geometry { rows: L::rows_for(0) }), |p| (p.scale, p.geometry));
         let mut start = Start::new(hwnd, scale, geometry, s, user_name())?;
         start.animate = render::kit::animations();
-        if let Some(L::Placement { pixels: (_, _, w, h), .. }) = placement
-            && let Err(e) = start.resize_surface(w as u32, h as u32)
-        {
-            log::line(&format!("start initial resize: {e}"));
-        }
+        // The surface gets its size at the first opening and keeps it from then on: under another
+        // bar with a Start of its own, that opening never comes.
         ST.set(Some(start));
         log::line(&format!("start: resident window ready, cloaked, scale {scale}, {}", if s.french { "fr" } else { "en" }));
         data::request();
