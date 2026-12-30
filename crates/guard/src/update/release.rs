@@ -1,16 +1,16 @@
 //! Which release may be installed, and what the update says of itself. No Windows calls.
 
-use super::json::{Json, quote};
+use super::json::quote;
+use fetch::Error;
 
 pub const SETUP: &str = "explorust-setup.exe";
 /// An installer is a few megabytes; nothing larger is one.
-const MOST_BYTES: f64 = 200.0 * 1024.0 * 1024.0;
+const MOST_BYTES: u64 = 200 << 20;
 
 pub struct Release {
     pub version: String,
     pub size: u64,
     pub sha256: [u8; 32],
-    pub notes: String,
 }
 
 /// `1.2.3`, with no sign, no leading zero and nothing after it.
@@ -23,28 +23,22 @@ pub fn version(text: &str) -> Option<[u32; 3]> {
     parts.next().is_none().then_some(version)
 }
 
-/// The release of GitHub's `answer`, when it is newer than `installed`.
-pub fn newer(answer: &str, installed: &str) -> Result<Option<Release>, String> {
-    let release = Json::parse(answer).ok_or("GitHub's answer is not a release")?;
-    let stable = |name| release.get(name).is_some_and(Json::is_false);
-    let tag = release.get("tag_name").and_then(Json::text).and_then(|tag| tag.strip_prefix('v')).unwrap_or_default();
-    let latest = version(tag).filter(|_| stable("draft") && stable("prerelease")).ok_or("Invalid stable release")?;
+/// The release `latest.txt` names, when it is newer than `installed`: `<version> <bytes> <sha256>`
+/// of its installer. What a later version may add after them is not read.
+pub fn newer(text: &str, installed: &str) -> Result<Option<Release>, String> {
+    let mut fields = text.split_ascii_whitespace();
+    let name = fields.next().unwrap_or_default();
+    let latest = version(name).ok_or("GitHub's answer is not a release")?;
+    let size = fields.next().and_then(|size| size.parse().ok()).filter(|size| (1..=MOST_BYTES).contains(size)).ok_or("Invalid installer size")?;
+    let sha256 = fields.next().and_then(digest).ok_or("Missing SHA-256 digest")?;
     if latest <= version(installed).ok_or("Invalid installed version")? {
         return Ok(None);
     }
-    let assets = release.get("assets").map(Json::list).unwrap_or_default();
-    let mut setups = assets.iter().filter(|asset| asset.get("name").and_then(Json::text) == Some(SETUP));
-    let (Some(setup), None) = (setups.next(), setups.next()) else {
-        return Err("Missing installer".into());
-    };
-    let sha256 = setup.get("digest").and_then(Json::text).and_then(digest).ok_or("Missing SHA-256 digest")?;
-    let size = setup.get("size").and_then(Json::number).filter(|size| (1.0..=MOST_BYTES).contains(size)).ok_or("Invalid installer size")?;
-    let notes = release.get("body").and_then(Json::text).unwrap_or_default().to_owned();
-    Ok(Some(Release { version: tag.to_owned(), size: size as u64, sha256, notes }))
+    Ok(Some(Release { version: name.to_owned(), size, sha256 }))
 }
 
 fn digest(text: &str) -> Option<[u8; 32]> {
-    let hex = text.strip_prefix("sha256:").filter(|hex| hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()))?;
+    let hex = Some(text).filter(|hex| hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()))?;
     let mut out = [0; 32];
     for (byte, pair) in out.iter_mut().zip(hex.as_bytes().as_chunks::<2>().0) {
         *byte = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
@@ -52,14 +46,18 @@ fn digest(text: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
-/// The line of `--update-status`.
-pub fn status(installed: &str, answer: Result<Option<Release>, String>) -> String {
-    let (latest, size, notes) = match &answer {
-        Err(error) => return format!("{{\"error\":{}}}", quote(error)),
-        Ok(Some(release)) => (release.version.as_str(), release.size, release.notes.as_str()),
-        Ok(None) => (installed, 0, ""),
+/// The line of `--update-status`. `answered` tells a server that refused from a network that is down.
+pub fn status(installed: &str, answer: Result<Option<Release>, Error>) -> String {
+    let (latest, size) = match &answer {
+        Err(error) => {
+            // 407 is the proxy of a company.
+            let answered = matches!(error, Error::Status(status) if *status != 407) || matches!(error, Error::Body(_));
+            return format!("{{\"error\":{},\"answered\":{answered}}}", quote(&error.to_string()));
+        }
+        Ok(Some(release)) => (release.version.as_str(), release.size),
+        Ok(None) => (installed, 0),
     };
-    format!("{{\"installed\":{},\"latest\":{},\"size\":{size},\"notes\":{}}}", quote(installed), quote(latest), quote(notes))
+    format!("{{\"installed\":{},\"latest\":{},\"size\":{size}}}", quote(installed), quote(latest))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -108,18 +106,10 @@ pub fn outcome(code: u32) -> Result<(), String> {
 mod tests {
     use super::*;
 
-    const HASH: &str = "sha256:00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+    const HASH: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
 
-    fn asset(name: &str, digest: &str, size: &str) -> String {
-        format!(r#"{{"name":"{name}","digest":"{digest}","size":{size}}}"#)
-    }
-
-    fn answer(tag: &str, draft: &str, prerelease: &str, assets: &str) -> String {
-        format!(r#"{{"tag_name":"{tag}","draft":{draft},"prerelease":{prerelease},"body":"Fixes\r\n- one","assets":[{assets}]}}"#)
-    }
-
-    fn good(tag: &str) -> String {
-        answer(tag, "false", "false", &asset(SETUP, HASH, "4100000"))
+    fn good(version: &str) -> String {
+        format!("{version} 4100000 {HASH}\n")
     }
 
     fn refusal(answer: &str) -> String {
@@ -128,48 +118,41 @@ mod tests {
 
     #[test]
     fn versions_compare_as_numbers_and_never_go_down() {
-        let release = newer(&good("v0.10.0"), "0.9.9").unwrap().unwrap();
+        let release = newer(&good("0.10.0"), "0.9.9").unwrap().unwrap();
         assert_eq!((release.version.as_str(), release.size, release.sha256[1]), ("0.10.0", 4_100_000, 0x11));
-        assert!(newer(&good("v0.10.0"), "0.10.0").unwrap().is_none());
-        assert!(newer(&good("v0.10.0"), "1.0.0").unwrap().is_none());
+        assert!(newer(&good("0.10.0"), "0.10.0").unwrap().is_none());
+        assert!(newer(&good("0.10.0"), "1.0.0").unwrap().is_none());
     }
 
     #[test]
-    fn only_a_stable_release_is_taken() {
-        for tag in ["v1", "v1.2.3-beta", "v1.02.3", "v1.2.3/other", "1.2.3", "v1.2.3.4", "v1.2.", "v+1.2.3", "v1.2.99999999999", ""] {
-            assert_eq!(refusal(&good(tag)), "Invalid stable release", "{tag}");
+    fn only_a_plain_version_is_taken() {
+        for bad in ["1", "1.2.3-beta", "1.02.3", "1.2.3/other", "v1.2.3", "1.2.3.4", "1.2.", "+1.2.3", "1.2.99999999999", "", "<html>", "Not Found"] {
+            assert_eq!(refusal(&good(bad)), "GitHub's answer is not a release", "{bad}");
         }
-        let setup = asset(SETUP, HASH, "1");
-        for (draft, prerelease) in [("true", "false"), ("false", "true"), ("null", "false"), ("false", "1")] {
-            assert_eq!(refusal(&answer("v1.0.0", draft, prerelease, &setup)), "Invalid stable release");
-        }
-        assert_eq!(refusal("<html>"), "GitHub's answer is not a release");
-        assert_eq!(refusal(r#"{"message":"API rate limit exceeded"}"#), "Invalid stable release");
+        assert_eq!(refusal(""), "GitHub's answer is not a release");
     }
 
     #[test]
-    fn one_installer_with_its_digest_and_size_is_required() {
-        let of = |assets: &str| refusal(&answer("v1.0.0", "false", "false", assets));
-        let setup = asset(SETUP, HASH, "1");
-        assert_eq!(of(""), "Missing installer");
-        assert_eq!(of(&asset("EXPLORUST-setup.exe", HASH, "1")), "Missing installer");
-        assert_eq!(of(&format!("{setup},{setup}")), "Missing installer");
-        for bad in ["bad", "sha256:00", "md5:00112233445566778899aabbccddeeff", &HASH.replace('f', "g"), &format!("{HASH}0")] {
-            assert_eq!(of(&asset(SETUP, bad, "1")), "Missing SHA-256 digest");
+    fn the_installer_comes_with_its_size_and_its_digest() {
+        for size in ["", "0", "-1", "null", "1e12", "209715201"] {
+            assert_eq!(refusal(&format!("1.0.0 {size}")), "Invalid installer size", "{size}");
         }
-        for size in ["0", "-1", "null", "1e12"] {
-            assert_eq!(of(&asset(SETUP, HASH, size)), "Invalid installer size");
+        for bad in ["", "bad", "00", &HASH.replace('f', "g"), &format!("{HASH}0")] {
+            assert_eq!(refusal(&format!("1.0.0 1 {bad}")), "Missing SHA-256 digest", "{bad}");
         }
+        assert_eq!(refusal("0.0.1"), "Invalid installer size", "a cut line is no older release");
+        assert!(newer(&format!("1.0.0 1 {HASH} later fields\r\nand lines"), "0.1.0").unwrap().is_some());
     }
 
     #[test]
     fn the_lines_follow_the_contract() {
-        assert_eq!(status("0.2.4", newer(&good("v0.2.4"), "0.2.4")), r#"{"installed":"0.2.4","latest":"0.2.4","size":0,"notes":""}"#);
-        assert_eq!(
-            status("0.2.4", newer(&good("v0.2.5"), "0.2.4")),
-            r#"{"installed":"0.2.4","latest":"0.2.5","size":4100000,"notes":"Fixes\u000d\n- one"}"#
-        );
-        assert_eq!(status("0.2.4", Err("no \"net\"".into())), r#"{"error":"no \"net\""}"#);
+        let status = |answer: &str| status("0.2.4", newer(answer, "0.2.4").map_err(Error::Body));
+        assert_eq!(status(&good("0.2.4")), r#"{"installed":"0.2.4","latest":"0.2.4","size":0}"#);
+        assert_eq!(status(&good("0.2.5")), r#"{"installed":"0.2.4","latest":"0.2.5","size":4100000}"#);
+        assert_eq!(status(""), r#"{"error":"GitHub's answer is not a release","answered":true}"#);
+        assert_eq!(super::status("0.2.4", Err(Error::Status(403))), r#"{"error":"the server answered 403","answered":true}"#);
+        assert!(super::status("0.2.4", Err(Error::Status(407))).ends_with(r#""answered":false}"#));
+        assert_eq!(super::status("0.2.4", Err(Error::Timeout)), r#"{"error":"no complete answer in time","answered":false}"#);
         assert_eq!(progress(State::Downloading, 42, ""), r#"{"state":"downloading","percent":42,"error":""}"#);
     }
 

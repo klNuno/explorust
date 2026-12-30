@@ -10,5 +10,5 @@ git tag -a "$tag" -m "$tag"
 git push origin "$tag"
 ```
 
-4. The Release workflow checks the tag and main CI, builds the Windows binaries, signs every executable, DLL, MSIX and the installer, then checks the certificate and version. It creates a draft with the installer and grouped release notes and verifies the uploaded SHA-256 digest.
-5. Check the draft, test the installer and rollback on Windows 11, then publish. The updater uses GitHub's latest stable release and skips drafts.
+4. The Release workflow checks the tag and main CI, builds the Windows binaries, signs every executable, DLL, MSIX and the installer, then checks the certificate and version. It creates a draft with the installer, `latest.txt` (its version, size and SHA-256 digest) and grouped release notes, and verifies the digest of both uploads.
+5. Check the draft, test the installer and rollback on Windows 11, then publish. The updater reads `latest.txt` of GitHub's latest stable release, which is never a draft: never replace or remove one of the two files without the other.
