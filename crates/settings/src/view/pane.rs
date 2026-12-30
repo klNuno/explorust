@@ -184,6 +184,10 @@ impl Pen<'_> {
                     Some((tr(fr, "Try again", "Réessayer").to_string(), Action::Check)),
                 )
             }
+            Update::Refused => (
+                tr(fr, "GitHub did not give the latest version. Try again later.", "GitHub n’a pas donné la dernière version. Réessayez plus tard.").into(),
+                Some((tr(fr, "Try again", "Réessayer").to_string(), Action::Check)),
+            ),
             Update::Failed(None) => (
                 tr(fr, "The latest version could not be read. Is the network on?", "La dernière version n’a pas pu être lue. Le réseau est-il actif ?").into(),
                 Some((tr(fr, "Try again", "Réessayer").to_string(), Action::Check)),
