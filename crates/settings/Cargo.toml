@@ -13,6 +13,8 @@ path = "src/main.rs"
 
 [dependencies]
 render = { path = "../render" }
+# In the program already, through render: it reads the guard's answers.
+serde_json = "1.0"
 
 [target.'cfg(windows)'.dependencies]
 shelldata = { path = "../shelldata" }

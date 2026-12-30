@@ -6,3 +6,4 @@ pub mod coat;
 pub mod layout;
 pub mod motion;
 pub mod options;
+pub mod update;
