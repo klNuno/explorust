@@ -83,6 +83,8 @@ mod startup_rules;
 mod switch_events;
 #[cfg(target_os = "windows")]
 mod wallpaper;
+#[cfg(target_os = "windows")]
+mod welcome;
 
 #[cfg(target_os = "windows")]
 fn main() {

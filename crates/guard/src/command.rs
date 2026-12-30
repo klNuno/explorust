@@ -13,6 +13,7 @@
 //! - `--status`: print the Shell value, the Windows build and the last good build.
 //! - `--adopt <pid>`: started by explorust when its guard died; supervises that explorust.
 //! - `--setup`: interactive installation or an update of the running shell (`setup`).
+//! - `--update`, `--update-status`, `--update-install <version>`: see `update`.
 //! - `--live`: supervise explorust after the separate switch command has freed the desktop.
 //! - `--uninstall [--yes|--quiet]`: the user's way back (`uninstall`), asks Windows for rights.
 //!   `--machine [--for <sid>]` is its elevated half.
@@ -34,7 +35,8 @@ fn say(msg: &str) {
 
 pub fn run() {
     let arg = std::env::args().nth(1).unwrap_or_default();
-    if arg != "--live" {
+    // The settings window reads `--update-status` through a pipe, which a console would replace.
+    if !matches!(arg.as_str(), "--live" | "--update-status" | "--update-install") {
         // SAFETY: lets a console caller see the output; harmless without one.
         let _ = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
     }
@@ -49,6 +51,8 @@ pub fn run() {
         "--restore" => manage::restore(),
         "--setup" => setup::run(),
         "--update" => crate::update::run(),
+        "--update-status" => crate::update::status(),
+        "--update-install" => crate::update::install(&std::env::args().nth(2).unwrap_or_default()),
         "--live" => run_live(std::env::args().skip(2), None, option_env!("EXPLORUST_PACKAGE_BUILD").is_some()),
         "--uninstall" => {
             let rest: Vec<String> = std::env::args().skip(2).collect();

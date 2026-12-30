@@ -323,6 +323,7 @@ fn shell(args: &Args) -> i32 {
             .inspect_err(|error| log::line(&format!("{label}: {error}")))
             .ok()
     });
+    crate::welcome::spawn();
     compact_heaps();
     loop {
         if let Some(code) = exits.requested(0) {

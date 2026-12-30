@@ -13,6 +13,59 @@ pub fn view_layer(raised: bool, icons_visible: bool) -> ViewLayer {
     }
 }
 
+/// Whether the view must paint the wallpaper itself. The list view does it as its background, but
+/// it is hidden with the icons, and Progman under the view has no surface of its own: until a
+/// WorkerW paints, an opaque view nobody paints is black.
+pub fn view_paints_wallpaper(raised: bool, icons_visible: bool) -> bool {
+    view_layer(raised, icons_visible) == ViewLayer::Opaque && !icons_visible
+}
+
+#[cfg(target_os = "windows")]
+pub use paint::follow;
+
+#[cfg(target_os = "windows")]
+mod paint {
+    use crate::{progman, screen, workerw};
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT};
+    use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+    use windows::Win32::UI::WindowsAndMessaging::{WM_ERASEBKGND, WM_NCDESTROY, WM_PAINT};
+
+    const ID: usize = 1;
+
+    /// Paints the wallpaper in the view `dv` while its icons are hidden, until it is raised.
+    pub fn follow(dv: HWND, raised: bool) {
+        // SAFETY: the view belongs to this thread.
+        let ok = unsafe {
+            if raised { RemoveWindowSubclass(dv, Some(proc_), ID) } else { SetWindowSubclass(dv, Some(proc_), ID, 0) }
+        };
+        if !raised && !ok.as_bool() {
+            crate::log::line("DefView: the wallpaper will not show while the icons are hidden");
+        }
+    }
+
+    unsafe extern "system" fn proc_(dv: HWND, msg: u32, wp: WPARAM, lp: LPARAM, id: usize, _: usize) -> LRESULT {
+        let ours = || super::view_paints_wallpaper(false, workerw::folder_view(dv).is_some_and(workerw::icons_visible));
+        // SAFETY: a paint cycle of this thread's window, else the view's own handling.
+        unsafe {
+            match msg {
+                // WM_PAINT follows and paints every pixel.
+                WM_ERASEBKGND if ours() => return LRESULT(1),
+                WM_PAINT if ours() => {
+                    let mut ps = PAINTSTRUCT::default();
+                    let dc = BeginPaint(dv, &mut ps);
+                    progman::paint_wallpaper(dc, screen::rect(&ps.rcPaint));
+                    let _ = EndPaint(dv, &ps);
+                    return LRESULT(0);
+                }
+                WM_NCDESTROY => _ = RemoveWindowSubclass(dv, Some(proc_), id),
+                _ => {}
+            }
+            DefSubclassProc(dv, msg, wp, lp)
+        }
+    }
+}
+
 pub const LWA_COLORKEY: u32 = 1;
 pub const LWA_ALPHA: u32 = 2;
 pub const WS_EX_LAYERED: u32 = 0x0008_0000;
@@ -77,6 +130,15 @@ mod tests {
     #[test]
     fn raised_defview_with_icons_keeps_them_visible() {
         assert_eq!(view_layer(true, true), ViewLayer::ColorKey);
+    }
+
+    #[test]
+    fn the_wallpaper_always_has_a_painter() {
+        // The list view paints it, or the WorkerW, or the view when neither does.
+        assert!(view_paints_wallpaper(false, false));
+        assert!(!view_paints_wallpaper(false, true));
+        assert!(!view_paints_wallpaper(true, false));
+        assert!(!view_paints_wallpaper(true, true));
     }
 
     #[test]

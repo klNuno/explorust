@@ -66,6 +66,7 @@ const DESKTOP: &[Entry] = &[("Show desktop", "Afficher le bureau", Desktop, '\u{
 const EXPLORUST: &[Entry] = &[
     ("Return to Windows Explorer", "Revenir à l’explorateur Windows", Guard("--fallback"), '\u{E8DA}'),
     ("explorust settings", "Paramètres d’explorust", Settings, '\u{E713}'),
+    ("Check for updates", "Rechercher les mises à jour", Guard("--update"), '\u{E895}'),
     ("Uninstall", "Désinstaller", Guard("--uninstall"), '\u{E74D}'),
 ];
 

@@ -16,6 +16,7 @@ mod package;
 #[allow(dead_code)]
 mod msix_identity;
 pub mod policy;
+mod practice;
 mod prefetch;
 pub mod proc;
 pub mod processes;

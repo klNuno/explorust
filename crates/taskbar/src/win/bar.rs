@@ -323,6 +323,7 @@ fn teardown() {
         }
         bar.scene = None;
         bar.return_strips();
+        super::own_icon::show(false);
         drop(bar.work.take());
     }
     TASKBAND.with(|q| q.borrow_mut().clear());
@@ -576,7 +577,9 @@ fn create(class: &HSTRING) -> windows_core::Result<()> {
         with_bar(Bar::fit_shared_icons);
         SetTimer(Some(hwnd), TIMER_CLOCK, shelldata::clock::ms_to_next_minute() as u32, None);
         // Running apps add their icons again, unless the bar in this one's place has them.
-        if !aside {
+        if aside {
+            super::own_icon::show(true);
+        } else {
             trayhost::broadcast_created();
         }
         Ok(())
