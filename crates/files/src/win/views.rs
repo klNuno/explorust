@@ -1,6 +1,7 @@
 //! Each Files window has its own STA for native view calls. The bus thread dispatches jobs.
 
-use super::{frame, gfx, inbox::Inbox, log, place, shell, shellwindows, ui_language};
+use super::opening::{Opening, Origin, Watch};
+use super::{frame, gfx, inbox::{Inbox, Receiver}, log, place, shell, shellwindows, ui_language};
 use crate::placement::Placement;
 use crate::start_folder::StartFolder;
 use shell::Pidl;
@@ -92,15 +93,19 @@ impl Windows {
         }
         state.open.retain(|window| !window.inbox.closed());
         let mut request = request;
-        if let Destination::Start(start) = request.destination
-            && state.spare.as_ref().is_some_and(|spare| spare.spare_for != Some(start))
-        {
+        let start = match request.destination {
+            Destination::Start(start) => Some(start),
+            Destination::Path(..) | Destination::Folder(_) => None,
+        };
+        if start.is_some() && state.spare.as_ref().is_some_and(|spare| spare.spare_for != start) {
             state.retire_spare();
         }
         // Any centered or explicit-point open (Win+E, desktop folder click, Show in folder, Ctrl+N)
         // can reuse the ready spare, avoiding thread, HWND, DComp, DWrite, and ExplorerBrowser init.
         if !matches!(request.placement, Placement::Restored)
-            && let Some(spare) = state.spare.take_if(|spare| spare.ready.load(Ordering::Acquire))
+            && let Some(spare) = state.spare.take_if(|spare| {
+                spare.spare_for.is_some_and(|on| on.serves(spare.ready.load(Ordering::Acquire), start))
+            })
         {
             match spare.inbox.try_send(Job::Show(request)) {
                 Ok(()) => {
@@ -198,38 +203,55 @@ impl Drop for PruneOnExit {
 fn run(owner: Weak<Windows>, cmd: isize, window: Window, request: Option<Open>, at: (i32, i32)) {
     let _prune = PruneOnExit(owner.clone());
     let jobs = window.inbox.attach();
-    if window.inbox.closed() {
+    OWNER.with(|slot| *slot.borrow_mut() = owner.clone());
+    let unserved = serve(cmd, &window, &jobs, request, at);
+    if window.spare_for.is_none() {
         return;
+    }
+    // A spare that could not be prepared may have been asked for meanwhile: a new window takes over.
+    let unserved = unserved.or_else(|| jobs.close().into_iter().find_map(|job| match job {
+        Job::Show(request) => Some(request),
+        Job::Close => None,
+    }));
+    if let Some((request, owner)) = unserved.zip(owner.upgrade()) {
+        log::line("the window being prepared failed: opening a new one");
+        owner.open(request);
+    }
+}
+
+/// One window, from its creation to its end. Returns the request of a spare that cannot take it.
+fn serve(cmd: isize, window: &Window, jobs: &Receiver<Job>, request: Option<Open>, at: (i32, i32)) -> Option<Open> {
+    if window.inbox.closed() {
+        return None;
     }
     if let Err(error) = unsafe { OleInitialize(None) } {
         log::line(&format!("Files view OLE initialization failed: {error}"));
-        return;
+        return None;
     }
     let _ole = Ole;
-    OWNER.with(|slot| *slot.borrow_mut() = owner);
     let start = Instant::now();
     // A blocking provider can only delay its own window.
     let spare = window.spare_for.map(Destination::Start);
-    let Some(destination) = request.as_ref().map(|request| &request.destination).or(spare.as_ref()) else { return };
-    let Some((mut place, selection, mut label)) = resolve(destination) else { return };
+    let destination = request.as_ref().map(|request| &request.destination).or(spare.as_ref())?;
+    let (mut place, selection, mut label) = resolve(destination)?;
     if window.inbox.closed() {
-        return;
+        return None;
     }
     let mut _announced = request.as_ref().map(|_| shellwindows::announce(&place));
     let sh = match gfx::Shared::new() {
         Ok(sh) => sh,
         Err(error) => {
             log::line(&format!("Files view graphics initialization failed: {error}"));
-            return;
+            return None;
         }
     };
     frame::init(sh, crate::text::for_language(&ui_language()), HWND(cmd as _));
-    let hwnd = match frame::create(&place, at.0, at.1, window.folder) {
+    let hwnd = match frame::create(&place, at.0, at.1, window.folder.clone()) {
         Ok(hwnd) => hwnd,
         Err(error) => {
             log::line(&format!("opening {label:?} failed: {error}"));
             frame::clear_thread();
-            return;
+            return None;
         }
     };
     if let Some(request) = &request {
@@ -238,32 +260,56 @@ fn run(owner: Weak<Windows>, cmd: isize, window: Window, request: Option<Open>, 
     if let Some(item) = selection {
         frame::select_after(hwnd, item);
     }
+    let mut origin = Origin::New;
     let mut pending = request;
+    let mut unserved = None;
     let mut prepared = false;
+    let mut watch: Option<Watch> = None;
     let mut msg = MSG::default();
     loop {
         match jobs.next() {
             Some(Job::Show(request)) => {
+                // The key press ends the warm-up where it is: what is done is done.
+                if watch.take().is_some_and(|watch| watch.is_spare()) {
+                    frame::rest(hwnd);
+                }
                 let Some((target, selection, next_label)) = resolve(&request.destination) else { break };
                 label = next_label;
-                // The Shell can consider two ID lists for the same known folder equal even
-                // after redirection. Compare the path the hidden browser actually completed.
-                let target_path = target.item().ok().and_then(|item| shell::fs_path(&item));
-                let prepared_path = frame::location(hwnd).and_then(|(path, _)| path);
-                if prepared_path == target_path && unsafe { ILIsEqual(place.as_ptr(), target.as_ptr()) }.as_bool() {
-                    frame::restore_panes(hwnd);
-                    if let Some(item) = selection {
-                        frame::select_after(hwnd, item);
-                    }
-                    show(hwnd, &target, &label, &request, true);
-                } else {
-                    _announced = Some(shellwindows::announce(&target));
-                    if !frame::retarget_spare(hwnd, &target, selection, request.requested) {
+                let same = unsafe { ILIsEqual(place.as_ptr(), target.as_ptr()) }.as_bool();
+                if !prepared {
+                    if !same {
+                        // The folder moved since: a browser in its first navigation takes no other.
+                        unserved = Some(request);
                         break;
                     }
-                    place = target;
+                    origin = Origin::Joined;
+                    _announced = Some(shellwindows::announce(&target));
+                    frame::set_opened(hwnd, request.requested);
                     pending = Some(request);
-                    prepared = false;
+                } else {
+                    origin = Origin::Prepared;
+                    // The Shell can consider two ID lists for the same known folder equal even
+                    // after redirection. Compare the path the hidden browser actually completed.
+                    let target_path = target.item().ok().and_then(|item| shell::fs_path(&item));
+                    let prepared_path = frame::location(hwnd).and_then(|(path, _)| path);
+                    if same && prepared_path == target_path {
+                        frame::restore_panes(hwnd);
+                        if let Some(item) = selection {
+                            frame::select_after(hwnd, item);
+                        }
+                        watch = Some(Watch::opening(Opening::show(hwnd, &target, &label, &request, origin)));
+                        if window.spare_for == Some(StartFolder::ThisPc) {
+                            shell::free_space_changed();
+                        }
+                    } else {
+                        _announced = Some(shellwindows::announce(&target));
+                        if !frame::retarget_spare(hwnd, &target, selection, request.requested) {
+                            break;
+                        }
+                        place = target;
+                        pending = Some(request);
+                        prepared = false;
+                    }
                 }
             }
             Some(Job::Close) => break,
@@ -272,15 +318,21 @@ fn run(owner: Weak<Windows>, cmd: isize, window: Window, request: Option<Open>, 
         if !prepared {
             match frame::prepare(hwnd) {
                 frame::Preparation::Waiting => {}
-                frame::Preparation::Failed => break,
+                frame::Preparation::Failed => {
+                    if origin == Origin::Joined {
+                        unserved = pending.take();
+                    }
+                    break;
+                }
                 frame::Preparation::Ready => {
                     prepared = true;
                     if let Some(request) = pending.take() {
-                        show(hwnd, &place, &label, &request, window.spare_for.is_some());
+                        watch = Some(Watch::opening(Opening::show(hwnd, &place, &label, &request, origin)));
                         _announced = None;
                     } else {
                         window.ready.store(true, Ordering::Release);
                         log::line(&format!("{label} spare prepared in {:.1} ms", start.elapsed().as_secs_f64() * 1000.0));
+                        watch = Some(Watch::warm(hwnd));
                     }
                 }
             }
@@ -294,8 +346,21 @@ fn run(owner: Weak<Windows>, cmd: isize, window: Window, request: Option<Open>, 
                 DispatchMessageW(&msg);
             }
         }
+        if watch.as_mut().is_some_and(|watch| watch.saw(&msg, hwnd)) && let Some(watch) = watch.take() {
+            if watch.is_spare() {
+                frame::rest(hwnd);
+            } else {
+                // SAFETY: a message to the command window; the next spare waits for this window.
+                let _ = unsafe { PostMessageW(Some(HWND(cmd as _)), super::MSG_REARM_SPARE, WPARAM(1), LPARAM(0)) };
+            }
+            watch.report(&label, true);
+        }
+    }
+    if let Some(watch) = watch {
+        watch.report(&label, false);
     }
     frame::clear_thread();
+    unserved
 }
 
 fn resolve(destination: &Destination) -> Option<(Pidl, Option<Pidl>, String)> {
@@ -323,22 +388,4 @@ fn resolve(destination: &Destination) -> Option<(Pidl, Option<Pidl>, String)> {
             Some((folder, selection, path.clone()))
         }
     }
-}
-
-fn show(hwnd: HWND, folder: &Pidl, label: &str, request: &Open, prepared: bool) {
-    // A tab torn off moves to its drop point when reusing a prepared spare; a restored window keeps
-    // its cascade step.
-    if let Some(launch) = request.placement.center_on() {
-        if let Some(at) = place::center(hwnd, launch) {
-            log::line(&format!("open {label}: placed at {},{} {}x{}", at.left, at.top, at.width(), at.height()));
-        }
-    } else if let Placement::At(x, y) = request.placement && prepared {
-        let _ = unsafe { SetWindowPos(hwnd, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) };
-    }
-    let front = if frame::show(hwnd, folder) { "in front" } else { "not in front" };
-    let revealed = request.requested.elapsed().as_secs_f64() * 1000.0;
-    let origin = if prepared { "prepared window" } else { "new window" };
-    log::line(&format!(
-        "open {label}: revealed by {revealed:.1} ms after the command ({origin}, queued {} ms), {front}", request.queued_ms
-    ));
 }

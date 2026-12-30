@@ -91,6 +91,15 @@ impl<T> Receiver<'_, T> {
     }
 }
 
+impl<T> Receiver<'_, T> {
+    /// Takes no job from now on, and gives back those nobody took.
+    pub fn close(&self) -> VecDeque<T> {
+        let mut state = self.0.0.lock().unwrap();
+        state.closed = true;
+        std::mem::take(&mut state.jobs)
+    }
+}
+
 impl<T> Drop for Receiver<'_, T> {
     fn drop(&mut self) {
         let mut state = self.0.0.lock().unwrap();

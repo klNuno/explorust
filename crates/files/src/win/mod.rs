@@ -18,6 +18,7 @@ mod input;
 mod log;
 mod menus;
 mod move_progress;
+mod opening;
 mod operations;
 mod place;
 mod search;
@@ -47,7 +48,11 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_core::HSTRING;
 
 const TIMER_SPARE: usize = 1;
+/// The next spare is prepared once the window that took the last one has its content and its
+/// opening animation behind it, or this long after the request when it never says so.
 const SPARE_DELAY_MS: u32 = 800;
+const SPARE_AFTER_CONTENT_MS: u32 = 150;
+/// The spare is taken (wParam 0), or a window that was opened has its content (1).
 pub(super) const MSG_REARM_SPARE: u32 = WM_APP + 0x135;
 
 thread_local! {
@@ -145,7 +150,8 @@ unsafe extern "system" fn cmd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             }
             MSG_REARM_SPARE => {
                 if PREWARM_ENABLED.with(Cell::get) {
-                    let _ = SetTimer(Some(hwnd), TIMER_SPARE, SPARE_DELAY_MS, None);
+                    let delay = if wp.0 == 0 { SPARE_DELAY_MS } else { SPARE_AFTER_CONTENT_MS };
+                    let _ = SetTimer(Some(hwnd), TIMER_SPARE, delay, None);
                 }
                 LRESULT(0)
             }

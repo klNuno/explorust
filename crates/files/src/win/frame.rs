@@ -40,7 +40,7 @@ use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::System::Com::IServiceProvider;
 use windows::Win32::UI::Shell::{
-    FOLDERVIEWMODE, FVM_AUTO, IInputObject, IShellView, SIGDN_DESKTOPABSOLUTEEDITING, SVGIO_SELECTION,
+    FOLDERVIEWMODE, FVM_AUTO, IInputObject, IShellView, SIGDN_DESKTOPABSOLUTEEDITING, SVGIO_ALLVIEW, SVGIO_SELECTION,
     SVSI_DESELECTOTHERS, SVSI_ENSUREVISIBLE, SVSI_FOCUSED, SVSI_SELECT, SVUIA_ACTIVATE_FOCUS,
 };
 use windows_core::Interface;
@@ -169,6 +169,8 @@ pub struct Frame {
     pub opened: Option<Instant>,
     /// Cookie of the window in the shell's window list.
     listing: Option<shellwindows::Listing>,
+    /// The first frame of the chrome sent to the composition since `show`.
+    presented: Option<Instant>,
     /// An item (absolute ID list) to select once its folder shows.
     select: Option<Pidl>,
     /// A tab dragged off the strip, torn into a new window on release.
@@ -453,6 +455,7 @@ pub fn create(place: &Pidl, x: i32, y: i32, reload_folder: Arc<Mutex<Option<Stri
             laid_out: (0, 0, 0),
             opened: None,
             listing: None,
+            presented: None,
             select: None,
             tear: None,
             new_tabs: Arc::default(),
@@ -544,24 +547,82 @@ pub fn restore_panes(hwnd: HWND) {
     with(hwnd, Frame::restore_panes);
 }
 
-/// Paint native children once the HWND is visible to User32, then reveal the composed tree.
-/// False when Windows left it behind the window in front.
-pub fn show(hwnd: HWND, place: &Pidl) -> bool {
-    let front = unsafe {
+/// Shows a prepared window to User32 only, DWM keeping it cloaked: Windows' items view lays out,
+/// fetches its icons and free space and paints for a visible window alone, and all of that would
+/// wait for the first opening. A tool window that takes no activation is in no taskbar, no
+/// Alt+Tab and no focus order. `rest` ends it.
+pub fn warm(hwnd: HWND) {
+    set_unlisted(hwnd, true);
+    // SAFETY: shows our own window, on its thread.
+    let _ = unsafe { ShowWindow(hwnd, SW_SHOWNA) };
+    repaint(hwnd);
+}
+
+/// Hides a window after `warm`, as it was. Windows takes its surface back; the view keeps its
+/// items, their icons and their places.
+pub fn rest(hwnd: HWND) {
+    // SAFETY: hides our own window, on its thread.
+    let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+    set_unlisted(hwnd, false);
+}
+
+fn set_unlisted(hwnd: HWND, on: bool) {
+    let unlisted = (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE).0 as isize;
+    // SAFETY: a style of our own window, hidden while it changes.
+    unsafe {
+        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, if on { style | unlisted } else { style & !unlisted });
+    }
+}
+
+/// Whether the active tab's view has items yet.
+pub fn has_items(hwnd: HWND) -> bool {
+    with(hwnd, |f| f.tab().and_then(Tab::folder_view))
+        .flatten()
+        // SAFETY: a call to the view on its own thread, with the frame free again.
+        .is_some_and(|view| unsafe { view.ItemCount(SVGIO_ALLVIEW) }.is_ok_and(|count| count > 0))
+}
+
+/// When a window was on screen, and what it took.
+pub struct Shown {
+    pub shown: Instant,
+    /// The first frame of the chrome; none when nothing changed since the window was prepared.
+    pub presented: Option<Instant>,
+    /// The items and the panes, for the first time.
+    pub painted: Instant,
+    /// False when Windows left the window behind the one in front.
+    pub front: bool,
+    pub activated: Instant,
+}
+
+/// Puts a prepared window on screen. Nothing here may wait for another process: the key press is
+/// already behind.
+pub fn show(hwnd: HWND) -> Shown {
+    with(hwnd, |f| f.presented = None);
+    unsafe {
         // The focus rectangle waits for the keyboard, unless the keyboard opened the window.
         SendMessageW(hwnd, WM_CHANGEUISTATE, Some(WPARAM(UIS_INITIALIZE as usize)), Some(LPARAM(0)));
+        // A window prepared ahead is under those used since: its first frame would be too.
+        let _ = SetWindowPos(hwnd, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         // DWM animates a window that is shown, not one that is uncloaked.
         cloak(hwnd, false);
         let _ = ShowWindow(hwnd, SW_SHOWNA);
+        let shown = Instant::now();
         repaint(hwnd);
+        let painted = Instant::now();
+        let front = SetForegroundWindow(hwnd).as_bool();
+        let activated = Instant::now();
         let _ = windows::Win32::System::DataExchange::AddClipboardFormatListener(hwnd);
-        SetForegroundWindow(hwnd).as_bool()
-    };
+        Shown { shown, presented: with(hwnd, |f| f.presented).flatten(), painted, front, activated }
+    }
+}
+
+/// Puts a window on screen in the shell's window list.
+pub fn list(hwnd: HWND, place: &Pidl) {
     let listing = shellwindows::register(hwnd, place);
     if with(hwnd, |f| f.listing = listing).is_none() && let Some(listing) = listing {
         listing.revoke();
     }
-    front
 }
 
 /// Lays the window out, and paints it when it comes back from minimized. False when its frame is
@@ -1000,8 +1061,11 @@ impl Frame {
         self.canvas.begin();
         // The canvas lies over the items: in full screen it stays, transparent.
         let mut spans = if full_screen { Vec::new() } else { chrome::draw(&self.canvas, &view) };
-        if let Err(e) = self.canvas.end() {
-            log::line(&format!("draw failed: {e}"));
+        match self.canvas.end() {
+            Ok(()) => {
+                self.presented.get_or_insert_with(Instant::now);
+            }
+            Err(e) => log::line(&format!("draw failed: {e}")),
         }
         let stops = if full_screen { Vec::new() } else { view.stops() };
         spans.extend_from_slice(&self.extra_spans);
