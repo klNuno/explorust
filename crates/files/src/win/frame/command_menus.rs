@@ -184,12 +184,14 @@ fn more(hwnd: HWND, bar: &Bar) -> windows_core::Result<()> {
     const COMPRESS: u32 = 11;
     const PIN: u32 = 12;
     const ADD_PLACE: u32 = 13;
+    const UNDO_VERBS: [&str; 2] = ["undo", "redo"];
+    const PIN_VERBS: [&str; 2] = ["pintohome", "unpinfromhome"];
     const PINS: [(&str, char); 2] = [("pintohome", '\u{E718}'), ("unpinfromhome", '\u{E77A}')];
     /// The buttons a narrow window has no room for.
     const EXTRAS: u32 = 100;
     let s = bar.s;
     let asked = std::time::Instant::now();
-    let background = Verbs::of(&bar.view, SVGIO_BACKGROUND);
+    let background = Verbs::of(&bar.view, SVGIO_BACKGROUND, &UNDO_VERBS);
     let has = |verb: &str| background.as_ref().is_some_and(|verbs| verbs.has(verb));
     let selected = shell::has_selection(&bar.items);
     let row = |id, name: &str, glyph, enabled| {
@@ -207,7 +209,7 @@ fn more(hwnd: HWND, bar: &Bar) -> windows_core::Result<()> {
     }
     let hidden = with(hwnd, |f| f.extras_without_room()).unwrap_or_default();
     items.extend(hidden.iter().zip(EXTRAS..).map(|(extra, id)| row(id, s.extras[*extra as usize], extra.glyph(), true)));
-    let picked: Option<IShellItemArray> = unsafe { bar.view.GetItemObject(SVGIO_SELECTION) }.ok().filter(|_| selected);
+    let picked: Option<IShellItemArray> = selected.then(|| unsafe { bar.view.GetItemObject(SVGIO_SELECTION) }.ok()).flatten();
     let compress = picked.as_ref().and_then(menu::Compress::of);
     if compress.is_some() {
         items.push(row(COMPRESS, s.compress, '\u{F012}', true));
@@ -216,9 +218,9 @@ fn more(hwnd: HWND, bar: &Bar) -> windows_core::Result<()> {
     // SAFETY: reads attributes the items already carry.
     let folders = picked.as_ref().is_some_and(|items| unsafe { items.GetAttributes(SIATTRIBFLAGS_AND, SFGAO_FOLDER) } == Ok(SFGAO_FOLDER));
     let home = match selected {
-        true if folders => Verbs::of(&bar.view, SVGIO_SELECTION),
+        true if folders => Verbs::of(&bar.view, SVGIO_SELECTION, &PIN_VERBS),
         true => None,
-        false => with(hwnd, |f| f.folder_verbs()).flatten(),
+        false => with(hwnd, |f| f.folder_verbs(&PIN_VERBS)).flatten(),
     };
     let pin = home.as_ref().and_then(|verbs| PINS.into_iter().find(|(verb, _)| verbs.has(verb)));
     if let Some((verb, glyph)) = pin {
@@ -297,7 +299,8 @@ fn run(hwnd: HWND, bar: &Bar, extra: Extra) -> windows_core::Result<()> {
     let what = if extra == Extra::RestoreAll { SVGIO_ALLVIEW } else { SVGIO_SELECTION };
     // In an open archive nothing is selected: the command is the folder's own.
     let folder = extra == Extra::ExtractAll && !shell::has_selection(&bar.items);
-    let verbs = if folder { with(hwnd, |f| f.folder_verbs()).flatten() } else { Verbs::of(&bar.view, what) };
+    let wanted = [extra.verb()];
+    let verbs = if folder { with(hwnd, |f| f.folder_verbs(&wanted)).flatten() } else { Verbs::of(&bar.view, what, &wanted) };
     if let Some(verbs) = verbs {
         let ran = verbs.run(hwnd, extra.verb(), bar.at);
         log::line(&format!("{extra:?}: {ran}"));

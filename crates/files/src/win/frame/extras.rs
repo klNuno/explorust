@@ -38,10 +38,10 @@ impl Frame {
     }
 
     /// The commands of the folder on screen, as an item of its parent.
-    pub(super) fn folder_verbs(&self) -> Option<Verbs> {
+    pub(super) fn folder_verbs(&self, wanted: &[&'static str]) -> Option<Verbs> {
         let item = self.tab()?.history.current()?.item().ok()?;
         // SAFETY: a shell call on this STA thread.
-        Verbs::new(unsafe { item.BindToHandler(None, &BHID_SFUIObject) }.ok()?)
+        Verbs::new(unsafe { item.BindToHandler(None, &BHID_SFUIObject) }.ok()?, wanted)
     }
 
     pub(super) fn on_this_pc(&self) -> bool {

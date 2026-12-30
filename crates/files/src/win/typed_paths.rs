@@ -9,6 +9,13 @@ use windows::Win32::System::Registry::*;
 use windows_core::{PCWSTR, Result, w};
 
 const TYPED_PATHS: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\TypedPaths");
+const URL_NAMES: [PCWSTR; HISTORY_LIMIT] = [
+    w!("url1"), w!("url2"), w!("url3"), w!("url4"), w!("url5"),
+    w!("url6"), w!("url7"), w!("url8"), w!("url9"), w!("url10"),
+    w!("url11"), w!("url12"), w!("url13"), w!("url14"), w!("url15"),
+    w!("url16"), w!("url17"), w!("url18"), w!("url19"), w!("url20"),
+    w!("url21"), w!("url22"), w!("url23"), w!("url24"), w!("url25"),
+];
 static TYPED_PATHS_LOCK: Mutex<()> = Mutex::new(());
 
 pub fn read() -> Vec<String> {
@@ -58,8 +65,8 @@ fn change(edit: impl FnOnce(&mut Vec<String>)) -> Result<()> {
     }
     let mut history = key.history()?;
     edit(&mut history);
-    for (index, path) in (1..=HISTORY_LIMIT).zip(history.iter().map(Some).chain(std::iter::repeat(None))) {
-        key.write(index, path.map(String::as_str))?;
+    for (name, path) in URL_NAMES.iter().copied().zip(history.iter().map(Some).chain(std::iter::repeat(None))) {
+        key.write(name, path.map(String::as_str))?;
     }
     unsafe { CommitTransaction(tx.0) }
 }
@@ -77,23 +84,22 @@ struct Key(HKEY);
 impl Key {
     fn history(&self) -> Result<Vec<String>> {
         let mut history = Vec::new();
-        for index in 1..=HISTORY_LIMIT {
-            let name = shelldata::wide(&format!("url{index}"));
-            if let Some(text) = self.read_value(PCWSTR(name.as_ptr()))? {
+        let mut buffer = Vec::<u16>::new();
+        for name in URL_NAMES {
+            if let Some(text) = self.read_value(name, &mut buffer)? {
                 history.push(text);
             }
         }
         Ok(history)
     }
 
-    fn read_value(&self, name: PCWSTR) -> Result<Option<String>> {
+    fn read_value(&self, name: PCWSTR, buffer: &mut Vec<u16>) -> Result<Option<String>> {
         let mut size = 0;
         let result = unsafe { RegGetValueW(self.0, None, name, RRF_RT_REG_SZ, None, None, Some(&mut size)) };
         if matches!(result, ERROR_FILE_NOT_FOUND | ERROR_UNSUPPORTED_TYPE) {
             return Ok(None);
         }
         result.ok()?;
-        let mut buffer = Vec::<u16>::new();
         loop {
             let capacity = size;
             buffer.resize((size as usize).div_ceil(2), 0);
@@ -113,9 +119,7 @@ impl Key {
         }
     }
 
-    fn write(&self, index: usize, path: Option<&str>) -> Result<()> {
-        let name = shelldata::wide(&format!("url{index}"));
-        let name = PCWSTR(name.as_ptr());
+    fn write(&self, name: PCWSTR, path: Option<&str>) -> Result<()> {
         unsafe {
             if let Some(path) = path {
                 let data = shelldata::wide(path);

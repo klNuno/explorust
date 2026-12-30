@@ -16,6 +16,75 @@ pub fn completion_query(text: &str) -> Option<(&str, &str)> {
     None
 }
 
+fn starts_with_ignore_case(name: &str, prefix_lower: &str) -> bool {
+    if name.is_ascii() && prefix_lower.is_ascii() {
+        return name.len() >= prefix_lower.len()
+            && name.as_bytes()[..prefix_lower.len()].eq_ignore_ascii_case(prefix_lower.as_bytes());
+    }
+    let mut name_chars = name.chars().flat_map(char::to_lowercase);
+    for wanted in prefix_lower.chars() {
+        if name_chars.next() != Some(wanted) {
+            return false;
+        }
+    }
+    true
+}
+
+fn cmp_ignore_case(a: &str, b: &str) -> std::cmp::Ordering {
+    if a.is_ascii() && b.is_ascii() {
+        for (&ab, &bb) in a.as_bytes().iter().zip(b.as_bytes().iter()) {
+            let ord = ab.to_ascii_lowercase().cmp(&bb.to_ascii_lowercase());
+            if ord != std::cmp::Ordering::Equal {
+                return ord;
+            }
+        }
+        return a.len().cmp(&b.len());
+    }
+    a.chars().flat_map(char::to_lowercase).cmp(b.chars().flat_map(char::to_lowercase))
+}
+
+/// Keeps the alphabetically smallest `limit` completions among the first `scan_cap` matches,
+/// stopping early when `cancelled()` turns true.
+pub fn collect_suggestions(
+    parent: &str,
+    prefix: &str,
+    limit: usize,
+    scan_cap: usize,
+    names: impl IntoIterator<Item = String>,
+    mut cancelled: impl FnMut() -> bool,
+) -> Option<Vec<String>> {
+    if limit == 0 || scan_cap == 0 {
+        return Some(Vec::new());
+    }
+    let prefix_lower = prefix.to_lowercase();
+    let mut top: Vec<String> = Vec::with_capacity(limit);
+    let mut matched = 0usize;
+    for (seen, name) in names.into_iter().enumerate() {
+        if seen & 63 == 0 && cancelled() {
+            return None;
+        }
+        if !starts_with_ignore_case(&name, &prefix_lower) {
+            continue;
+        }
+        matched += 1;
+        if top.len() < limit {
+            let pos = top.partition_point(|existing| cmp_ignore_case(existing, &name).is_le());
+            top.insert(pos, name);
+        } else if cmp_ignore_case(&name, &top[limit - 1]).is_lt() {
+            let pos = top.partition_point(|existing| cmp_ignore_case(existing, &name).is_le());
+            top.pop();
+            top.insert(pos, name);
+        }
+        if matched >= scan_cap {
+            break;
+        }
+    }
+    if cancelled() {
+        return None;
+    }
+    Some(top.into_iter().map(|name| format!("{parent}{name}")).collect())
+}
+
 pub fn remember(history: &mut Vec<String>, path: String) {
     let key = path.to_lowercase().replace('/', "\\");
     history.retain(|entry| entry.to_lowercase().replace('/', "\\") != key);
@@ -60,6 +129,35 @@ mod tests {
         assert_eq!(completion_query(r"\\host\share\Doc"), Some((r"\\host\share\", "Doc")));
         assert_eq!(completion_query(r"\\host\share"), None);
         assert_eq!(completion_query(r"shell:Downloads"), None);
+    }
+
+    #[test]
+    fn collect_suggestions_matches_full_lowercase_sort_and_bounds_scan() {
+        let names: Vec<String> = vec![
+            "zebra".into(), "Alpha".into(), "étoile".into(), "Élan".into(),
+            "alpha2".into(), "beta".into(), "ALPHA1".into(), "delta".into(),
+            "charlie".into(), "echo".into(), "foxtrot".into(), "golf".into(),
+        ];
+        let got = collect_suggestions(r"C:\", "", 8, 256, names.clone(), || false).unwrap();
+        let mut expected: Vec<String> = names.into_iter().map(|name| format!(r"C:\{name}")).collect();
+        expected.sort_by_key(|p| p.to_lowercase());
+        expected.truncate(8);
+        assert_eq!(got, expected);
+
+        let filtered = collect_suggestions(r"C:\", "é", 8, 256, vec!["Élan".into(), "étoile".into(), "echo".into()], || false).unwrap();
+        assert_eq!(filtered, vec![r"C:\Élan", r"C:\étoile"]);
+    }
+
+    #[test]
+    fn collect_suggestions_stops_early_when_cancelled() {
+        let mut pulled = 0usize;
+        let names = (0..10_000).map(|i| {
+            pulled += 1;
+            format!("item_{i:05}")
+        });
+        let result = collect_suggestions(r"C:\", "zzz", 8, 256, names, || pulled >= 65);
+        assert!(result.is_none());
+        assert!(pulled < 200, "cancellation pulled {pulled} entries instead of stopping early");
     }
 
     #[test]
