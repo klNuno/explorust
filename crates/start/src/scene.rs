@@ -115,6 +115,7 @@ pub struct Start {
     pub dirty: bool,
     pub loaded: bool,
     app_icon_px: i32,
+    pub surface_size: (u32, u32),
 }
 
 impl Start {
@@ -165,6 +166,7 @@ impl Start {
             dirty: true,
             loaded: false,
             app_icon_px: 0,
+            surface_size: (1, 1),
         })
     }
 
@@ -172,8 +174,11 @@ impl Start {
         self.paint.surface.bitmap(img.width, img.height, &img.to_premultiplied_bgra()).ok()
     }
 
-    pub fn resize_surface(&self, width: u32, height: u32) -> Result<()> {
-        self.paint.surface.resize(width, height)
+    pub fn resize_surface(&mut self, width: u32, height: u32) -> Result<()> {
+        let size = (width.max(1), height.max(1));
+        self.paint.surface.resize(size.0, size.1)?;
+        self.surface_size = size;
+        Ok(())
     }
 
     pub fn refresh_accent(&mut self) {

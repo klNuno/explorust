@@ -21,7 +21,7 @@ pub(super) const PRUNED: Slot = Slot {
 };
 
 const BITS: u32 = 23;
-const MASK: u32 = (1 << BITS) - 1;
+pub(super) const MASK: u32 = (1 << BITS) - 1;
 const FREE_PACKED: [u8; 6] = encode(FREE);
 
 pub(super) enum Slots {
@@ -155,7 +155,14 @@ const fn encode(slot: Slot) -> [u8; 6] {
     [a, b, c, d, e, f]
 }
 
-fn decode([a, b, c, d, e, f]: [u8; 6]) -> Slot {
+#[inline]
+pub(super) fn decode_parent(raw: [u8; 6]) -> u32 {
+    u32::from_le_bytes([raw[0], raw[1], raw[2], 0]) & MASK
+}
+
+#[inline]
+pub(super) fn decode(raw: [u8; 6]) -> Slot {
+    let [a, b, c, d, e, f] = raw;
     let packed = u64::from_le_bytes([a, b, c, d, e, f, 0, 0]);
     let parent = packed as u32 & MASK;
     let name = (packed >> BITS) as u32;

@@ -42,7 +42,10 @@ const DBT_DEVICEARRIVAL: u32 = 0x8000;
 unsafe extern "system" fn handler(ctrl: u32, event: u32, _: *mut core::ffi::c_void, _: *mut core::ffi::c_void) -> u32 {
     match ctrl {
         SERVICE_CONTROL_SESSIONCHANGE => {
-            if let Some(notices) = NOTICES.get() { notices.session.signal(); }
+            if let Some(notices) = NOTICES.get() {
+                notices.session.signal();
+                notices.wake.signal();
+            }
             NO_ERROR.0
         }
         SERVICE_CONTROL_DEVICEEVENT => {
@@ -100,7 +103,7 @@ unsafe extern "system" fn service_main(_: u32, _: *mut PWSTR) {
         }
     }
     report(SERVICE_RUNNING);
-    if let Err(e) = session::supervise(&notices.stop, &STOPPING) {
+    if let Err(e) = session::supervise(notices, &STOPPING) {
         log::line(&format!("service: worker supervisor failed: {e}"));
     }
     log::line("service: stop");

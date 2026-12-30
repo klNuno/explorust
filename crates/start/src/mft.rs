@@ -6,8 +6,6 @@
 use crate::index::{Batch, FileHit, post};
 use crate::{apps, log, search};
 use fsindex::client::Client;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Instant;
 use windows::Win32::Foundation::HWND;
@@ -24,22 +22,14 @@ const WITH_ICONS: usize = 10;
 
 pub struct Mft {
     tx: Sender<(u64, String)>,
-    /// The service answered the last query: a key waits for its rows only then.
-    up: Arc<AtomicBool>,
 }
 
 impl Mft {
     pub fn start(hwnd: HWND, icon_px: i32) -> Mft {
         let (tx, rx) = channel();
         let target = hwnd.0 as isize;
-        let up = Arc::new(AtomicBool::new(false));
-        let u = up.clone();
-        let _ = std::thread::Builder::new().name("start-mft".into()).spawn(move || worker(rx, HWND(target as _), icon_px, u));
-        Mft { tx, up }
-    }
-
-    pub fn up(&self) -> bool {
-        self.up.load(Ordering::Relaxed)
+        let _ = std::thread::Builder::new().name("start-mft".into()).spawn(move || worker(rx, HWND(target as _), icon_px));
+        Mft { tx }
     }
 
     pub fn query(&self, generation: u64, query: &str) {
@@ -71,42 +61,50 @@ type Rows = (u64, Vec<(String, bool, u8)>, Instant);
 fn icons(rx: Receiver<Rows>, hwnd: HWND, icon_px: i32) {
     // SAFETY: COM for this worker thread (shell items for icons), for its whole life.
     let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-    while let Ok(mut job) = rx.recv() {
+    let mut pending: Option<Rows> = None;
+    while let Some(mut job) = pending.take().or_else(|| rx.recv().ok()) {
         while let Ok(j) = rx.try_recv() {
             job = j;
         }
         let (generation, rows, t) = job;
         let n = rows.len();
-        let icons: Vec<FileHit> = rows
-            .into_iter()
-            .enumerate()
-            .map(|(i, (path, folder, rank))| {
-                let icon = if i < WITH_ICONS {
-                    // SAFETY: a shell item for a path the service just listed.
-                    unsafe { SHCreateItemFromParsingName::<_, _, IShellItemImageFactory>(&HSTRING::from(path.as_str()), None) }
-                        .ok()
-                        .and_then(|f| apps::image(&f, icon_px))
-                } else {
-                    None
-                };
-                let name = path.rsplit('\\').next().unwrap_or(&path).to_string();
-                FileHit { type_text: type_text(&path, folder), name, path, folder, icon, rank, modified: 0 }
-            })
-            .collect();
+        let mut out = Vec::with_capacity(n);
+        let mut stale = false;
+        for (i, (path, folder, rank)) in rows.into_iter().enumerate() {
+            if let Ok(newer) = rx.try_recv() {
+                pending = Some(newer);
+                stale = true;
+                break;
+            }
+            let icon = if i < WITH_ICONS {
+                // SAFETY: a shell item for a path the service just listed.
+                unsafe { SHCreateItemFromParsingName::<_, _, IShellItemImageFactory>(&HSTRING::from(path.as_str()), None) }
+                    .ok()
+                    .and_then(|f| apps::image(&f, icon_px))
+            } else {
+                None
+            };
+            let name = path.rsplit('\\').next().unwrap_or(&path).to_string();
+            out.push(FileHit { type_text: type_text(&path, folder), name, path, folder, icon, rank, modified: 0 });
+        }
+        if stale {
+            continue;
+        }
         let ms = t.elapsed().as_secs_f32() * 1000.0;
-        post(hwnd, Batch { source: ICONS, generation, hits: icons, done: false, ms });
+        post(hwnd, Batch { source: ICONS, generation, hits: out, done: false, ms });
         log::line(&format!("mft icons: {n} rows at {ms:.1} ms after the query"));
     }
 }
 
-fn worker(rx: Receiver<(u64, String)>, hwnd: HWND, icon_px: i32, up: Arc<AtomicBool>) {
+fn worker(rx: Receiver<(u64, String)>, hwnd: HWND, icon_px: i32) {
     let mut client = Client::default();
     let mut trips: Vec<f32> = Vec::new();
     let mut down = false;
     let (icons_tx, icons_rx) = channel();
     let target = hwnd.0 as isize;
     let _ = std::thread::Builder::new().name("start-mft-icons".into()).spawn(move || icons(icons_rx, HWND(target as _), icon_px));
-    while let Ok(mut job) = rx.recv() {
+    let mut pending: Option<(u64, String)> = None;
+    while let Some(mut job) = pending.take().or_else(|| rx.recv().ok()) {
         while let Ok(j) = rx.try_recv() {
             job = j;
         }
@@ -118,7 +116,6 @@ fn worker(rx: Receiver<(u64, String)>, hwnd: HWND, icon_px: i32, up: Arc<AtomicB
         let reply = match client.query(&q, MAX) {
             Ok(r) => r,
             Err(e) => {
-                up.store(false, Ordering::Relaxed);
                 if !down {
                     log::line(&format!("mft: explorust-index not reachable: {e}"));
                     down = true;
@@ -126,10 +123,13 @@ fn worker(rx: Receiver<(u64, String)>, hwnd: HWND, icon_px: i32, up: Arc<AtomicB
                 continue;
             }
         };
-        up.store(true, Ordering::Relaxed);
         if down {
             log::line("mft: explorust-index reachable");
             down = false;
+        }
+        if let Ok(newer) = rx.try_recv() {
+            pending = Some(newer);
+            continue;
         }
         let trip = t.elapsed().as_secs_f32() * 1000.0;
         let n = reply.hits.len();
@@ -155,7 +155,7 @@ fn worker(rx: Receiver<(u64, String)>, hwnd: HWND, icon_px: i32, up: Arc<AtomicB
             reply.micros as f32 / 1000.0,
             reply.names
         ));
-        if trips.len() % 20 == 0 {
+        if trips.len().is_multiple_of(20) {
             log::line(&format!("mft: {} queries, round trip p50 {:.2} ms, p95 {:.2} ms", trips.len(), percentile(&trips, 0.5), percentile(&trips, 0.95)));
         }
     }

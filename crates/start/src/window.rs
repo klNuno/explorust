@@ -144,6 +144,16 @@ fn moving() -> bool {
     OPENING.with_borrow(Option::is_some) || with(|s| s.moving()) == Some(true)
 }
 
+fn input_queued() -> bool {
+    let mut msg = MSG::default();
+    // SAFETY: inspects this thread's queue without removing messages.
+    unsafe {
+        PeekMessageW(&mut msg, None, WM_KEYFIRST, WM_KEYLAST, PM_NOREMOVE | PM_NOYIELD).as_bool()
+            || PeekMessageW(&mut msg, None, index::WM_FILES, index::WM_FILES, PM_NOREMOVE | PM_NOYIELD).as_bool()
+            || PeekMessageW(&mut msg, None, bus::MSG_COMMAND, bus::MSG_COMMAND, PM_NOREMOVE | PM_NOYIELD).as_bool()
+    }
+}
+
 /// One frame of everything that moves, then the wait for the screen to show it.
 fn frame(last: &mut Option<Instant>) {
     /// The first step of a movement, which has no frame before it.
@@ -161,8 +171,10 @@ fn frame(last: &mut Option<Instant>) {
             s.settle();
         }
     });
-    // SAFETY: waits for DWM's next composition.
-    let _ = unsafe { DwmFlush() };
+    if !input_queued() {
+        // SAFETY: waits for DWM's next composition.
+        let _ = unsafe { DwmFlush() };
+    }
 }
 
 /// Moves the opening window one step up.
@@ -185,6 +197,13 @@ fn slide() {
 /// The window goes somewhere else, or away: it no longer slides to where it was opening.
 fn end_opening() {
     OPENING.take();
+}
+
+/// Snaps an in-progress opening slide to its resting position so typing is never delayed by it.
+pub(super) fn snap_opening() {
+    let Some(o) = OPENING.take() else { return };
+    // SAFETY: moves our own window to its target position; no state is borrowed.
+    let _ = unsafe { SetWindowPos(menu_hwnd(), None, o.at.0, o.at.1, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) };
 }
 
 fn create() -> windows_core::Result<()> {
@@ -229,8 +248,15 @@ fn create() -> windows_core::Result<()> {
         if let Some(L::Placement { pixels: (x, y, w, h), .. }) = placement {
             let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
         }
-        let (scale, geometry) = placement.map_or((scale, L::Geometry { rows: L::rows_for(0) }), |p| (p.scale, p.geometry));
-        ST.set(Some(Start::new(hwnd, scale, geometry, s, user_name())?));
+        let (scale, geometry) = placement.as_ref().map_or((scale, L::Geometry { rows: L::rows_for(0) }), |p| (p.scale, p.geometry));
+        let mut start = Start::new(hwnd, scale, geometry, s, user_name())?;
+        start.animate = render::kit::animations();
+        if let Some(L::Placement { pixels: (_, _, w, h), .. }) = placement
+            && let Err(e) = start.resize_surface(w as u32, h as u32)
+        {
+            log::line(&format!("start initial resize: {e}"));
+        }
+        ST.set(Some(start));
         log::line(&format!("start: resident window ready, cloaked, scale {scale}, {}", if s.french { "fr" } else { "en" }));
         data::request();
         search::start(hwnd, (L::TILE_ICON * scale).round() as i32);
@@ -304,8 +330,12 @@ fn toggle(search: bool, monitor: isize, msg_time: i32) {
                 s.focus_search();
             });
             redraw();
+            bus::post(bus::Command::HoldKeys, 0);
         }
-        (true, _) => hide(true, "toggled"),
+        (true, _) => {
+            hide(true, "toggled");
+            bus::post(bus::Command::HoldKeys, 0);
+        }
         (false, _) => open(search, monitor, msg_time),
     }
 }
@@ -317,29 +347,36 @@ fn open(search: bool, monitor: isize, msg_time: i32) {
     let queued = unsafe { (GetTickCount() as i32).wrapping_sub(msg_time) };
     let hwnd = menu_hwnd();
     let prev = bus::behind(hwnd);
-    let Some(bounds) = position::prepare_open(hwnd, monitor) else { return };
+    let Some(bounds) = position::prepare_open(hwnd, monitor) else {
+        bus::post(bus::Command::HoldKeys, 0);
+        return;
+    };
     let (x, y, w, h) = bounds.pixels;
-    let animate = render::kit::animations();
-    if with(|s| {
-        s.reset();
-        if let Err(e) = s.resize_surface(w as u32, h as u32) {
+    let Some((animate, drew)) = with(|s| {
+        let size = (w.max(1) as u32, h.max(1) as u32);
+        let size_changed = s.surface_size != size;
+        if size_changed && let Err(e) = s.resize_surface(size.0, size.1) {
             log::line(&format!("start resize: {e}"));
-            return false;
+            return None;
         }
-        s.resized(bounds.scale, bounds.geometry);
-        s.animate = animate;
+        let geom_changed = s.scale != bounds.scale || s.geometry != bounds.geometry;
+        if geom_changed {
+            s.resized(bounds.scale, bounds.geometry);
+        }
         s.by_search = search;
-        if let Err(e) = s.draw() {
+        let need_draw = s.dirty || size_changed || geom_changed;
+        if need_draw && let Err(e) = s.draw() {
             log::line(&format!("start draw: {e}"));
-            return false;
+            return None;
         }
         s.shown = true;
         s.prev_fg = prev;
-        true
-    }) != Some(true) {
+        Some((s.animate, need_draw))
+    })
+    .flatten() else {
+        bus::post(bus::Command::HoldKeys, 0);
         return;
-    }
-    data::request();
+    };
     let mut pointer = POINT::default();
     // SAFETY: writes a point into a local.
     if unsafe { GetCursorPos(&mut pointer) }.is_ok() {
@@ -351,13 +388,15 @@ fn open(search: bool, monitor: isize, msg_time: i32) {
         let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y + slide as i32, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
         cloak(hwnd, false);
         let fg = foreground(hwnd);
-        let _ = DwmFlush();
+        // Release any keys held by the hook between the Win tap and Start taking focus.
+        bus::post(bus::Command::HoldKeys, 0);
         log::line(&format!(
-            "open{}: key to handler {queued} ms (message time), handler to first presented frame {:.1} ms, foreground {fg}",
+            "open{}: key to handler {queued} ms (message time), handler to first frame {:.1} ms (redraw {drew}), foreground {fg}",
             if search { " on search" } else { "" },
             t0.elapsed().as_secs_f32() * 1000.0
         ));
     }
+    data::request_if_stale();
     // Losing the foreground on the way already closed it again.
     if animate && with(|s| s.shown) == Some(true) {
         OPENING.set(Some(Opening { since: Instant::now(), at: (x, y), slide, frames: 0 }));
@@ -397,10 +436,11 @@ fn hide(restore: bool, why: &str) {
         }
     }
     log::line(&format!("hide: {why}"));
+    // Reset and redraw the clean resting frame while cloaked so the next Win key only uncloaks.
     with(|s| {
         s.reset();
-        if let Err(e) = s.resize_surface(1, 1) {
-            log::line(&format!("hidden start resize: {e}"));
+        if s.surface_size.0 > 1 && s.surface_size.1 > 1 {
+            let _ = s.draw();
         }
     });
 }
@@ -411,11 +451,7 @@ enum Target {
 }
 
 fn launch(t: Target, from: &'static str) {
-    if let Target::App(a) = &t {
-        if let Some(u) = with(|s| s.count_use(a)) {
-            sources::save_usage(&u);
-        }
-    }
+    let usage = if let Target::App(a) = &t { with(|s| s.count_use(a)) } else { None };
     let _ = std::thread::Builder::new().name("start-launch".into()).spawn(move || {
         // SAFETY: COM for this worker thread.
         let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
@@ -429,6 +465,9 @@ fn launch(t: Target, from: &'static str) {
         match r {
             Ok(pid) => log::line(&format!("launch from {from}: {what}: pid {pid} in {ms} ms")),
             Err(e) => log::line(&format!("launch from {from}: {what}: failed: {e}")),
+        }
+        if let Some(u) = usage {
+            sources::save_usage(&u);
         }
         if com {
             // SAFETY: balances the call above.
@@ -759,7 +798,7 @@ unsafe extern "system" fn menu_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
         }
         data::WM_LOADED => {
             // SAFETY: the pointer was made by Box::into_raw and posted once by the loader.
-            data::loaded(*unsafe { Box::from_raw(lp.0 as *mut data::Snapshot) });
+            data::loaded(*unsafe { Box::from_raw(lp.0 as *mut data::Loaded) });
             return LRESULT(0);
         }
         data::WM_APPLY_DATA => {
@@ -767,6 +806,10 @@ unsafe extern "system" fn menu_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
             return LRESULT(0);
         }
         WM_DPICHANGED | WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
+            if msg == WM_SETTINGCHANGE {
+                let animate = render::kit::animations();
+                with(|s| s.animate = animate);
+            }
             if with(|s| s.shown) == Some(true) {
                 position::queue_rescale(h);
             }

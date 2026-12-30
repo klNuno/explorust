@@ -3,6 +3,7 @@
 use bytemuck::{Pod, Zeroable};
 use std::io;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::table::Arena;
 
@@ -30,6 +31,10 @@ impl Substrings {
 
     pub(in crate::table) fn back(&mut self, directory: &Path) -> io::Result<()> {
         self.0.back(directory)
+    }
+
+    pub(super) fn as_atomic_slice(&mut self) -> &[AtomicU64] {
+        AtomicU64::from_mut_slice(&mut self.0)
     }
 
     pub(in crate::table) fn record(&mut self, name: &[u8]) {
@@ -102,6 +107,18 @@ impl Filter {
         }
     }
 
+    pub(super) fn new_atomic(raw: &[u8], substrings: Option<&[AtomicU64]>) -> Self {
+        if let Some(bits) = substrings {
+            let filter = Self::build(raw, |word| record_triple_atomic(bits, word));
+            if let [.., a, b] = raw {
+                insert_atomic(bits, word(*a, *b, 0) as usize);
+            }
+            filter
+        } else {
+            Self::build(raw, |_| {})
+        }
+    }
+
     fn build(raw: &[u8], mut observe: impl FnMut(u32)) -> Self {
         let mut filter = Self::default();
         for &[a, b, c] in raw.array_windows() {
@@ -143,8 +160,21 @@ fn record_triple(bits: &mut [u64], word: u32) {
     insert(bits, PAIR_BITS + word as usize);
 }
 
+fn record_triple_atomic(bits: &[AtomicU64], word: u32) {
+    insert_atomic(bits, (word & 0xffff) as usize);
+    insert_atomic(bits, PAIR_BITS + word as usize);
+}
+
 fn insert(words: &mut [u64], bit: usize) {
     words[bit / 64] |= 1 << (bit % 64);
+}
+
+fn insert_atomic(words: &[AtomicU64], bit: usize) {
+    let mask = 1u64 << (bit % 64);
+    let slot = &words[bit / 64];
+    if slot.load(Ordering::Relaxed) & mask == 0 {
+        slot.fetch_or(mask, Ordering::Relaxed);
+    }
 }
 
 fn contains(words: &[u64], bit: usize) -> bool {
