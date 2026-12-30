@@ -39,7 +39,6 @@ use std::sync::{Arc, Mutex, Weak};
 use views::{Destination, Open, Windows};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::*;
-use windows::Win32::Globalization::GetUserDefaultUILanguage;
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetTickCount;
@@ -85,13 +84,9 @@ pub fn dark_mode_for_process() {
     shell::dark_process();
 }
 
-/// The user's UI language tag, such as `fr-FR`.
+/// The tag of the language to draw in ([`render::lang`]).
 pub fn ui_language() -> String {
-    let id = unsafe { GetUserDefaultUILanguage() };
-    match id & 0x3ff {
-        0x0c => "fr-FR".into(),
-        _ => "en-US".into(),
-    }
+    if render::lang::french() { "fr-FR".into() } else { "en-US".into() }
 }
 
 fn request_open(destination: Destination, requested: Instant, queued_ms: u32) {

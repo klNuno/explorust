@@ -134,7 +134,7 @@ impl App {
             }
             let k = self.k;
             if let Some(e) = &self.error {
-                render::text::draw(ctx, &self.text, &self.ui, e, area.0 + 24.0 * k, area.2 - 24.0 * k, area.1 + area.3 / 2.0, &brushes.dim, false);
+                render::text::draw(ctx, &self.text, &self.ui, &e.text(), area.0 + 24.0 * k, area.2 - 24.0 * k, area.1 + area.3 / 2.0, &brushes.dim, false);
             }
             if !fullscreen {
                 let name = self.path.rsplit('\\').next().unwrap_or("");

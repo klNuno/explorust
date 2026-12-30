@@ -28,7 +28,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, VIRTUAL_KEY, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows_core::{GUID, PCWSTR, w};
+use windows_core::{GUID, HSTRING, PCWSTR, w};
 
 const CLASS: PCWSTR = w!("explorust.switcher.taskview");
 pub const WM_ICONS: u32 = WM_APP + 1;
@@ -197,7 +197,7 @@ impl Tv {
             }
             Err(e) => {
                 log::line(&format!("task view: no desktop service ({e}), one desktop"));
-                self.desk_names = vec!["Desktop 1".into()];
+                self.desk_names = vec![crate::vdesk::unnamed(0)];
                 self.desk_ids = vec![GUID::zeroed()];
                 self.current = 0;
                 self.service = false;
@@ -271,7 +271,7 @@ impl Tv {
             focus: self.focus,
             dragging: self.drag.as_ref().filter(|d| d.active).map(|d| d.index),
             drop_on: self.drop_on,
-            empty: "No open windows on this desktop",
+            empty: crate::tr("No open windows on this desktop", "Aucune fenêtre ouverte sur ce bureau"),
         };
         if let Err(e) = p.task_view(&view) {
             log::line(&format!("task view draw: {e}"));
@@ -347,6 +347,7 @@ pub fn toggle() {
         t.draw();
         // SAFETY: shows our window.
         unsafe {
+            let _ = SetWindowTextW(t.hwnd, &HSTRING::from(crate::tr("Task View", "Vue des tâches")));
             let _ = ShowWindow(t.hwnd, SW_SHOW);
         }
         let tiles: Vec<String> =

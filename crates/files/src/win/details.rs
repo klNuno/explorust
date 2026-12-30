@@ -46,6 +46,11 @@ impl Pane {
         Ok(())
     }
 
+    /// Draws again next time: the texts changed.
+    pub fn forget(&mut self) {
+        self.last = None;
+    }
+
     /// Draws the details of `item` with the frame's `roles` (its settled plan), when the
     /// selection, the item or the palette changed.
     pub fn draw(&mut self, item: Option<&IShellItem>, selected: i32, roles: Roles, s: &Strings) -> Result<()> {

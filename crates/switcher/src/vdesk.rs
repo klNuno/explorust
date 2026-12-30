@@ -25,7 +25,12 @@ const IID_VDMI: GUID = GUID::from_u128(0x53f5ca0b_158f_4124_900c_057158060b27);
 /// IVirtualDesktop.
 const IID_VD: GUID = GUID::from_u128(0x3f07f4be_b107_441a_af0f_39d82529072c);
 
-/// One desktop: its COM object, id and name ("Desktop n" when the user gave none).
+/// The name of a desktop the user gave none, as Windows shows it.
+pub fn unnamed(index: usize) -> String {
+    format!("{} {}", crate::tr("Desktop", "Bureau"), index + 1)
+}
+
+/// One desktop: its COM object, id and name ([`unnamed`] when the user gave none).
 pub struct Desk {
     obj: IUnknown,
     pub id: GUID,
@@ -98,7 +103,7 @@ impl Vd {
             let get_name: unsafe extern "system" fn(*mut c_void, *mut HSTRING) -> HRESULT = slot(&obj, 5);
             let _ = get_name(obj.as_raw(), &mut name);
         }
-        let name = if name.is_empty() { format!("Desktop {}", index + 1) } else { name.to_string() };
+        let name = if name.is_empty() { unnamed(index) } else { name.to_string() };
         Desk { obj, id, name }
     }
 

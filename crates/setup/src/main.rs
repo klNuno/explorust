@@ -12,12 +12,16 @@ use lzma_rust2::LzmaReader;
 use lzma_rust2::filter::bcj::BcjReader;
 use std::io::{Read, Result};
 
+#[path = "../../lang.rs"]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+mod lang;
+
 include!(concat!(env!("OUT_DIR"), "/payload.rs"));
 
 /// Unpacks the payload and hands each file to `write`, in order. The stream must end exactly where
 /// the last file does with the coder in its final state, so a damaged installer is refused.
 fn unpack(write: impl Fn(&str, &[u8]) -> Result<()>) -> std::result::Result<(), String> {
-    let damaged = |_| "This installer is damaged: download it again.".to_string();
+    let damaged = |_| tr("This installer is damaged: download it again.", "Ce programme d’installation est endommagé : téléchargez-le de nouveau.").to_string();
     let total: usize = FILES.iter().map(|(_, size)| size).sum();
     let mut lzma = LzmaReader::new_with_props(PACKED, total as u64, PROPS, DICT, None).map_err(damaged)?;
     lzma.set_relaxed_end_condition(false);
@@ -31,6 +35,17 @@ fn unpack(write: impl Fn(&str, &[u8]) -> Result<()>) -> std::result::Result<(), 
     // The coder checks its final state when it is asked for more.
     stream.read(&mut [0]).map_err(damaged)?;
     Ok(())
+}
+
+/// The English or the French text, in the language explorust speaks.
+#[cfg(target_os = "windows")]
+fn tr(en: &'static str, fr: &'static str) -> &'static str {
+    if lang::french() { fr } else { en }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn tr(en: &'static str, _: &'static str) -> &'static str {
+    en
 }
 
 #[cfg(target_os = "windows")]
@@ -53,7 +68,7 @@ fn main() -> std::result::Result<(), String> {
 
 #[cfg(target_os = "windows")]
 mod win {
-    use super::{FILES, unpack};
+    use super::{FILES, tr, unpack};
     use std::path::PathBuf;
     use windows::Win32::Foundation::{HLOCAL, LocalFree};
     use windows::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
@@ -94,7 +109,10 @@ mod win {
             .iter()
             .any(|required| !FILES.iter().any(|(name, _)| name == required))
         {
-            return fail("This installer was built without its files (EXPLORUST_PAYLOAD).");
+            return fail(tr(
+                "This installer was built without its files (EXPLORUST_PAYLOAD).",
+                "Ce programme d’installation a été compilé sans ses fichiers (EXPLORUST_PAYLOAD).",
+            ));
         }
         let dir = match staging() {
             Ok(d) => d,
