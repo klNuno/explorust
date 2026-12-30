@@ -409,26 +409,17 @@ fn download_pdb(name: &str, key: &str, age: u32, destination: &Path, limit: Dura
     let parent = destination.parent().ok_or_else(|| local("PDB cache path has no parent".into()))?;
     fs::create_dir_all(parent)
         .map_err(|error| local(format!("create symbol cache {}: {error}", parent.display())))?;
-    let url = format!("https://msdl.microsoft.com/download/symbols/{name}/{key}/{name}");
-    // A network that is not up fails fast on resolve and connect; the whole try keeps `limit`.
-    let quick = limit.min(Duration::from_secs(5));
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(limit))
-        .timeout_resolve(Some(quick))
-        .timeout_connect(Some(quick))
-        .build()
-        .into();
-    let mut response = agent.get(&url)
-        .call()
-        .map_err(|error| (failure_of(&error), format!("download {url}: {error}")))?;
+    let path = format!("/download/symbols/{name}/{key}/{name}");
     let serial = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
     let temporary = parent.join(format!("{name}.{}.{serial}.download", std::process::id()));
     let mut output = fs::File::create_new(&temporary)
         .map_err(|error| local(format!("create {}: {error}", temporary.display())))?;
-    let written = io::copy(&mut response.body_mut().as_reader(), &mut output);
+    let written = fetch::get("msdl.microsoft.com", &path, limit, |bytes| {
+        io::Write::write_all(&mut output, bytes).map_err(|error| error.to_string())
+    });
     drop(output);
     let installed = written
-        .map_err(|error| (io_failure(&error), format!("download {url} into {}: {error}", temporary.display())))
+        .map_err(|error| (failure_of(&error), format!("download {path} into {}: {error}", temporary.display())))
         .and_then(|_| validate_pdb(&temporary, key, age).map_err(local))
         .and_then(|_| {
             fs::rename(&temporary, destination)
@@ -439,23 +430,19 @@ fn download_pdb(name: &str, key: &str, age: u32, destination: &Path, limit: Dura
     installed
 }
 
-fn failure_of(error: &ureq::Error) -> Failure {
+fn failure_of(error: &fetch::Error) -> Failure {
+    // WinHTTP's codes for a name that does not resolve, a server out of reach and a lost connection.
+    const NAME_NOT_RESOLVED: u32 = 12007;
+    const CANNOT_CONNECT: u32 = 12029;
+    const CONNECTION_ERROR: u32 = 12030;
     match error {
-        ureq::Error::StatusCode(status) => Failure::Status(*status),
-        ureq::Error::Io(error) => io_failure(error),
-        ureq::Error::Timeout(_) => Failure::Timeout,
-        ureq::Error::HostNotFound => Failure::HostNotFound,
-        ureq::Error::ConnectionFailed => Failure::ConnectionFailed,
-        _ => Failure::Other,
+        fetch::Error::Status(status) => Failure::Status(*status),
+        fetch::Error::Timeout => Failure::Timeout,
+        fetch::Error::Windows { code: NAME_NOT_RESOLVED, .. } => Failure::HostNotFound,
+        fetch::Error::Windows { code: CANNOT_CONNECT | CONNECTION_ERROR, .. } => Failure::ConnectionFailed,
+        fetch::Error::Truncated { .. } => Failure::Io { kind: io::ErrorKind::UnexpectedEof, os: None },
+        fetch::Error::Windows { .. } | fetch::Error::Body(_) => Failure::Other,
     }
-}
-
-/// A body read wraps ureq's own error in an io::Error; look through it.
-fn io_failure(error: &io::Error) -> Failure {
-    if let Some(inner) = error.get_ref().and_then(|inner| inner.downcast_ref::<ureq::Error>()) {
-        return failure_of(inner);
-    }
-    Failure::Io { kind: error.kind(), os: error.raw_os_error() }
 }
 
 fn validate_pdb(path: &Path, key: &str, image_age: u32) -> Result<(), String> {
