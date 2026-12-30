@@ -227,7 +227,7 @@ fn snap_to(h: HWND, zone: Zone, work: RECT) -> String {
     // SAFETY: window placement calls on another process's top-level window.
     unsafe {
         if IsZoomed(h).as_bool() || IsIconic(h).as_bool() {
-            let _ = ShowWindow(h, SW_RESTORE);
+            let _ = ShowWindowAsync(h, SW_RESTORE);
         }
         let mut win = RECT::default();
         let _ = GetWindowRect(h, &mut win);

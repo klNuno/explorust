@@ -74,6 +74,7 @@ struct Sw {
     verify: Option<(HWND, Instant, &'static str)>,
     scene: Option<Scene>,
     icons: HashMap<String, Option<Image>>,
+    dirty: bool,
 }
 
 thread_local! {
@@ -102,12 +103,25 @@ pub fn run() {
                 log::line(&format!("snap window not created: {e}"));
             }
             let mut msg = MSG::default();
-            // SAFETY: a plain message loop on this thread.
-            while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
+            // SAFETY: message loop that drains queued input before flushing one frame so fast
+            // repeated Tab/arrow presses never block behind back-to-back Present calls.
+            'pump: while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
                 unsafe {
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
+                    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                        if msg.message == WM_QUIT {
+                            break 'pump;
+                        }
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
                 }
+                with(|s| {
+                    if s.dirty {
+                        s.draw();
+                    }
+                });
             }
             crate::taskview::destroy();
             crate::snap::destroy();
@@ -157,7 +171,7 @@ fn create() -> windows_core::Result<(HWND, HWND)> {
             None,
         )?;
         style::bind_with_repaint(panel, Part::Switcher, WindowStyle::popup(TINT, 0x003A_3A3A), Some(|_| {
-            with(|s| s.draw());
+            with(|s| s.mark_dirty());
         }));
         let cmd = CreateWindowExW(WINDOW_EX_STYLE(0), &cmd_class, w!(""), WINDOW_STYLE(0), 0, 0, 0, 0, Some(HWND_MESSAGE), None, Some(inst.into()), None)?;
         bus::listen(cmd);
@@ -168,6 +182,16 @@ fn create() -> windows_core::Result<(HWND, HWND)> {
 
 impl Sw {
     fn new(cmd: HWND, panel: HWND) -> Self {
+        // Pre-create the Direct2D/DirectWrite scene parked at 1x1 so the first Alt+Tab renders on
+        // the first frame without cold-creating swapchain/DirectWrite objects while idle GPU
+        // memory stays negligible.
+        let scene = match Scene::new(panel, 1, 1) {
+            Ok(sc) => Some(sc),
+            Err(e) => {
+                log::line(&format!("scene prewarm: {e}"));
+                None
+            }
+        };
         Sw {
             cmd,
             panel,
@@ -187,8 +211,9 @@ impl Sw {
             ring_t0: None,
             refreshes: 0,
             verify: None,
-            scene: None,
+            scene,
             icons: HashMap::new(),
+            dirty: false,
         }
     }
 
@@ -214,7 +239,14 @@ impl Sw {
         }
     }
 
+    fn mark_dirty(&mut self) {
+        if self.phase == Phase::Shown {
+            self.dirty = true;
+        }
+    }
+
     fn draw(&mut self) {
+        self.dirty = false;
         if self.phase != Phase::Shown {
             return;
         }
@@ -223,8 +255,7 @@ impl Sw {
         let view = View {
             scale: self.scale,
             layout: &self.layout,
-            titles: self.entries.iter().map(|e| e.title.as_str()).collect(),
-            keys: self.entries.iter().map(|e| e.key.as_str()).collect(),
+            entries: &self.entries,
             icons: &self.icons,
             sel: self.sel,
             ring,
@@ -245,10 +276,10 @@ impl Sw {
             self.ring_from = self.ring_now();
             self.ring_t0 = Some(Instant::now());
             // SAFETY: a timer on our own window, killed when the glide ends.
-            unsafe { SetTimer(Some(self.panel), T_ANIM, 8, None) };
+            unsafe { SetTimer(Some(self.panel), T_ANIM, 16, None) };
         }
         self.sel = i;
-        self.draw();
+        self.mark_dirty();
     }
 
     /// Registers the thumbnails, lays out, sizes and places the panel. The panel's monitor is the
@@ -291,7 +322,8 @@ impl Sw {
                 height,
                 SWP_NOACTIVATE,
             );
-            if let Some(scene) = &self.scene {
+            if let Some(scene) = &mut self.scene {
+                scene.clear_titles();
                 if let Err(e) = scene.resize(width as u32, height as u32) {
                     log::line(&format!("scene resize: {e}"));
                 }
@@ -360,6 +392,7 @@ impl Sw {
     fn close(&mut self) -> bool {
         let shown = self.phase == Phase::Shown;
         self.phase = Phase::Idle;
+        self.dirty = false;
         self.mode = model::Mode::default();
         // SAFETY: timers and visibility of our own windows.
         unsafe {
@@ -372,8 +405,11 @@ impl Sw {
             }
         }
         self.unregister();
-        if shown && let Some(scene) = &self.scene && let Err(e) = scene.resize(1, 1) {
-            log::line(&format!("hidden scene resize: {e}"));
+        if let Some(scene) = &mut self.scene {
+            scene.clear_titles();
+            if shown && let Err(e) = scene.resize(1, 1) {
+                log::line(&format!("hidden scene resize: {e}"));
+            }
         }
         shown
     }
@@ -442,8 +478,14 @@ fn on_next(back: bool, persistent: bool) {
         if s.phase != Phase::Idle {
             let n = model::step(s.sel, s.entries.len(), back);
             s.select(n);
-            if persistent && was_transient {
+            if s.phase == Phase::Pending {
+                // A second Tab means the user is choosing from the list, not doing a one-tap
+                // quick switch: put the panel up now instead of waiting out SHOW_DELAY_MS.
+                // SAFETY: cancels our own timer.
+                let _ = unsafe { KillTimer(Some(s.cmd), T_SHOW) };
                 s.show();
+            }
+            if persistent && was_transient {
                 focus = Some(s.panel);
             }
             return None;
@@ -716,7 +758,7 @@ fn on_mouse_move(hwnd: HWND, lp: LPARAM) {
             s.hover_close = on_close;
             match hit {
                 Some(i) if i != s.sel => s.select(i),
-                _ => s.draw(),
+                _ => s.mark_dirty(),
             }
         }
     });
@@ -759,7 +801,7 @@ fn on_refresh() {
                 s.ring_t0 = None;
                 s.hover = None;
                 s.arrange();
-                s.draw();
+                s.mark_dirty();
             }
             // SAFETY: our own timer.
             let _ = unsafe { KillTimer(Some(s.panel), T_REFRESH) };
@@ -812,7 +854,7 @@ unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 if s.hover.is_some() {
                     s.hover = None;
                     s.hover_close = false;
-                    s.draw();
+                    s.mark_dirty();
                 }
             });
             LRESULT(0)
@@ -829,7 +871,7 @@ unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                     // SAFETY: our own timer.
                     let _ = unsafe { KillTimer(Some(hwnd), T_ANIM) };
                 }
-                s.draw();
+                s.mark_dirty();
             });
             LRESULT(0)
         }
@@ -842,7 +884,7 @@ unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             let got = unsafe { Box::from_raw(lp.0 as *mut Vec<(String, Option<Image>)>) };
             with(|s| {
                 s.icons.extend(got.into_iter().filter(|(key, _)| s.entries.iter().any(|entry| entry.key == *key)));
-                s.draw();
+                s.mark_dirty();
             });
             LRESULT(0)
         }
