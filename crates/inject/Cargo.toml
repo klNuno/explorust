@@ -4,12 +4,11 @@ edition.workspace = true
 version.workspace = true
 publish.workspace = true
 
-# One crate, two artifacts: `explorust_inject.dll` (the hook procedure that styles a window from
-# inside its process) and the loader linked into explorust (`explorust_inject::run`), which finds
-# the target windows from an out-of-context WinEvent hook and loads the DLL into their thread only.
+# The hook procedure that styles a window from inside its process, and the loader linked into
+# explorust (`explorust_inject::run`), which finds the target windows from an out-of-context WinEvent
+# hook and loads the DLL into their thread only. `crates/inject-dll` builds the DLL from this library.
 [lib]
 name = "explorust_inject"
-crate-type = ["cdylib", "rlib"]
 
 [[bin]]
 name = "inject-dev"

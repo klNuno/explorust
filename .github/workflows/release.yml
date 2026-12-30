@@ -51,8 +51,11 @@ jobs:
           EXPLORUST_UIACCESS: '1'
         run: >-
           cargo +stable-x86_64-pc-windows-gnu build --release --locked
-          -p shell -p keys -p guard -p explorust-switch -p files -p inject
+          -p shell -p keys -p guard -p explorust-switch -p files -p inject-dll
           -p notify -p viewer -p taskman -p fsindex -p settings
+          --lib --bin explorust --bin explorust-guard --bin explorust-supervisor
+          --bin explorust-switch --bin explorust-keys --bin explorust-open --bin explorust-notify
+          --bin explorust-viewer --bin explorust-taskman --bin explorust-index --bin explorust-settings
       - name: Sign the payload and build the signed installer
         env:
           EXPLORUST_SIGN_KEY: ${{ secrets.EXPLORUST_SIGN_KEY }}

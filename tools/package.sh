@@ -10,10 +10,12 @@ cd -- "$(dirname -- "$0")/.."
 t=target/x86_64-pc-windows-gnu/release
 pay=target/package/payload
 build() { nice -n 10 env EXPLORUST_PACKAGE=1 EXPLORUST_UIACCESS=1 cargo build --release --locked --target x86_64-pc-windows-gnu "$@"; }
-build --jobs 3 -p shell -p keys -p guard -p explorust-switch -p files -p inject -p notify -p viewer -p taskman -p fsindex -p settings
+# Only what ships: the same packages also hold test programs, each as slow to link.
+bins=(explorust explorust-guard explorust-supervisor explorust-switch explorust-keys explorust-open explorust-notify explorust-viewer explorust-taskman explorust-index explorust-settings)
+build --jobs 3 -p shell -p keys -p guard -p explorust-switch -p files -p inject-dll -p notify -p viewer -p taskman -p fsindex -p settings --lib "${bins[@]/#/--bin=}"
 rm -rf target/package
 mkdir -p "$pay" dist
-for f in explorust.exe explorust-guard.exe explorust-supervisor.exe explorust-switch.exe explorust-keys.exe explorust-open.exe explorust_inject.dll explorust-notify.exe explorust-viewer.exe explorust-taskman.exe explorust-index.exe explorust-settings.exe; do
+for f in "${bins[@]/%/.exe}" explorust_inject.dll; do
   cp "$t/$f" "$pay/$f"
 done
 python3 -I crates/notify/package/make-msix.py target/package/msix --shell
