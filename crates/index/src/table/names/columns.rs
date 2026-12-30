@@ -111,6 +111,51 @@ impl Columns {
         self.data.iter_mut().for_each(Arena::shrink_to_fit);
         self.blocks.iter_mut().for_each(Arena::shrink_to_fit);
     }
+
+    pub(super) fn append_worker(&mut self, mut data: Vec<Arena<u8>>, blocks: Vec<Block>) {
+        let base_segment = self.data.len() as u32;
+        self.data.append(&mut data);
+        for mut block in blocks {
+            if self.count.is_multiple_of(BLOCKS_PER_SEGMENT) {
+                next_segment(&mut self.blocks, self.backing.as_deref());
+            }
+            block.segment += base_segment;
+            let dest = self.blocks.last_mut().unwrap();
+            dest.reserve_append(1, false);
+            dest.push(block);
+            self.count += 1;
+        }
+    }
+}
+
+pub(super) fn push_local(
+    data: &mut Vec<Arena<u8>>,
+    blocks: &mut Vec<Block>,
+    raw: usize,
+    raw_len: usize,
+    bytes: &[u8],
+    filter: Filter,
+) {
+    if data
+        .last()
+        .is_none_or(|segment| segment.len() + bytes.len() > PAYLOAD_BYTES)
+    {
+        data.push(Arena::default());
+    }
+    let segment = (data.len() - 1) as u32;
+    let payload = data.last_mut().unwrap();
+    let offset = payload.len();
+    payload.reserve_append(bytes.len(), false);
+    payload.resize(offset + bytes.len(), 0);
+    payload[offset..].copy_from_slice(bytes);
+    blocks.push(Block {
+        raw,
+        raw_len: raw_len as u32,
+        segment,
+        offset: offset as u32,
+        stored_len: bytes.len() as u32,
+        filter,
+    });
 }
 
 fn sealed<T>(segments: &mut [Arena<T>]) -> &mut [Arena<T>] {
@@ -119,11 +164,11 @@ fn sealed<T>(segments: &mut [Arena<T>]) -> &mut [Arena<T>] {
 }
 
 fn next_segment<T: Pod>(segments: &mut Vec<Arena<T>>, directory: Option<&Path>) {
-    if let Some(last) = segments.last_mut() {
-        if let Some(directory) = directory {
-            // Leave this segment readable on the heap if the scratch file cannot be mapped.
-            let _ = last.back_sealed(directory);
-        }
+    if let Some(last) = segments.last_mut()
+        && let Some(directory) = directory
+    {
+        // Leave this segment readable on the heap if the scratch file cannot be mapped.
+        let _ = last.back_sealed(directory);
     }
     segments.push(Arena::default());
 }
