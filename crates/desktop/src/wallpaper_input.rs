@@ -9,6 +9,7 @@ use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, WAIT_OBJE
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::System::Threading::{CreateEventW, INFINITE, SetEvent};
+use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::Controls::{LVIS_SELECTED, LVITEMW, LVM_SETITEMSTATE};
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
@@ -28,6 +29,7 @@ struct Observer {
     target: Target,
     activation: Arc<ClickActivation>,
     down_on_wallpaper: Cell<Option<POINT>>,
+    hook: Cell<Option<HHOOK>>,
 }
 
 thread_local! {
@@ -60,6 +62,7 @@ impl Hook {
                     target,
                     activation: hook_activation,
                     down_on_wallpaper: Cell::new(None),
+                    hook: Cell::new(None),
                 };
                 if let Err(e) = observe(observer, HANDLE(shutdown.as_raw_handle())) {
                     crate::log::line(&format!("wallpaper input observation: {e}"));
@@ -101,12 +104,27 @@ fn observe(observer: Observer, stop: HANDLE) -> windows_core::Result<()> {
         });
         let mut msg = MSG::default();
         let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
-        let hook = SetWindowsHookExW(
-            WH_MOUSE_LL,
-            Some(mouse),
-            Some(GetModuleHandleW(None)?.into()),
+        let fg_hook = SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            None,
+            Some(foreground_changed),
             0,
-        )?;
+            0,
+            WINEVENT_OUTOFCONTEXT,
+        );
+        let initial = OBSERVER.with(|slot| {
+            let Some(observer) = slot.get() else {
+                return Ok(());
+            };
+            sync_mouse_hook(observer, super::fullscreen_in_front())
+        });
+        if let Err(e) = initial {
+            if !fg_hook.is_invalid() {
+                let _ = UnhookWinEvent(fg_hook);
+            }
+            return Err(e);
+        }
         #[cfg(test)]
         tests::mark_observing(true);
         let handles = [stop];
@@ -120,12 +138,71 @@ fn observe(observer: Observer, stop: HANDLE) -> windows_core::Result<()> {
             if ready.0 != WAIT_OBJECT_0.0 + 1 {
                 break;
             }
-            let _ = PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE);
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                DispatchMessageW(&msg);
+            }
         }
         #[cfg(test)]
         tests::mark_observing(false);
-        UnhookWindowsHookEx(hook)
+        if !fg_hook.is_invalid() {
+            let _ = UnhookWinEvent(fg_hook);
+        }
+        let hook = OBSERVER.with(|slot| slot.get().and_then(|o| o.hook.take()));
+        if let Some(hook) = hook {
+            UnhookWindowsHookEx(hook)?;
+        }
+        Ok(())
     }
+}
+
+fn sync_mouse_hook(observer: &Observer, fullscreen: bool) -> windows_core::Result<()> {
+    if fullscreen {
+        observer.down_on_wallpaper.set(None);
+        if let Some(hook) = observer.hook.take() {
+            // SAFETY: hook was installed on this thread.
+            let _ = unsafe { UnhookWindowsHookEx(hook) };
+        }
+        return Ok(());
+    }
+    if observer.hook.get().is_none() {
+        // SAFETY: installs the low-level mouse hook on this dedicated pump thread.
+        let hook = unsafe {
+            SetWindowsHookExW(
+                WH_MOUSE_LL,
+                Some(mouse),
+                Some(GetModuleHandleW(None)?.into()),
+                0,
+            )?
+        };
+        observer.hook.set(Some(hook));
+    }
+    Ok(())
+}
+
+unsafe extern "system" fn foreground_changed(
+    _: HWINEVENTHOOK,
+    _: u32,
+    hwnd: HWND,
+    _: i32,
+    _: i32,
+    _: u32,
+    _: u32,
+) {
+    OBSERVER.with(|slot| {
+        let Some(observer) = slot.get() else {
+            return;
+        };
+        let t = observer.target;
+        // SAFETY: read-only ancestor/child queries on the foreground window handle.
+        let desktop_fg = !hwnd.is_invalid()
+            && (hwnd == t.progman
+                || hwnd == t.view
+                || hwnd == t.worker
+                || unsafe { GetAncestor(hwnd, GA_ROOT) } == t.progman
+                || unsafe { IsChild(t.worker, hwnd) }.as_bool());
+        let paused = !desktop_fg && super::fullscreen_in_front();
+        let _ = sync_mouse_hook(observer, paused);
+    });
 }
 
 unsafe extern "system" fn mouse(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {

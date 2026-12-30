@@ -12,7 +12,7 @@ use windows::Win32::Graphics::Gdi::{
     DeleteDC, DeleteObject, GetSysColor, COLOR_BACKGROUND, HBITMAP, HDC, HGDIOBJ, SRCCOPY, SelectObject,
 };
 use windows::Win32::Graphics::Imaging::{
-    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppBGRA, IWICBitmapSource, IWICImagingFactory,
+    CLSID_WICImagingFactory, GUID_WICPixelFormat24bppBGR, IWICBitmapSource, IWICImagingFactory,
     WICBitmapDitherTypeNone, WICBitmapInterpolationModeHighQualityCubic, WICBitmapPaletteTypeCustom,
     WICDecodeMetadataCacheOnDemand, WICRect,
 };
@@ -32,10 +32,24 @@ pub struct Settings {
     pub color: u32,
 }
 
+/// Decoded wallpaper bitmap transferred from the worker thread to Progman, or `None` when the
+/// desktop uses a solid background color (zero bitmap memory).
 pub struct Frame {
     pub area: Rect,
-    /// Top-down BGRA rows of `area`.
-    pub pixels: Vec<u8>,
+    bmp: Option<OwnedBitmap>,
+}
+
+struct OwnedBitmap(HBITMAP);
+
+// SAFETY: an unselected HBITMAP GDI handle can be created on a worker thread and selected into
+// Progman's memory DC on the UI thread; ownership transfers uniquely through `Box<Frame>`.
+unsafe impl Send for OwnedBitmap {}
+
+impl Drop for OwnedBitmap {
+    fn drop(&mut self) {
+        // SAFETY: self exclusively owns this unselected HBITMAP.
+        let _ = unsafe { DeleteObject(self.0.into()) };
+    }
 }
 
 pub fn settings() -> Settings {
@@ -102,28 +116,78 @@ pub fn spawn(hwnd: HWND, generation: usize) {
     });
 }
 
-fn bgra(colorref: u32) -> [u8; 4] {
-    [(colorref >> 16) as u8, (colorref >> 8) as u8, colorref as u8, 255]
+fn bgr(colorref: u32) -> [u8; 3] {
+    [(colorref >> 16) as u8, (colorref >> 8) as u8, colorref as u8]
+}
+
+fn stride_24bpp(width: i32) -> usize {
+    (width as usize * 3).next_multiple_of(4)
+}
+
+fn fill_bgr(pixels: &mut [u8], width: usize, height: usize, stride: usize, color: [u8; 3]) {
+    let mut row = vec![0u8; stride];
+    for px in row[..width * 3].as_chunks_mut::<3>().0 {
+        *px = color;
+    }
+    for y in 0..height {
+        let start = y * stride;
+        pixels[start..start + stride].copy_from_slice(&row);
+    }
 }
 
 pub fn render(s: &Settings, monitors: &[Rect], virt: Rect) -> Frame {
     let w = virt.w.max(1);
     let h = virt.h.max(1);
-    let px = bgra(s.color);
-    let mut pixels = Vec::with_capacity((w * h * 4) as usize);
-    for _ in 0..w * h {
-        pixels.extend_from_slice(&px);
-    }
-    let mut frame = Frame { area: Rect::new(virt.x, virt.y, w, h), pixels };
-    if let Some(path) = &s.path {
-        if let Err(e) = draw_image(&mut frame, path, s.fit, monitors) {
-            log::line(&format!("wallpaper {path:?} not drawn: {e}"));
+    let area = Rect::new(virt.x, virt.y, w, h);
+    let Some(path) = &s.path else {
+        return Frame { area, bmp: None };
+    };
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            biHeight: -h,
+            biPlanes: 1,
+            biBitCount: 24,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bits = std::ptr::null_mut();
+    // SAFETY: creates a top-down 24bpp BGR DIB section directly so WIC decodes into the final
+    // GDI backing store without an intermediate heap Vec<u8> allocation.
+    let bmp = match unsafe { CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) } {
+        Ok(bmp) if !bits.is_null() => OwnedBitmap(bmp),
+        Ok(bmp) => {
+            let _ = unsafe { DeleteObject(bmp.into()) };
+            return Frame { area, bmp: None };
         }
+        Err(e) => {
+            log::line(&format!("wallpaper DIB {w}x{h} failed: {e}"));
+            return Frame { area, bmp: None };
+        }
+    };
+    let stride = stride_24bpp(w);
+    let total = stride * h as usize;
+    // SAFETY: CreateDIBSection allocated `stride * h` writable bytes at `bits` while `bmp` lives.
+    let pixels = unsafe { std::slice::from_raw_parts_mut(bits.cast::<u8>(), total) };
+    fill_bgr(pixels, w as usize, h as usize, stride, bgr(s.color));
+    if let Err(e) = draw_image(pixels, area, stride, path, s.fit, monitors) {
+        log::line(&format!("wallpaper {path:?} not drawn: {e}"));
+        return Frame { area, bmp: None };
     }
-    frame
+    Frame { area, bmp: Some(bmp) }
 }
 
-fn draw_image(frame: &mut Frame, path: &std::path::Path, fit: Fit, monitors: &[Rect]) -> windows_core::Result<()> {
+fn draw_image(
+    pixels: &mut [u8],
+    frame_area: Rect,
+    stride: usize,
+    path: &std::path::Path,
+    fit: Fit,
+    monitors: &[Rect],
+) -> windows_core::Result<()> {
     // SAFETY: WIC calls on objects this function owns; buffers are sized for each copy.
     unsafe {
         let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
@@ -136,7 +200,7 @@ fn draw_image(frame: &mut Frame, path: &std::path::Path, fit: Fit, monitors: &[R
         let conv = f.CreateFormatConverter()?;
         conv.Initialize(
             &dec.GetFrame(0)?,
-            &GUID_WICPixelFormat32bppBGRA,
+            &GUID_WICPixelFormat24bppBGR,
             WICBitmapDitherTypeNone,
             None,
             0.0,
@@ -146,7 +210,7 @@ fn draw_image(frame: &mut Frame, path: &std::path::Path, fit: Fit, monitors: &[R
         let (mut iw, mut ih) = (0u32, 0u32);
         src.GetSize(&mut iw, &mut ih)?;
         let img = (iw as i32, ih as i32);
-        for area in layout::wallpaper_areas(fit, monitors, frame.area) {
+        for area in layout::wallpaper_areas(fit, monitors, frame_area) {
             let first = layout::place(fit, img, area);
             let mut dests = vec![first];
             if fit == Fit::Tile {
@@ -169,20 +233,15 @@ fn draw_image(frame: &mut Frame, path: &std::path::Path, fit: Fit, monitors: &[R
                 sc.cast()?
             };
             for d in dests {
-                let vis = d.intersect(&area).intersect(&frame.area);
+                let vis = d.intersect(&area).intersect(&frame_area);
                 if vis.is_empty() {
                     continue;
                 }
-                let stride = frame.area.w as usize * 4;
-                let start = (vis.y - frame.area.y) as usize * stride + (vis.x - frame.area.x) as usize * 4;
-                let len = (vis.h as usize - 1) * stride + vis.w as usize * 4;
+                let start = (vis.y - frame_area.y) as usize * stride + (vis.x - frame_area.x) as usize * 3;
+                let len = (vis.h as usize - 1) * stride + vis.w as usize * 3;
                 let rc = WICRect { X: vis.x - d.x, Y: vis.y - d.y, Width: vis.w, Height: vis.h };
-                scaled.CopyPixels(&rc, stride as u32, &mut frame.pixels[start..start + len])?;
+                scaled.CopyPixels(&rc, stride as u32, &mut pixels[start..start + len])?;
             }
-        }
-        // Wallpapers are opaque: drop any alpha the file carried.
-        for p in frame.pixels.chunks_exact_mut(4) {
-            p[3] = 255;
         }
     }
     Ok(())
@@ -197,30 +256,17 @@ pub struct Surface {
 }
 
 impl Surface {
-    pub fn new(frame: &Frame) -> Option<Surface> {
-        let bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: frame.area.w,
-                biHeight: -frame.area.h,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut bits = std::ptr::null_mut();
-        // SAFETY: a top-down 32 bpp DIB of the frame's size; the copy fits its pixel buffer.
+    pub fn new(mut frame: Frame) -> Option<Surface> {
+        let owned = frame.bmp.take()?;
+        let bmp = owned.0;
+        std::mem::forget(owned);
+        // SAFETY: selects the owned 24bpp DIB into a fresh memory DC; Drop restores and frees both.
         unsafe {
             let dc = CreateCompatibleDC(None);
-            let bmp = CreateDIBSection(Some(dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
-            if bits.is_null() {
+            if dc.is_invalid() {
                 let _ = DeleteObject(bmp.into());
-                let _ = DeleteDC(dc);
                 return None;
             }
-            std::ptr::copy_nonoverlapping(frame.pixels.as_ptr(), bits.cast::<u8>(), frame.pixels.len());
             let old = SelectObject(dc, bmp.into());
             Some(Surface { dc, bmp, old })
         }
