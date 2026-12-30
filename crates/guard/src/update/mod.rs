@@ -19,7 +19,6 @@ use release::{Release, SETUP, State};
 use std::io::Write;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{CloseHandle, ERROR_CANCELLED};
 use windows::Win32::System::Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject};
@@ -27,14 +26,16 @@ use windows::Win32::UI::Shell::{SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELL
 use windows::core::{GUID, HSTRING, PCWSTR, w};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const API: &str = "api.github.com";
-const LATEST: &str = "/repos/klNuno/explorust/releases/latest";
+/// What the release workflow says of the latest installer. A file of the release and not GitHub's
+/// API, which answers 60 times an hour to a whole network and then refuses.
+const LATEST: &str = "/klNuno/explorust/releases/latest/download/latest.txt";
+const HOST: &str = "github.com";
 /// Tells the new version's `--setup` that this update started it: it asks and shows nothing.
 pub const QUIET: &str = "--update";
 const ANSWER_LIMIT: Duration = Duration::from_secs(10);
 const DOWNLOAD_LIMIT: Duration = Duration::from_secs(10 * 60);
-/// GitHub's answer about one release is some ten kilobytes.
-const MOST_ANSWER: usize = 1 << 20;
+/// The answer is one line.
+const MOST_ANSWER: usize = 1 << 12;
 const FILE_SHARE_READ: u32 = 1;
 
 /// Loads functions of a system DLL into a struct named `$api`.
@@ -61,23 +62,14 @@ macro_rules! api {
 }
 use api;
 
-/// The latest release when it is newer than this one, within [`ANSWER_LIMIT`]. A thread of its own
-/// keeps that promise where WinHTTP does not: it looks for a proxy before its timeouts count.
-fn latest() -> Result<Option<Release>, String> {
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let answer = || {
-            let mut body = Vec::new();
-            fetch::get(API, LATEST, ANSWER_LIMIT, |bytes| {
-                body.extend_from_slice(bytes);
-                if body.len() > MOST_ANSWER { Err("GitHub's answer is too long".into()) } else { Ok(()) }
-            })
-            .map_err(|e| e.to_string())?;
-            release::newer(&String::from_utf8_lossy(&body), VERSION)
-        };
-        let _ = tx.send(answer());
-    });
-    rx.recv_timeout(ANSWER_LIMIT).unwrap_or_else(|_| Err("GitHub did not answer in time".into()))
+/// The latest release when it is newer than this one, within [`ANSWER_LIMIT`].
+fn latest() -> Result<Option<Release>, fetch::Error> {
+    let mut body = Vec::new();
+    fetch::get(HOST, LATEST, ANSWER_LIMIT, |bytes| {
+        body.extend_from_slice(bytes);
+        if body.len() > MOST_ANSWER { Err("GitHub's answer is too long".into()) } else { Ok(()) }
+    })?;
+    release::newer(&String::from_utf8_lossy(&body), VERSION).map_err(fetch::Error::Body)
 }
 
 pub fn status() -> u32 {
@@ -163,7 +155,7 @@ pub fn install(version: &str) -> u32 {
 
 /// Downloads `version`, checks it, and runs its installer to the end.
 fn fetch_and_run(version: &str, quiet: bool, step: &mut dyn FnMut(State, u8)) -> Result<Installed, String> {
-    let release = latest()?.filter(|release| release.version == version).ok_or("The release changed. Check again.")?;
+    let release = latest().map_err(|e| e.to_string())?.filter(|release| release.version == version).ok_or("The release changed. Check again.")?;
     let dir = std::env::temp_dir().join(format!("explorust-{:?}", GUID::new().map_err(|e| e.to_string())?));
     std::fs::create_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let setup = dir.join(SETUP);
@@ -182,7 +174,7 @@ fn download(release: &Release, to: &Path, step: &mut dyn FnMut(State, u8)) -> Re
     let mut file = std::fs::OpenOptions::new().write(true).create_new(true).share_mode(0).open(to).map_err(|e| e.to_string())?;
     let mut got = 0;
     let path = format!("/klNuno/explorust/releases/download/v{}/{SETUP}", release.version);
-    fetch::get("github.com", &path, DOWNLOAD_LIMIT, |bytes| {
+    fetch::get(HOST, &path, DOWNLOAD_LIMIT, |bytes| {
         got += bytes.len() as u64;
         if got > release.size {
             return Err("The download is larger than the release".into());
@@ -256,7 +248,7 @@ pub fn run() -> u32 {
 /// The dialogs of an install without its settings window.
 fn ask() -> Result<(), String> {
     let title = tr("Mise à jour d'explorust", "Update explorust");
-    let Some(release) = ui::working(title, tr("Recherche sur GitHub.", "Checking GitHub for updates."), latest)? else {
+    let Some(release) = ui::working(title, tr("Recherche sur GitHub.", "Checking GitHub for updates."), latest).map_err(|e| e.to_string())? else {
         ui::tell(Icon::Info, tr("explorust est à jour", "explorust is up to date"), VERSION, None);
         return Ok(());
     };

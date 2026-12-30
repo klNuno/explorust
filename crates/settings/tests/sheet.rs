@@ -251,6 +251,7 @@ fn every_state_of_the_update_and_of_the_rehearsal_fits() {
         ("cancelled", Update::Cancelled(v())),
         ("failed", Update::Failed(Some("Sign in with an administrator account to update".into()))),
         ("offline", Update::Failed(None)),
+        ("refused", Update::Refused),
     ];
     for fr in [false, true] {
         for (name, update) in states.clone() {
