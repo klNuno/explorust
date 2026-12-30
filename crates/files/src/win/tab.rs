@@ -326,7 +326,6 @@ pub struct Tab {
     pub title: String,
     pub crumbs: Vec<(String, Pidl)>,
     pub item: Option<IShellItem>,
-    pub icon: Option<(u32, u32, Vec<u8>)>,
     pub path: Option<String>,
     pub query: String,
     pub generation: usize,
@@ -346,7 +345,6 @@ impl Tab {
             title: String::new(),
             crumbs: Vec::new(),
             item: None,
-            icon: None,
             path: None,
             query: String::new(),
             generation: 0,
@@ -592,14 +590,13 @@ impl Tab {
         }
     }
 
-    /// Records a completed navigation: history, title, breadcrumb and icon.
+    /// Records a completed navigation: history, title, and breadcrumb.
     pub fn navigated(&mut self, p: Pidl) {
         let item = p.item().ok();
         self.history.navigated(p);
         if let Some(item) = item {
             self.title = shell::name(&item, SIGDN_NORMALDISPLAY);
             self.crumbs = shell::crumbs(&item);
-            self.icon = shell::icon(&item, 16);
             self.path = shell::fs_path(&item);
             self.item = Some(item);
         }

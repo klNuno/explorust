@@ -19,7 +19,7 @@ use crate::restyle::Restyle;
 use crate::win::shell::{self, Pidl};
 use crate::win::tab::{self, Tab};
 use crate::win::input::{self, BrowserInput};
-use crate::win::{address, breadcrumb, clipboard, drops, folder_options, log, menus, operations, search, share, shellwindows, tree};
+use crate::win::{address, breadcrumb, clipboard, drops, folder_options, icons, log, menus, operations, search, share, shellwindows, tree};
 use render::style::{self, Native, Part, WindowStyle};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -154,6 +154,8 @@ pub struct Frame {
     wheel_rest: i32,
     s: &'static Strings,
     icons: HashMap<usize, ID2D1Bitmap1>,
+    icon_cache: icons::Cache<ID2D1Bitmap1>,
+    icon_worker: Option<icons::Worker>,
     window_active: bool,
     tracking: bool,
     parked: bool,
@@ -178,6 +180,7 @@ struct FrameSlot {
     navigation_wake: Cell<bool>,
     search_wake: Cell<bool>,
     crumb_wake: Cell<bool>,
+    icon_wake: Cell<bool>,
     operation_wake: Cell<Option<usize>>,
     /// Coalesced selection-change wake: stores the browser id while a MSG_SELECTION is queued.
     selection_wake: Cell<Option<usize>>,
@@ -203,6 +206,9 @@ impl FrameSlot {
         }
         if self.crumb_wake.replace(false) {
             unsafe { let _ = PostMessageW(Some(hwnd), breadcrumb::MSG_CHILDREN, WPARAM(0), LPARAM(0)); }
+        }
+        if self.icon_wake.replace(false) {
+            unsafe { let _ = PostMessageW(Some(hwnd), icons::MSG_ICON, WPARAM(0), LPARAM(0)); }
         }
         if let Some(worker) = self.operation_wake.take() {
             unsafe { let _ = PostMessageW(Some(hwnd), operations::MSG_OPERATION, WPARAM(worker), LPARAM(0)); }
@@ -435,6 +441,8 @@ pub fn create(place: &Pidl, x: i32, y: i32, reload_folder: Arc<Mutex<Option<Stri
             wheel_rest: 0,
             s,
             icons: HashMap::new(),
+            icon_cache: icons::Cache::default(),
+            icon_worker: None,
             window_active: false,
             tracking: false,
             parked: true,
@@ -450,6 +458,7 @@ pub fn create(place: &Pidl, x: i32, y: i32, reload_folder: Arc<Mutex<Option<Stri
         let rc = Rc::new(FrameSlot {
             frame: RefCell::new(frame), navigation_wake: Cell::new(false), search_wake: Cell::new(false),
             crumb_wake: Cell::new(false),
+            icon_wake: Cell::new(false),
             operation_wake: Cell::new(None),
             selection_wake: Cell::new(None),
             selection_deferred: Cell::new(None),
@@ -1853,14 +1862,24 @@ impl Frame {
     fn navigated(&mut self, id: usize, p: Pidl) {
         let active_id = self.tab().map(|t| t.id);
         let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) else { return };
+        let place = p.clone();
         t.navigated(p);
         log::line(&format!("tab {id}: displaying {:?}", t.path.as_deref().unwrap_or(&t.title)));
-        if let Some((w, h, px)) = &t.icon {
-            if let Ok(b) = self.canvas.bitmap(*w, *h, px) {
-                self.icons.insert(id, b);
+        let title = t.title.clone();
+        if let Some(cached) = self.icon_cache.get(&place).cloned() {
+            self.icons.insert(id, cached);
+        } else {
+            self.icons.remove(&id);
+            if self.icon_worker.is_none() {
+                match icons::Worker::new(self.hwnd) {
+                    Ok(worker) => self.icon_worker = Some(worker),
+                    Err(error) => log::line(&format!("icon worker failed: {error}")),
+                }
+            }
+            if let Some(worker) = &self.icon_worker {
+                worker.request(id, place);
             }
         }
-        let title = t.title.clone();
         if let Some(t0) = self.opened.take() {
             log::line(&format!(
                 "view ready on {title:?}: {:.1} ms after the open",
@@ -1873,6 +1892,22 @@ impl Frame {
             self.select_pending();
         }
         self.draw();
+    }
+
+    fn icon_results(&mut self) {
+        let Some(ready) = self.icon_worker.as_ref().map(icons::Worker::take_all) else { return };
+        let mut changed = false;
+        for icons::Ready { tab, place, image: (w, h, px) } in ready {
+            let Ok(bitmap) = self.canvas.bitmap(w, h, &px) else { continue };
+            self.icon_cache.insert(place.clone(), bitmap.clone());
+            if self.tabs.iter().any(|t| t.id == tab && t.history.current() == Some(&place)) {
+                self.icons.insert(tab, bitmap);
+                changed = true;
+            }
+        }
+        if changed {
+            self.draw();
+        }
     }
 
     fn drain_navigation(&mut self) {
@@ -2388,6 +2423,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 LRESULT(0)
             }
+            icons::MSG_ICON => {
+                if let Some(slot) = find(hwnd) && slot.with(hwnd, Frame::icon_results).is_none() {
+                    slot.icon_wake.set(true);
+                }
+                LRESULT(0)
+            }
             WM_TIMER if wp.0 == TIMER_REVEAL => {
                 with(hwnd, Frame::reveal_in_tree);
                 LRESULT(0)
@@ -2433,6 +2474,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     f.new_tabs.close();
                     f.operations.take();
                     f.search_worker.take();
+                    f.crumb_worker.take();
+                    f.icon_worker.take();
+                    f.addresses.shutdown();
+                    f.details.take();
+                    f.tip.take();
+                    f.clipboard_notice.take();
+                    f.sharing.take();
+                    f.icons.clear();
+                    f.icon_cache.clear();
                     f.tabs.clear();
                     f.reload_folder.lock().unwrap().take();
                     f.sw_cookie.take()

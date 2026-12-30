@@ -573,7 +573,6 @@ pub fn dark_children(root: HWND) {
 
 /// The icon of `item` as premultiplied BGRA at `px`.
 pub fn icon(item: &IShellItem, px: i32) -> Option<(u32, u32, Vec<u8>)> {
-    let img = shelldata::icons::icon_for_item(item, px)?;
-    Some((img.width, img.height, img.to_premultiplied_bgra()))
+    shelldata::icons::premultiplied_icon_for_item(item, px)
 }
 

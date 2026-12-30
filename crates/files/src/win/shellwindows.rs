@@ -116,22 +116,109 @@ pub fn register(hwnd: HWND, place: &Pidl) -> Option<i32> {
 
 /// The window of `cookie` now shows `place`.
 pub fn navigate(cookie: i32, place: &Pidl) {
-    let (Some(sw), Some(loc)) = (list(), location(place)) else { return };
-    if let Err(e) = unsafe { sw.OnNavigate(cookie, &loc) } {
-        log::line(&format!("ShellWindows OnNavigate failed: {e}"));
-    }
+    enqueue(Update::Navigate(cookie, place.clone()));
 }
 
 pub fn activated(cookie: i32, on: bool) {
-    if let Some(sw) = list() {
-        let _ = unsafe { sw.OnActivated(cookie, if on { VARIANT_TRUE } else { VARIANT_FALSE }) };
-    }
+    enqueue(Update::Activated(cookie, on));
 }
 
 pub fn revoke(cookie: i32) {
-    if let Some(sw) = list() {
-        let _ = unsafe { sw.Revoke(cookie) };
-        log::line(&format!("ShellWindows: cookie {cookie} revoked"));
+    enqueue(Update::Revoke(cookie));
+}
+
+enum Update {
+    Navigate(i32, Pidl),
+    Activated(i32, bool),
+    Revoke(i32),
+}
+
+struct Pending {
+    order: std::collections::VecDeque<i32>,
+    entries: std::collections::HashMap<i32, CookieUpdates>,
+}
+
+#[derive(Default)]
+struct CookieUpdates {
+    navigate: Option<Pidl>,
+    activated: Option<bool>,
+    revoke: bool,
+}
+
+static NOTIFIER: std::sync::OnceLock<std::sync::Arc<(std::sync::Mutex<Pending>, std::sync::Condvar)>> = std::sync::OnceLock::new();
+
+fn enqueue(update: Update) {
+    let queue = NOTIFIER.get_or_init(|| {
+        let state = std::sync::Arc::new((
+            std::sync::Mutex::new(Pending {
+                order: std::collections::VecDeque::new(),
+                entries: std::collections::HashMap::new(),
+            }),
+            std::sync::Condvar::new(),
+        ));
+        let worker = std::sync::Arc::clone(&state);
+        if let Err(error) = std::thread::Builder::new().name("files-shellwindows".into()).spawn(move || {
+            run_notifier(&worker);
+        }) {
+            log::line(&format!("ShellWindows notifier thread failed: {error}"));
+        }
+        state
+    });
+    let (lock, changed) = &**queue;
+    let mut pending = lock.lock().unwrap();
+    let cookie = match &update {
+        Update::Navigate(c, _) | Update::Activated(c, _) | Update::Revoke(c) => *c,
+    };
+    let queued = pending.entries.contains_key(&cookie);
+    let entry = pending.entries.entry(cookie).or_default();
+    match update {
+        Update::Navigate(_, place) => entry.navigate = Some(place),
+        Update::Activated(_, on) => entry.activated = Some(on),
+        Update::Revoke(_) => {
+            entry.navigate = None;
+            entry.activated = None;
+            entry.revoke = true;
+        }
+    }
+    if !queued {
+        pending.order.push_back(cookie);
+    }
+    changed.notify_one();
+}
+
+fn run_notifier(queue: &(std::sync::Mutex<Pending>, std::sync::Condvar)) {
+    let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.ok();
+    if let Err(error) = &com {
+        log::line(&format!("ShellWindows notifier COM init failed: {error}"));
+        return;
+    }
+    let (lock, changed) = queue;
+    loop {
+        let (cookie, updates) = {
+            let mut pending = lock.lock().unwrap();
+            loop {
+                if let Some(cookie) = pending.order.pop_front()
+                    && let Some(updates) = pending.entries.remove(&cookie)
+                {
+                    break (cookie, updates);
+                }
+                pending = changed.wait(pending).unwrap();
+            }
+        };
+        let Some(sw) = list() else { continue };
+        if updates.revoke {
+            let _ = unsafe { sw.Revoke(cookie) };
+            log::line(&format!("ShellWindows: cookie {cookie} revoked"));
+            continue;
+        }
+        if let Some(place) = updates.navigate && let Some(loc) = location(&place) {
+            if let Err(e) = unsafe { sw.OnNavigate(cookie, &loc) } {
+                log::line(&format!("ShellWindows OnNavigate failed: {e}"));
+            }
+        }
+        if let Some(on) = updates.activated {
+            let _ = unsafe { sw.OnActivated(cookie, if on { VARIANT_TRUE } else { VARIANT_FALSE }) };
+        }
     }
 }
 

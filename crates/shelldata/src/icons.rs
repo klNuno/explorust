@@ -26,7 +26,14 @@ pub fn icon_for_item(item: &IShellItem, size: i32) -> Option<Image> {
     icon_from_factory(&factory, size)
 }
 
-fn icon_from_factory(factory: &IShellItemImageFactory, size: i32) -> Option<Image> {
+/// Icon of any shell item at `size` px as premultiplied BGRA (as the shell returns it), skipping
+/// straight-alpha conversion for Direct2D callers.
+pub fn premultiplied_icon_for_item(item: &IShellItem, size: i32) -> Option<(u32, u32, Vec<u8>)> {
+    let factory: IShellItemImageFactory = item.cast().ok()?;
+    raw_from_factory(&factory, size)
+}
+
+fn raw_from_factory(factory: &IShellItemImageFactory, size: i32) -> Option<(u32, u32, Vec<u8>)> {
     unsafe {
         let hbmp = factory
             .GetImage(SIZE { cx: size, cy: size }, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK)
@@ -34,14 +41,16 @@ fn icon_from_factory(factory: &IShellItemImageFactory, size: i32) -> Option<Imag
         let mut bm = BITMAP::default();
         GetObjectW(hbmp.into(), size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as *mut _));
         let (bw, bh) = (bm.bmWidth, bm.bmHeight.abs());
-        let mut info = BITMAPINFO::default();
-        info.bmiHeader = BITMAPINFOHEADER {
-            biSize: size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: bw,
-            biHeight: -bh,
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB.0,
+        let mut info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: bw,
+                biHeight: -bh,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
             ..Default::default()
         };
         let mut bgra = vec![0u8; (bw * bh * 4) as usize];
@@ -52,15 +61,20 @@ fn icon_from_factory(factory: &IShellItemImageFactory, size: i32) -> Option<Imag
         if lines == 0 {
             return None;
         }
-        // The factory hands back premultiplied pixels; store straight alpha.
-        for px in bgra.chunks_exact_mut(4) {
-            let a = px[3] as u32;
-            if a > 0 && a < 255 {
-                for c in &mut px[..3] {
-                    *c = ((*c as u32 * 255 + a / 2) / a).min(255) as u8;
-                }
+        Some((bw as u32, bh as u32, bgra))
+    }
+}
+
+fn icon_from_factory(factory: &IShellItemImageFactory, size: i32) -> Option<Image> {
+    let (width, height, mut bgra) = raw_from_factory(factory, size)?;
+    // The factory hands back premultiplied pixels; store straight alpha.
+    for px in bgra.as_chunks_mut::<4>().0 {
+        let a = px[3] as u32;
+        if a > 0 && a < 255 {
+            for c in &mut px[..3] {
+                *c = ((*c as u32 * 255 + a / 2) / a).min(255) as u8;
             }
         }
-        Some(Image { width: bw as u32, height: bh as u32, bgra })
     }
+    Some(Image { width, height, bgra })
 }

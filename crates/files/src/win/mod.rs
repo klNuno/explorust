@@ -11,6 +11,7 @@ mod drops;
 mod folder_options;
 mod frame;
 mod gfx;
+mod icons;
 mod inbox;
 pub mod listed;
 mod input;

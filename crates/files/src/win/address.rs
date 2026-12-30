@@ -40,6 +40,11 @@ impl Addresses {
         self.popup.take().is_some()
     }
 
+    pub fn shutdown(&mut self) {
+        self.close();
+        self.worker.take();
+    }
+
     /// Closes the completions of what is typed; the history goes with the box instead.
     pub fn close_suggestions(&mut self) -> bool {
         self.popup.as_ref().is_some_and(|popup| !popup.history) && self.close()
