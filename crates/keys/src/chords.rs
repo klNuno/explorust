@@ -154,6 +154,17 @@ pub fn is_escape(vk: u32, ctrl: bool, alt: bool, shift: bool) -> bool {
     vk == VK_F12 && ctrl && alt && shift
 }
 
+/// Whether this press of the escape is left to the guard's own hotkey, which decides if it was the
+/// welcome's rehearsal. `asked`: the welcome asks for one. `left`: when a press was last left.
+/// `held`: when F12 was last seen down in such a press, 0 once it is up. In milliseconds.
+///
+/// Any program can ask, and the guard's hotkey may be dead: a second press is never left.
+pub fn left_to_guard(asked: bool, left: u64, held: u64, now: u64) -> bool {
+    // The key repeats, a second after it went down at most: still the same press.
+    let repeats = held != 0 && now.saturating_sub(held) <= 1_000;
+    repeats || asked && (left == 0 || now.saturating_sub(left) >= 10_000)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -262,5 +273,15 @@ mod tests {
         assert!(is_escape(VK_F12, true, true, true));
         assert!(!is_escape(VK_F12, true, true, false));
         assert!(!is_escape(0x7A, true, true, true));
+    }
+
+    #[test]
+    fn one_press_at_most_is_left_to_the_guard() {
+        assert!(!left_to_guard(false, 0, 0, 50_000), "nobody asks");
+        assert!(left_to_guard(true, 0, 0, 50_000));
+        assert!(left_to_guard(false, 50_000, 50_000, 50_900), "the same press, held down");
+        assert!(!left_to_guard(true, 50_000, 0, 50_300), "a second press");
+        assert!(!left_to_guard(true, 50_000, 50_000, 51_001), "a second press, the key up was lost");
+        assert!(left_to_guard(true, 50_000, 0, 60_000));
     }
 }

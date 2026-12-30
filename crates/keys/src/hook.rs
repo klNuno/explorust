@@ -8,10 +8,12 @@ use crate::lend::Held;
 use crate::{hold, lend};
 use bus::{Command, yielded};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
-use windows::Win32::Foundation::{CloseHandle, LPARAM, LRESULT, WPARAM};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use windows::Win32::Foundation::{CloseHandle, LPARAM, LRESULT, WAIT_OBJECT_0, WPARAM};
+use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::System::Threading::{
-    EVENT_MODIFY_STATE, GetCurrentThread, GetCurrentThreadId, OpenEventW, SetEvent, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+    EVENT_MODIFY_STATE, GetCurrentThread, GetCurrentThreadId, OpenEventW, SYNCHRONIZATION_SYNCHRONIZE, SetEvent,
+    SetThreadPriority, THREAD_PRIORITY_HIGHEST, WaitForSingleObject,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     ASFW_ANY, AllowSetForegroundWindow, CallNextHookEx, DispatchMessageW, GetMessageW, HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_ALTDOWN, MSG,
@@ -249,6 +251,9 @@ fn key(vk: u32, down: bool, alt: bool) -> Option<LRESULT> {
         _ => {}
     }
     if !down {
+        if vk == VK_F12 {
+            ESCAPE_HELD.store(0, Relaxed);
+        }
         return None;
     }
     if is_escape(vk, CTRL.load(Relaxed), alt || ALT.load(Relaxed), SHIFT.load(Relaxed)) && escape() {
@@ -316,9 +321,37 @@ fn key(vk: u32, down: bool, alt: bool) -> Option<LRESULT> {
     Some(swallow(vk))
 }
 
+/// See `left_to_guard`.
+static ESCAPE_LEFT: AtomicU64 = AtomicU64::new(0);
+static ESCAPE_HELD: AtomicU64 = AtomicU64::new(0);
+
+/// True when this press may be the welcome's rehearsal, for the guard to tell.
+fn rehearsal() -> bool {
+    // SAFETY: opens, reads and closes an event the guard created; plain query of the clock.
+    let (asked, now) = unsafe {
+        let asked = OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, false, w!(r"Local\explorust-practice")).is_ok_and(|h| {
+            let set = WaitForSingleObject(h, 0) == WAIT_OBJECT_0;
+            let _ = CloseHandle(h);
+            set
+        });
+        (asked, GetTickCount64())
+    };
+    let held = ESCAPE_HELD.load(Relaxed);
+    let leave = left_to_guard(asked, ESCAPE_LEFT.load(Relaxed), held, now);
+    if leave && held == 0 {
+        ESCAPE_LEFT.store(now, Relaxed);
+        log("Ctrl+Alt+Shift+F12: left to the guard, a rehearsal is asked for");
+    }
+    ESCAPE_HELD.store(if leave { now } else { 0 }, Relaxed);
+    leave
+}
+
 /// Sets the guard's fallback event (the guard then ends explorust and starts explorer). False when
-/// no guard runs, so the key goes on to whoever else wants it.
+/// no guard runs or for a rehearsal, so the key goes on to whoever else wants it.
 fn escape() -> bool {
+    if rehearsal() {
+        return false;
+    }
     // SAFETY: opens, sets and closes an event the guard created.
     let set = unsafe {
         match OpenEventW(EVENT_MODIFY_STATE, false, w!(r"Local\explorust-guard-fallback")) {
