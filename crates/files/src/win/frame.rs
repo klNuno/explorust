@@ -507,11 +507,12 @@ pub fn prepare(hwnd: HWND) -> Preparation {
 }
 
 /// Paint native children once the HWND is visible to User32, then reveal the composed tree.
-pub fn show(hwnd: HWND, place: &Pidl) {
+/// False when Windows left it behind the window in front.
+pub fn show(hwnd: HWND, place: &Pidl) -> bool {
     // ShellWindows registration can pump messages. Finish it before exposing the window, so
     // a taskbar request posted as it appears reaches the Files message loop.
     let cookie = shellwindows::register(hwnd, place);
-    unsafe {
+    let front = unsafe {
         // The focus rectangle waits for the keyboard, unless the keyboard opened the window.
         SendMessageW(hwnd, WM_CHANGEUISTATE, Some(WPARAM(UIS_INITIALIZE as usize)), Some(LPARAM(0)));
         // DWM animates a window that is shown, not one that is uncloaked.
@@ -519,11 +520,12 @@ pub fn show(hwnd: HWND, place: &Pidl) {
         let _ = ShowWindow(hwnd, SW_SHOWNA);
         repaint(hwnd);
         let _ = windows::Win32::System::DataExchange::AddClipboardFormatListener(hwnd);
-        let _ = SetForegroundWindow(hwnd);
-    }
+        SetForegroundWindow(hwnd).as_bool()
+    };
     if with(hwnd, |f| f.sw_cookie = cookie).is_none() && let Some(cookie) = cookie {
         shellwindows::revoke(cookie);
     }
+    front
 }
 
 /// Lays the window out, and paints it when it comes back from minimized. False when its frame is
@@ -817,6 +819,13 @@ impl Frame {
 
     /// The window list follows the active tab.
     fn tell_list(&self) {
+        // Results are not the folder: a program that opens it gets a window that shows it.
+        if let Some(c) = self.sw_cookie && self.tab().is_some_and(|t| !t.query.is_empty()) {
+            if let Some(results) = Pidl::parse("search-ms:") {
+                shellwindows::navigate(c, &results);
+            }
+            return;
+        }
         if let (Some(c), Some(p)) = (self.sw_cookie, self.tab().and_then(|t| t.history.current())) {
             shellwindows::navigate(c, p);
         }
@@ -868,6 +877,7 @@ impl Frame {
         self.sync_edit();
         if active_closed {
             self.submit_search();
+            self.tell_list();
         }
         self.title();
     }
@@ -1728,6 +1738,7 @@ impl Frame {
         self.cancel_search_work();
         self.tabs[self.active].clear_search(true);
         self.search = LineEdit::default();
+        self.tell_list();
         true
     }
 
@@ -1742,8 +1753,12 @@ impl Frame {
         }
         self.suspend_search();
         let tab = &mut self.tabs[self.active];
+        let first = tab.query.is_empty();
         tab.query = query;
         tab.begin_search();
+        if first {
+            self.tell_list();
+        }
         self.search_timer = unsafe { SetTimer(Some(self.hwnd), TIMER_SEARCH, SEARCH_DELAY_MS, None) } != 0;
         if !self.search_timer {
             self.submit_search();
@@ -2381,6 +2396,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             WM_CLOSE | WM_SYSCOMMAND
                 if msg == WM_CLOSE || wp.0 & 0xfff0 == SC_CLOSE as usize => {
                 let _ = ShowWindow(hwnd, SW_HIDE);
+                // No program finds the window while it closes.
+                if let Some(Some(cookie)) = with(hwnd, |f| f.sw_cookie.take()) {
+                    shellwindows::revoke(cookie);
+                }
                 PostQuitMessage(0);
                 LRESULT(0)
             }

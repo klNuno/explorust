@@ -12,6 +12,7 @@ mod folder_options;
 mod frame;
 mod gfx;
 mod inbox;
+pub mod listed;
 mod input;
 mod log;
 mod menus;
@@ -28,6 +29,7 @@ mod typed_paths;
 mod verbs;
 mod view_state;
 mod views;
+mod web_browser;
 
 use crate::handover;
 use crate::placement::Placement;

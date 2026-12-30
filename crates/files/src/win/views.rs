@@ -1,6 +1,6 @@
 //! Each Files window has its own STA for native view calls. The bus thread dispatches jobs.
 
-use super::{frame, gfx, inbox::Inbox, log, place, shell, ui_language};
+use super::{frame, gfx, inbox::Inbox, log, place, shell, shellwindows, ui_language};
 use crate::placement::Placement;
 use crate::start_folder::StartFolder;
 use shell::Pidl;
@@ -164,6 +164,7 @@ struct Ole;
 
 impl Drop for Ole {
     fn drop(&mut self) {
+        shellwindows::clear_thread();
         unsafe { OleUninitialize() };
     }
 }
@@ -187,6 +188,7 @@ fn run(owner: Weak<Windows>, cmd: isize, window: Window, request: Option<Open>, 
     if window.inbox.closed() {
         return;
     }
+    let _announced = request.as_ref().map(|_| shellwindows::announce(&place));
     let sh = match gfx::Shared::new() {
         Ok(sh) => sh,
         Err(error) => {
@@ -294,10 +296,10 @@ fn show(hwnd: HWND, folder: &Pidl, label: &str, request: &Open, prepared: bool) 
     if let Some(launch) = request.placement.center_on() && let Some(at) = place::center(hwnd, launch) {
         log::line(&format!("open {label}: placed at {},{} {}x{}", at.left, at.top, at.width(), at.height()));
     }
-    frame::show(hwnd, folder);
+    let front = if frame::show(hwnd, folder) { "in front" } else { "not in front" };
     let revealed = request.requested.elapsed().as_secs_f64() * 1000.0;
     let origin = if prepared { "prepared window" } else { "new window" };
     log::line(&format!(
-        "open {label}: revealed by {revealed:.1} ms after the command ({origin}, queued {} ms)", request.queued_ms
+        "open {label}: revealed by {revealed:.1} ms after the command ({origin}, queued {} ms), {front}", request.queued_ms
     ));
 }

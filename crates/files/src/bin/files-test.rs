@@ -5,9 +5,14 @@
 //! list reports for each window: its URL and its active view's folder), `frames` (visibility
 //! and DWM cloak state of Files windows), `activate:<x>,<y>` (click a verified Files window),
 //! `maximize` or `place:<x>,<y>,<width>,<height>` (the foreground Files window), `focus` (native
-//! focus and ancestor classes). Results go to `files-test.log` beside the exe.
+//! focus and ancestor classes), `app:<route>,<path>` (a clicked program opens a folder: `test_app`).
+//! Results go to `files-test.log` beside the exe.
 
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+
+#[cfg(target_os = "windows")]
+#[path = "../test_app.rs"]
+mod test_app;
 
 #[cfg(target_os = "windows")]
 fn main() {
@@ -95,6 +100,7 @@ mod win {
         let (verb, rest) = arg.split_once(':').unwrap_or((arg, ""));
         let n = nums(rest);
         match verb {
+            "app" => super::test_app::run(rest),
             "wait" => {
                 std::thread::sleep(Duration::from_secs_f32(rest.parse().unwrap_or(1.0)));
                 "ok".into()

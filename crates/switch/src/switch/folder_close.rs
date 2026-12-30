@@ -234,7 +234,8 @@ pub(super) fn reopen_in_current_shell(path: &str) -> Result<(), String> {
     // Another switch can succeed after this HWND is gone, while this receipt waits to reopen it.
     if taskbar::explorust(&installed.join("explorust.exe")).is_some() {
         let status = std::process::Command::new(installed.join("explorust-open.exe"))
-            .arg(path)
+            // Two windows on one folder come back as two.
+            .arg(format!("/n,{path}"))
             .status()
             .map_err(|e| format!("could not reopen folder {path} in Files: {e}"))?;
         if !status.success() {
