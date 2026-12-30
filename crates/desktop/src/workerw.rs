@@ -28,6 +28,7 @@ use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, WPARAM}
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, GetClipBox, InvalidateRect, MapWindowPoints, PAINTSTRUCT, HDC};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::{GetVersionExW, OSVERSIONINFOW};
+use windows::Win32::UI::Controls::{LVM_GETBKCOLOR, LVM_GETTEXTBKCOLOR, LVM_SETBKCOLOR, LVM_SETTEXTBKCOLOR};
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowExW, GWL_EXSTYLE, GWL_STYLE,
@@ -48,6 +49,8 @@ pub const MSG_RAISE: u32 = 0x052C;
 
 /// The list view background once raised: those pixels of the DefView are transparent.
 pub const KEY: COLORREF = COLORREF(0x0001_0101);
+/// No background of its own, for the icons' names.
+const CLR_NONE: u32 = 0xFFFF_FFFF;
 
 const CLASS: PCWSTR = w!("WorkerW");
 
@@ -98,10 +101,13 @@ pub fn layer_view(dv: HWND, raised: bool) -> bool {
     crate::view_layer::follow(dv, raised);
     if layered && raised
         && let Some(list) = folder_view(dv)
-        // SAFETY: the list view and its parent belong to this thread.
-        && !unsafe { SetWindowSubclass(list, Some(icon_visibility), 0, dv.0 as usize) }.as_bool()
     {
-        log::line("DefView: could not track desktop icon visibility");
+        // SAFETY: the list view and its parent belong to this thread.
+        unsafe {
+            if !SetWindowSubclass(list, Some(raised_list), 0, dv.0 as usize).as_bool() {
+                log::line("DefView: could not follow the raised icon list");
+            }
+        }
     }
     layered
 }
@@ -122,7 +128,9 @@ fn apply_view_layer(dv: HWND, raised: bool) -> bool {
     }
 }
 
-unsafe extern "system" fn icon_visibility(
+/// The icon list of the raised desktop. Without a wallpaper picture the view gives it the desktop's
+/// plain color as its own background, which is not `KEY`: it would cover a live wallpaper.
+unsafe extern "system" fn raised_list(
     list: HWND, msg: u32, wp: WPARAM, lp: LPARAM, id: usize, data: usize,
 ) -> LRESULT {
     // SAFETY: WM_WINDOWPOSCHANGED carries a live WINDOWPOS and the subclass owns this list view.
@@ -132,8 +140,15 @@ unsafe extern "system" fn icon_visibility(
             if flags & (SWP_SHOWWINDOW | SWP_HIDEWINDOW) != Default::default() {
                 apply_view_layer(HWND(data as _), true);
             }
+        } else if msg == WM_PAINT {
+            // The view sets its colors without a message, so they are read at each paint.
+            for (get, set, want) in [(LVM_GETBKCOLOR, LVM_SETBKCOLOR, KEY.0), (LVM_GETTEXTBKCOLOR, LVM_SETTEXTBKCOLOR, CLR_NONE)] {
+                if DefSubclassProc(list, get, WPARAM(0), LPARAM(0)).0 as u32 != want {
+                    DefSubclassProc(list, set, WPARAM(0), LPARAM(want as isize));
+                }
+            }
         } else if msg == WM_NCDESTROY {
-            let _ = RemoveWindowSubclass(list, Some(icon_visibility), id);
+            let _ = RemoveWindowSubclass(list, Some(raised_list), id);
         }
         DefSubclassProc(list, msg, wp, lp)
     }
