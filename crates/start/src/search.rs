@@ -268,7 +268,7 @@ pub const GROUP_MAX: usize = 5;
 
 /// Score of a folder or file name for a query, on the same scale as `score`.
 /// Clean whole-name and prefix matches outrank fuzzy, substring and keyword matches of settings,
-/// while exact, prefix and word-prefix matches of apps and settings still win. Noisy places
+/// while their exact, prefix and word-prefix matches still win. Noisy places
 /// (AppData, Windows) score 0 so they never displace an app or setting.
 pub fn file_score(name: &str, query: &str, noisy: bool) -> u32 {
     if noisy {
@@ -294,7 +294,9 @@ pub fn file_score(name: &str, query: &str, noisy: bool) -> u32 {
 }
 
 /// The best match and the groups below it, as rows. The calculator wins when present; otherwise the
-/// highest-scoring app, setting, folder or file (ties follow Windows' kind order).
+/// highest-scoring app, setting, folder or file (ties follow Windows' kind order). Folders and files
+/// are left out when an app matches: they come from the index after it, and would take the row Enter
+/// is about to open.
 pub fn rows(
     calc: bool,
     apps: &[(usize, u32)],
@@ -311,8 +313,10 @@ pub fn rows(
                 .reduce(|best, cand| if cand.1 > best.1 { cand } else { best })
                 .map(|(index, score)| Hit { kind, index, score })
         };
-        [pick(Kind::App, apps), pick(Kind::Setting, settings), pick(Kind::Folder, folders), pick(Kind::File, files)]
+        let late = if apps.is_empty() { [pick(Kind::Folder, folders), pick(Kind::File, files)] } else { [None; 2] };
+        [pick(Kind::App, apps), pick(Kind::Setting, settings)]
             .into_iter()
+            .chain(late)
             .flatten()
             .reduce(|best, cand| if cand.score > best.score { cand } else { best })
     };
@@ -533,6 +537,16 @@ mod tests {
         let sql = index_sql("rep 'x", 20).unwrap();
         assert!(sql.contains("CONTAINS(System.ItemNameDisplay, '\"rep*\"') AND CONTAINS(System.ItemNameDisplay, '\"x*\"')"), "{sql}");
         assert!(index_sql("  ", 20).is_none());
+    }
+
+    #[test]
+    fn a_late_file_leaves_the_first_row_to_an_app() {
+        let apps = rank(&entries(&["Windows Terminal"]), |_| 0, "wt", 12);
+        let file = (0, file_score("wt.log", "wt", false));
+        assert!(file.1 > apps[0].1);
+        let r = rows(false, &apps, &[], &[file], &[file]);
+        assert_eq!(r[1], Row::Item(Hit { kind: Kind::App, index: 0, score: apps[0].1 }));
+        assert_eq!(r[3], Row::Item(Hit { kind: Kind::Folder, index: 0, score: file.1 }));
     }
 
     #[test]
