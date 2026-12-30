@@ -817,31 +817,104 @@ impl Table {
             self.prefixes.get(word).is_some_and(|mask| mask & bit != 0)
         });
         if prefix_possible {
+            let no_outliers = self.meta.outliers.is_empty();
+            let meta_words = self.meta.words.reader();
+            let mut clean_cutoff = None::<(u32, u32)>;
             for names in &indices {
-                let mut chunk_start = names.end;
-                let mut might_match = true;
-                // Inserts tend to be recent. Walk backwards so a good cutoff is found early.
-                for offset in memrchr_iter(q0, &self.initials[names.clone()]) {
-                    let i = names.start + offset;
-                    let key = meta_key(meta(i), 0);
-                    if !top.can_offer(key) {
-                        continue;
-                    }
-                    let rec = records(i);
-                    if rec == NONE || scope.is_some_and(|ancestor| !self.descends_from(rec, ancestor)) {
-                        continue;
-                    }
-                    if !tail.is_empty() {
-                        if i < chunk_start {
-                            let chunk = self.name_chunk(i, names.clone());
-                            chunk_start = chunk.rows.start;
-                            might_match = chunk.might_match(&needle);
-                        }
-                        if !might_match || !self.folded_at(i, &mut decoder).starts_with(q) {
+                // Inserts tend to be recent. Walk backwards so a strong cutoff is found early.
+                let mut end = names.end;
+                let mut chunk_start = end;
+                let mut chunk_might_match = true;
+                while end > names.start {
+                    if let Some((cutoff_raw, _)) = clean_cutoff {
+                        let group = (end - 1) / halves::GROUP;
+                        let g_start = names.start.max(group * halves::GROUP);
+                        let head = meta_words.head(group);
+                        if HalvesRef::<true>::group_max_raw(head).is_some_and(|max_raw| max_raw < cutoff_raw) {
+                            end = g_start;
                             continue;
                         }
+                        for offset in memrchr_iter(q0, &self.initials[g_start..end]) {
+                            let i = g_start + offset;
+                            let (cutoff_raw, worst_rec) = clean_cutoff.unwrap();
+                            let raw = meta_words.at_in_group(i, head);
+                            if raw & 1 != 0 || raw < cutoff_raw {
+                                continue;
+                            }
+                            let rec = records(i);
+                            if rec == NONE || (raw == cutoff_raw && rec >= worst_rec) {
+                                continue;
+                            }
+                            if scope.is_some_and(|ancestor| !self.descends_from(rec, ancestor)) {
+                                continue;
+                            }
+                            if !tail.is_empty() {
+                                if i < chunk_start {
+                                    let chunk = self.name_chunk(i, names.clone());
+                                    chunk_start = chunk.rows.start;
+                                    chunk_might_match = chunk.might_match(&needle);
+                                }
+                                if !chunk_might_match || !self.folded_at(i, &mut decoder).starts_with(q) {
+                                    continue;
+                                }
+                            }
+                            top.offer((0, Reverse(Metadata::decode_clean_raw(raw))), rec);
+                            clean_cutoff = top.clean_cutoff();
+                        }
+                        end = g_start;
+                    } else if !tail.is_empty() {
+                        let chunk = self.name_chunk(end - 1, names.start..end);
+                        let chunk_rows = chunk.rows.clone();
+                        end = chunk_rows.start;
+                        if !chunk.might_match(&needle) {
+                            continue;
+                        }
+                        for offset in memrchr_iter(q0, &self.initials[chunk_rows.clone()]) {
+                            let i = chunk_rows.start + offset;
+                            let key = meta_key(meta(i), 0);
+                            if !top.can_offer(key) {
+                                continue;
+                            }
+                            let rec = records(i);
+                            if rec == NONE || scope.is_some_and(|ancestor| !self.descends_from(rec, ancestor)) {
+                                continue;
+                            }
+                            if !self.folded_at(i, &mut decoder).starts_with(q) {
+                                continue;
+                            }
+                            top.offer(key, rec);
+                            if no_outliers && let Some(c) = top.clean_cutoff() {
+                                clean_cutoff = Some(c);
+                                end = i;
+                                chunk_start = chunk_rows.start;
+                                chunk_might_match = true;
+                                break;
+                            }
+                        }
+                    } else {
+                        let mut switched = false;
+                        for offset in memrchr_iter(q0, &self.initials[names.start..end]) {
+                            let i = names.start + offset;
+                            let key = meta_key(meta(i), 0);
+                            if !top.can_offer(key) {
+                                continue;
+                            }
+                            let rec = records(i);
+                            if rec == NONE || scope.is_some_and(|ancestor| !self.descends_from(rec, ancestor)) {
+                                continue;
+                            }
+                            top.offer(key, rec);
+                            if no_outliers && let Some(c) = top.clean_cutoff() {
+                                clean_cutoff = Some(c);
+                                end = i;
+                                switched = true;
+                                break;
+                            }
+                        }
+                        if !switched {
+                            break;
+                        }
                     }
-                    top.offer(key, rec);
                 }
             }
         }
@@ -1022,6 +1095,18 @@ impl Top {
     /// Full of keys all better than `k`.
     fn full_below(&self, k: SortKey) -> bool {
         self.heap.len() >= self.max && self.heap.peek().is_some_and(|w| w.0 < k)
+    }
+
+    /// When full of clean rank-0 matches, returns `(cutoff_raw, worst_rec)` for raw pruning.
+    fn clean_cutoff(&self) -> Option<(u32, u32)> {
+        if self.heap.len() < self.max {
+            return None;
+        }
+        let &((rank, Reverse(modified)), rec) = self.heap.peek()?;
+        if rank != 0 {
+            return None;
+        }
+        Some((Metadata::clean_raw_for_modified(modified)?, rec))
     }
 }
 
