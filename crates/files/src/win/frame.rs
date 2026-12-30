@@ -168,7 +168,7 @@ pub struct Frame {
     /// When the window was asked for, until its view is ready (logged then).
     pub opened: Option<Instant>,
     /// Cookie of the window in the shell's window list.
-    sw_cookie: Option<i32>,
+    listing: Option<shellwindows::Listing>,
     /// An item (absolute ID list) to select once its folder shows.
     select: Option<Pidl>,
     /// A tab dragged off the strip, torn into a new window on release.
@@ -452,7 +452,7 @@ pub fn create(place: &Pidl, x: i32, y: i32, reload_folder: Arc<Mutex<Option<Stri
             initial_navigation_failed: false,
             laid_out: (0, 0, 0),
             opened: None,
-            sw_cookie: None,
+            listing: None,
             select: None,
             tear: None,
             new_tabs: Arc::default(),
@@ -547,9 +547,6 @@ pub fn restore_panes(hwnd: HWND) {
 /// Paint native children once the HWND is visible to User32, then reveal the composed tree.
 /// False when Windows left it behind the window in front.
 pub fn show(hwnd: HWND, place: &Pidl) -> bool {
-    // ShellWindows registration can pump messages. Finish it before exposing the window, so
-    // a taskbar request posted as it appears reaches the Files message loop.
-    let cookie = shellwindows::register(hwnd, place);
     let front = unsafe {
         // The focus rectangle waits for the keyboard, unless the keyboard opened the window.
         SendMessageW(hwnd, WM_CHANGEUISTATE, Some(WPARAM(UIS_INITIALIZE as usize)), Some(LPARAM(0)));
@@ -560,8 +557,9 @@ pub fn show(hwnd: HWND, place: &Pidl) -> bool {
         let _ = windows::Win32::System::DataExchange::AddClipboardFormatListener(hwnd);
         SetForegroundWindow(hwnd).as_bool()
     };
-    if with(hwnd, |f| f.sw_cookie = cookie).is_none() && let Some(cookie) = cookie {
-        shellwindows::revoke(cookie);
+    let listing = shellwindows::register(hwnd, place);
+    if with(hwnd, |f| f.listing = listing).is_none() && let Some(listing) = listing {
+        listing.revoke();
     }
     front
 }
@@ -694,7 +692,6 @@ pub fn clear_thread() {
         }
     }
     SHARED.with(|shared| shared.borrow_mut().take());
-    shellwindows::clear_thread();
 }
 
 /// Intercept queued input before native browser children consume it. Sent app commands can also
@@ -871,14 +868,14 @@ impl Frame {
     /// The window list follows the active tab.
     fn tell_list(&self) {
         // Results are not the folder: a program that opens it gets a window that shows it.
-        if let Some(c) = self.sw_cookie && self.tab().is_some_and(|t| !t.query.is_empty()) {
+        if let Some(listing) = self.listing && self.tab().is_some_and(|t| !t.query.is_empty()) {
             if let Some(results) = Pidl::parse("search-ms:") {
-                shellwindows::navigate(c, &results);
+                listing.navigate(&results);
             }
             return;
         }
-        if let (Some(c), Some(p)) = (self.sw_cookie, self.tab().and_then(|t| t.history.current())) {
-            shellwindows::navigate(c, p);
+        if let (Some(listing), Some(p)) = (self.listing, self.tab().and_then(|t| t.history.current())) {
+            listing.navigate(p);
         }
     }
 
@@ -2307,17 +2304,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     return DefWindowProcW(hwnd, msg, wp, lp);
                 }
                 let active = (wp.0 & 0xffff) != 0;
-                let cookie = with(hwnd, |f| {
+                let listing = with(hwnd, |f| {
                     let changed = f.window_active != active;
                     f.window_active = active;
                     f.hide_tip();
                     if changed {
                         f.draw();
                     }
-                    f.sw_cookie
+                    f.listing
                 });
-                if let Some(Some(c)) = cookie {
-                    shellwindows::activated(c, active);
+                if let Some(Some(listing)) = listing {
+                    listing.activated(active);
                 }
                 DefWindowProcW(hwnd, msg, wp, lp)
             }
@@ -2495,8 +2492,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 if msg == WM_CLOSE || wp.0 & 0xfff0 == SC_CLOSE as usize => {
                 let _ = ShowWindow(hwnd, SW_HIDE);
                 // No program finds the window while it closes.
-                if let Some(Some(cookie)) = with(hwnd, |f| f.sw_cookie.take()) {
-                    shellwindows::revoke(cookie);
+                if let Some(Some(listing)) = with(hwnd, |f| f.listing.take()) {
+                    listing.revoke();
                 }
                 PostQuitMessage(0);
                 LRESULT(0)
@@ -2507,7 +2504,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let _ = windows::Win32::System::DataExchange::RemoveClipboardFormatListener(hwnd);
                 BROWSES.with(|pending| pending.borrow_mut().retain(|(window, _, _)| *window != hwnd));
                 NAVIGATION.with(|pending| pending.borrow_mut().retain(|(window, _, _)| *window != hwnd));
-                if let Some(Some(c)) = with(hwnd, |f| {
+                if let Some(Some(listing)) = with(hwnd, |f| {
                     f.new_tabs.close();
                     f.operations.take();
                     f.search_worker.take();
@@ -2522,9 +2519,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     f.icon_cache.clear();
                     f.tabs.clear();
                     f.reload_folder.lock().unwrap().take();
-                    f.sw_cookie.take()
+                    f.listing.take()
                 }) {
-                    shellwindows::revoke(c);
+                    listing.revoke();
                 }
                 FRAMES.with(|f| f.borrow_mut().retain(|(h, _)| *h != hwnd));
                 PostQuitMessage(0);

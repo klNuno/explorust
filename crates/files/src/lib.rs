@@ -39,6 +39,8 @@ pub mod handover;
 pub mod history;
 pub mod layout;
 #[cfg(any(test, target_os = "windows"))]
+mod listing;
+#[cfg(any(test, target_os = "windows"))]
 mod panes;
 pub mod placement;
 #[cfg(any(test, target_os = "windows"))]

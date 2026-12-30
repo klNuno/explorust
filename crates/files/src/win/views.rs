@@ -181,7 +181,6 @@ struct Ole;
 
 impl Drop for Ole {
     fn drop(&mut self) {
-        shellwindows::clear_thread();
         unsafe { OleUninitialize() };
     }
 }
