@@ -67,7 +67,8 @@ impl Surface {
     /// Resizes the swap chain's buffers and retargets the device context to the new back buffer.
     pub fn resize(&self, width: u32, height: u32) -> Result<()> {
         let size = (width.max(1), height.max(1));
-        if self.size.get() == size {
+        let prev = self.size.get();
+        if prev == size {
             return Ok(());
         }
         unsafe { self.ctx.SetTarget(None) };
@@ -77,6 +78,9 @@ impl Surface {
         let bound = self.swap.bind(&self.ctx, 96.0);
         resized.and(bound)?;
         self.size.set(size);
+        if size == (1, 1) && (prev.0 > 1 || prev.1 > 1) {
+            self.swap.trim();
+        }
         Ok(())
     }
 
