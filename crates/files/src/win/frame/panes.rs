@@ -44,9 +44,13 @@ impl Frame {
         self.toggle_preview().map(|()| shell::set_right_pane(self.right_pane()))
     }
 
-    /// Opens the window with the pane the last one was left with. A window prepared ahead may
+    /// Opens the window with the panes the last one was left with. A window prepared ahead may
     /// have been built before that choice.
-    pub(super) fn restore_right_pane(&mut self) {
+    pub(super) fn restore_panes(&mut self) {
+        let navigation = shell::navigation_pane_visible();
+        if navigation != self.panes.navigation && let Err(error) = self.set_panes(Panes { navigation, ..self.panes }) {
+            log::line(&format!("navigation pane {navigation}: {error}"));
+        }
         let (now, wanted) = (self.right_pane(), shell::right_pane());
         let done = match wanted {
             _ if wanted == now => Ok(()),

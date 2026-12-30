@@ -179,7 +179,7 @@ impl ICommDlgBrowser_Impl for Site_Impl {
 
     fn OnStateChange(&self, _: Ref<IShellView>, change: u32) -> Result<()> {
         if change == CDBOSC_SELCHANGE {
-            frame::selection_changed(self.hwnd, self.id);
+            frame::selection_changed(self.hwnd);
         }
         Ok(())
     }

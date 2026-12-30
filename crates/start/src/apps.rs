@@ -5,6 +5,7 @@
 use crate::{log, model};
 use shelldata::{Image, items, pin_identity::{Shortcut, TASKBAR_PINS}};
 use std::path::PathBuf;
+use std::sync::{LazyLock, mpsc};
 use windows::Win32::Foundation::{FILETIME, HWND, SIZE};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteObject, GetDC, GetDIBits, GetObjectW,
@@ -257,7 +258,25 @@ pub fn load_pins() -> (Vec<String>, bool) {
     }
 }
 
-pub fn save_pins(pins: &[String]) {
+/// Saves the pins off the calling thread. One writer takes the lists in order, so the last change is
+/// the one the file keeps.
+pub fn save_pins(pins: Vec<String>) {
+    static WRITER: LazyLock<mpsc::Sender<Vec<String>>> = LazyLock::new(|| {
+        let (send, lists) = mpsc::channel::<Vec<String>>();
+        let writer = std::thread::Builder::new().name("start-pins".into()).spawn(move || {
+            while let Ok(first) = lists.recv() {
+                write_pins(&lists.try_iter().last().unwrap_or(first));
+            }
+        });
+        if let Err(e) = writer {
+            log::line(&format!("pins: could not start the writer: {e}"));
+        }
+        send
+    });
+    let _ = WRITER.send(pins);
+}
+
+fn write_pins(pins: &[String]) {
     let _ = std::fs::create_dir_all(log::dir());
     match std::fs::write(pins_path(), model::pins_to_json(pins)) {
         Ok(()) => log::line(&format!("pins: saved {} to {}", pins.len(), pins_path().display())),

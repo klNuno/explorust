@@ -132,10 +132,7 @@ fn start_pin(id: u32, app: String) {
         s.pins.clone()
     });
     if let Some(pins) = pins {
-        super::search::background("save pins", move || {
-            apps::save_pins(&pins);
-            Ok(())
-        });
+        apps::save_pins(pins);
     }
     redraw();
 }

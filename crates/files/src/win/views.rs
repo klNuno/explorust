@@ -252,6 +252,7 @@ fn run(owner: Weak<Windows>, cmd: isize, window: Window, request: Option<Open>, 
                 let target_path = target.item().ok().and_then(|item| shell::fs_path(&item));
                 let prepared_path = frame::location(hwnd).and_then(|(path, _)| path);
                 if prepared_path == target_path && unsafe { ILIsEqual(place.as_ptr(), target.as_ptr()) }.as_bool() {
+                    frame::restore_panes(hwnd);
                     if let Some(item) = selection {
                         frame::select_after(hwnd, item);
                     }

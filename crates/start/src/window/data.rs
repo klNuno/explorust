@@ -41,7 +41,7 @@ pub(super) fn request() {
     }
 }
 
-/// Refreshes the catalog after opening Start only when the last load is older than `REFRESH_COOLDOWN`,
+/// Refreshes the catalog after opening Start only when the last load that found the apps is older than `REFRESH_COOLDOWN`,
 /// so rapid re-opens never contend with typing via full shell:AppsFolder enumeration.
 pub(super) fn request_if_stale() {
     let stale = LAST_LOAD.get().is_none_or(|t| t.elapsed() >= REFRESH_COOLDOWN);
@@ -94,7 +94,9 @@ fn load() {
 }
 
 pub(super) fn loaded(loaded: Loaded) {
-    LAST_LOAD.set(Some(Instant::now()));
+    if loaded.snapshot.apps.is_some() {
+        LAST_LOAD.set(Some(Instant::now()));
+    }
     if let Some(initial) = loaded.initial {
         PENDING_INITIAL.with(|p| {
             let mut slot = p.borrow_mut();
@@ -159,10 +161,7 @@ pub(super) fn apply() {
         s.shown
     });
     if let Some(pins) = save_default_pins {
-        super::search::background("save default pins", move || {
-            apps::save_pins(&pins);
-            Ok(())
-        });
+        apps::save_pins(pins);
     }
     if shown == Some(true) {
         redraw();

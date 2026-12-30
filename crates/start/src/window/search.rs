@@ -387,10 +387,7 @@ fn run(what: Do) {
                 s.pins.clone()
             });
             if let Some(pins) = pins {
-                background("save pins", move || {
-                    apps::save_pins(&pins);
-                    Ok(())
-                });
+                apps::save_pins(pins);
             }
             super::redraw();
             log::line(&format!("search action {}: {aumid}", if a == Act::Pin { "pin" } else { "unpin" }));
