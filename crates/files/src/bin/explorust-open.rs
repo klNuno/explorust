@@ -1,7 +1,8 @@
 //! explorust-open.exe [path]: hands a folder to the resident File Explorer of explorust
 //! (`explorust.files`) through `WM_COPYDATA` and exits 0. When no explorust answers, it starts
 //! nothing and exits 1. No path opens the configured starting folder. Explorer's `/select,<path>`
-//! opens the item's folder with it selected.
+//! opens the item's folder with it selected. A window that already shows the folder comes in front
+//! instead, unless `/n,<path>` asks for a new one.
 //!
 //! `--register-folder-handler` points the per-user open and explore verbs of folders, directories
 //! and drives at this exe (the shell then starts it for Run, desktop double-clicks and apps that
@@ -27,7 +28,9 @@ mod win {
     use windows::Win32::System::DataExchange::COPYDATASTRUCT;
     use windows::Win32::System::Registry::*;
     use windows::Win32::UI::Shell::{SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify};
-    use windows::Win32::UI::WindowsAndMessaging::{SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_COPYDATA};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        AllowSetForegroundWindow, GetWindowThreadProcessId, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_COPYDATA,
+    };
     use windows_core::PCWSTR;
 
     /// A path made absolute against the current directory; shell names (`shell:`, `::{`,
@@ -41,12 +44,24 @@ mod win {
     }
 
     pub fn send(args: &[String]) -> i32 {
-        let (path, select) = handler::parse_args(args);
+        let handler::Request { path, select, new } = handler::parse_args(args);
+        let Some(target) = bus::target(bus::Owner::Files) else { return 1 };
+        // The program the user clicked in gave this process the right to come in front. File
+        // Explorer has none of its own: its window would open behind and flash in the taskbar.
+        let mut owner = 0;
+        // SAFETY: plain window manager calls on a window found above.
+        unsafe {
+            GetWindowThreadProcessId(target, Some(&mut owner));
+            let _ = AllowSetForegroundWindow(owner);
+        }
         let Some(path) = path else {
             return i32::from(!bus::post(bus::Command::FilesOpen, 0));
         };
         let path = resolve(&path);
-        let Some(target) = bus::target(bus::Owner::Files) else { return 1 };
+        let folder = if new { None } else { files::listed::Folder::new(&path, select) };
+        if folder.as_ref().is_some_and(|folder| folder.bring_forward()) {
+            return 0;
+        }
         let payload = files::handover::encode(&path);
         let cds = COPYDATASTRUCT {
             dwData: if select { files::handover::MAGIC_SELECT } else { files::handover::MAGIC },
@@ -66,7 +81,13 @@ mod win {
                 Some(&mut result),
             )
         };
-        if sent.0 != 0 && result == 1 { 0 } else { 1 }
+        if sent.0 == 0 || result != 1 {
+            return 1;
+        }
+        if let Some(folder) = folder {
+            folder.wait_listed();
+        }
+        0
     }
 
     fn wide(s: &str) -> Vec<u16> {

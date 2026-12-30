@@ -1,14 +1,14 @@
 //! Our windows in the shell's window list (`CLSID_ShellWindows`), where apps look for open folder
 //! windows: `SHOpenFolderAndSelectItems` (an app's "show in folder"), `Shell.Application.Windows()`
-//! scripts, installers that refresh or close Explorer windows. Each window registers as
-//! `SWC_EXPLORER` with an object that answers what callers ask of it: the folder it shows
+//! scripts, installers that refresh or close Explorer windows. Each window registers with the class
+//! Explorer gives its own (`CLASS`) and an object that answers what callers ask of it: the folder it shows
 //! (`OnNavigate` with its ID list, `LocationURL` and `LocationName` through `IDispatch`) and its
 //! browser (`SID_STopLevelBrowser` gives an `IShellBrowser` whose active view selects items).
 
 use crate::automation::{self, Member};
 use crate::win::shell::Pidl;
 use crate::win::{frame, log};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::time::Instant;
 use windows::Win32::Foundation::*;
@@ -26,9 +26,14 @@ use windows_core::{BSTR, GUID, IUnknownImpl, Interface, PCWSTR, Ref, Result, imp
 /// The type library of `IWebBrowser2` (Microsoft Internet Controls), registered by Windows.
 const LIBID_SHDOCVW: GUID = GUID::from_u128(0xEAB2_2AC0_30C1_11CF_A7EB_0000_C05B_AE0B);
 const READYSTATE_COMPLETE: i32 = 4;
+/// The class Explorer's folder windows register with, despite its name and `SWC_EXPLORER`'s: the
+/// only one `SHOpenFolderAndSelectItems` looks for, 20 seconds long when no window has it.
+pub const CLASS: ShellWindowTypeConstants = SWC_BROWSER;
 
 thread_local! {
     static LIST: RefCell<Option<IShellWindows>> = const { RefCell::new(None) };
+    /// The cookie of `announce`, until `register` or the end of the opening.
+    static ANNOUNCED: Cell<Option<i32>> = const { Cell::new(None) };
     static ASKED: RefCell<Vec<(GUID, GUID)>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -50,8 +55,31 @@ fn list() -> Option<IShellWindows> {
     })
 }
 
-fn location(p: &Pidl) -> Option<VARIANT> {
+pub fn location(p: &Pidl) -> Option<VARIANT> {
     unsafe { InitVariantFromBuffer(p.0.as_ptr() as *const c_void, p.0.len() as u32).ok() }
+}
+
+/// A folder this thread is opening, until its window registers or the value is dropped.
+pub struct Announced;
+
+impl Drop for Announced {
+    fn drop(&mut self) {
+        if let Some(cookie) = ANNOUNCED.take() {
+            revoke(cookie);
+        }
+    }
+}
+
+/// Tells the list a window for `place` is on its way: another request for it then waits for that
+/// window instead of opening its own.
+pub fn announce(place: &Pidl) -> Announced {
+    ANNOUNCED.set(pending(place));
+    Announced
+}
+
+fn pending(place: &Pidl) -> Option<i32> {
+    let (sw, loc) = (list()?, location(place)?);
+    unsafe { sw.RegisterPending(GetCurrentThreadId() as i32, &loc, &VARIANT::default(), CLASS).ok() }
 }
 
 /// Registers `hwnd` showing `place`; returns its cookie.
@@ -59,11 +87,10 @@ pub fn register(hwnd: HWND, place: &Pidl) -> Option<i32> {
     let t = Instant::now();
     let sw = list()?;
     let loc = location(place)?;
-    let root = VARIANT::default();
+    let pending = ANNOUNCED.take().or_else(|| pending(place));
     unsafe {
-        let pending = sw.RegisterPending(GetCurrentThreadId() as i32, &loc, &root, SWC_EXPLORER).ok();
-        let disp: IDispatch = Browser { hwnd }.into();
-        let cookie = match sw.Register(&disp, hwnd.0 as isize as i32, SWC_EXPLORER) {
+        let disp: IWebBrowser2 = Browser { hwnd }.into();
+        let cookie = match sw.Register(&disp, hwnd.0 as isize as i32, CLASS) {
             Ok(c) => c,
             Err(e) => {
                 log::line(&format!("ShellWindows Register failed: {e}"));
@@ -125,8 +152,8 @@ fn note(what: &str, service: GUID, riid: GUID) {
 
 /// What a registered window gives callers. Not agile: COM brings calls to the UI thread, where
 /// the frames live.
-#[implement(IDispatch, IServiceProvider, IShellBrowser, Agile = false)]
-struct Browser {
+#[implement(IWebBrowser2, IServiceProvider, IShellBrowser, Agile = false)]
+pub(super) struct Browser {
     hwnd: HWND,
 }
 
@@ -183,7 +210,7 @@ impl IDispatch_Impl for Browser_Impl {
 }
 
 impl Browser_Impl {
-    fn answer(&self, member: Member, params: *const DISPPARAMS) -> Result<VARIANT> {
+    pub(super) fn answer(&self, member: Member, params: *const DISPPARAMS) -> Result<VARIANT> {
         let place = || frame::location(self.hwnd).ok_or(windows_core::Error::from(E_FAIL));
         let rect = || {
             let mut r = RECT::default();
@@ -205,7 +232,7 @@ impl Browser_Impl {
                 let view = frame::active_view(self.hwnd).ok_or(windows_core::Error::from(E_FAIL))?;
                 unsafe { view.GetItemObject::<IDispatch>(SVGIO_BACKGROUND)? }.into()
             }
-            Member::Myself => self.to_interface::<IDispatch>().into(),
+            Member::Myself => IDispatch::from(self.to_interface::<IWebBrowser2>()).into(),
             Member::Visible => VARIANT::from(unsafe { IsWindowVisible(self.hwnd) }.as_bool()),
             Member::Busy => VARIANT::from(false),
             Member::ReadyState => VARIANT::from(READYSTATE_COMPLETE),

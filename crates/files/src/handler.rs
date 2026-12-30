@@ -28,11 +28,21 @@ pub fn command(exe: &str) -> String {
     format!("\"{exe}\" \"%1\"")
 }
 
-/// What a command line asks: the path to show, and whether it names an item to select
-/// (Explorer's `/select,<path>`). Explorer's `/e,` `/n,` `/root,` prefixes are dropped.
-pub fn parse_args(args: &[String]) -> (Option<String>, bool) {
+/// What a command line asks.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Request {
+    pub path: Option<String>,
+    /// `/select,<path>`: the path names an item to select in its folder.
+    pub select: bool,
+    /// `/n,<path>`: a window of its own, even when another one shows the folder.
+    pub new: bool,
+}
+
+/// Reads Explorer's arguments. Its `/e,` and `/root,` prefixes are dropped.
+pub fn parse_args(args: &[String]) -> Request {
     let mut path = None;
     let mut select = false;
+    let mut new = false;
     for a in args {
         let mut s = a.trim().trim_matches('"').to_string();
         loop {
@@ -41,6 +51,7 @@ pub fn parse_args(args: &[String]) -> (Option<String>, bool) {
             match cut {
                 Some(p) => {
                     select |= p == "/select,";
+                    new |= p == "/n,";
                     s = s[p.len()..].trim().trim_matches('"').to_string();
                 }
                 None => break,
@@ -51,12 +62,13 @@ pub fn parse_args(args: &[String]) -> (Option<String>, bool) {
             select = true;
             continue;
         }
+        new |= lower == "/n";
         if matches!(lower.as_str(), "/e" | "/n" | "/separate" | "") {
             continue;
         }
         path = Some(s);
     }
-    (path, select)
+    Request { path, select, new }
 }
 
 #[cfg(test)]
@@ -87,11 +99,17 @@ mod tests {
 
     #[test]
     fn parses_explorer_style_arguments() {
-        assert_eq!(parse_args(&v(&["C:\\Windows"])), (Some("C:\\Windows".into()), false));
-        assert_eq!(parse_args(&v(&["/select,C:\\Windows\\win.ini"])), (Some("C:\\Windows\\win.ini".into()), true));
-        assert_eq!(parse_args(&v(&["/select,\"C:\\a b\\c.txt\""])), (Some("C:\\a b\\c.txt".into()), true));
-        assert_eq!(parse_args(&v(&["/e,", "C:\\"])), (Some("C:\\".into()), false));
-        assert_eq!(parse_args(&v(&["/n,/select,C:\\x"])), (Some("C:\\x".into()), true));
-        assert_eq!(parse_args(&v(&[])), (None, false));
+        let asked = |args: &[&str]| {
+            let request = parse_args(&v(args));
+            (request.path, request.select, request.new)
+        };
+        assert_eq!(asked(&["C:\\Windows"]), (Some("C:\\Windows".into()), false, false));
+        assert_eq!(asked(&["/select,C:\\Windows\\win.ini"]), (Some("C:\\Windows\\win.ini".into()), true, false));
+        assert_eq!(asked(&["/select,\"C:\\a b\\c.txt\""]), (Some("C:\\a b\\c.txt".into()), true, false));
+        assert_eq!(asked(&["/e,", "C:\\"]), (Some("C:\\".into()), false, false));
+        assert_eq!(asked(&["/n,/select,C:\\x"]), (Some("C:\\x".into()), true, true));
+        assert_eq!(asked(&["/n,C:\\x"]), (Some("C:\\x".into()), false, true));
+        assert_eq!(asked(&["/n", "C:\\x"]), (Some("C:\\x".into()), false, true));
+        assert_eq!(asked(&[]), (None, false, false));
     }
 }
