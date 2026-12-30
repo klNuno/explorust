@@ -20,6 +20,7 @@ mod log;
 mod media_keys;
 mod menu;
 mod notification_state;
+mod own_icon;
 mod peek;
 mod pin_changes;
 mod pin_links;
