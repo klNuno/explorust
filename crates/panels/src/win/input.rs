@@ -47,12 +47,15 @@ pub fn take_foreground(h: HWND) -> bool {
         if SetForegroundWindow(h).as_bool() && GetForegroundWindow() == h {
             return true;
         }
-        let (other, me) = (GetWindowThreadProcessId(GetForegroundWindow(), None), GetCurrentThreadId());
-        if other != 0 && other != me {
-            let _ = AttachThreadInput(me, other, true);
-            let _ = SetForegroundWindow(h);
-            let _ = SetFocus(Some(h));
-            let _ = AttachThreadInput(me, other, false);
+        let fg = GetForegroundWindow();
+        if !fg.is_invalid() && !IsHungAppWindow(fg).as_bool() {
+            let (other, me) = (GetWindowThreadProcessId(fg, None), GetCurrentThreadId());
+            if other != 0 && other != me {
+                let _ = AttachThreadInput(me, other, true);
+                let _ = SetForegroundWindow(h);
+                let _ = SetFocus(Some(h));
+                let _ = AttachThreadInput(me, other, false);
+            }
         }
         GetForegroundWindow() == h
     }

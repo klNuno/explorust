@@ -46,9 +46,11 @@ const FONTS: usize = 10;
 
 pub struct Painter {
     surface: Surface,
+    brush: ID2D1SolidColorBrush,
     text: Text,
     formats: Vec<IDWriteTextFormat>,
-    layouts: HashMap<(Font, u32, String), IDWriteTextLayout>,
+    layouts: HashMap<(Font, u32), HashMap<String, IDWriteTextLayout>>,
+    layout_count: usize,
     images: HashMap<String, ID2D1Bitmap1>,
     emojis: Option<Emojis>,
     /// Emojis of the last frame are still to draw.
@@ -104,7 +106,20 @@ impl Painter {
                 f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
             }
         }
-        Ok(Painter { surface: Surface::new(hwnd, 1, 1)?, text, formats, layouts: HashMap::new(), images: HashMap::new(), emojis: None, unfinished: false, scale: 1.0 })
+        let surface = Surface::with_buffers(hwnd, 1, 1, 3)?;
+        let brush = surface.resolved_brush(kit::TEXT)?;
+        Ok(Painter {
+            surface,
+            brush,
+            text,
+            formats,
+            layouts: HashMap::new(),
+            layout_count: 0,
+            images: HashMap::new(),
+            emojis: None,
+            unfinished: false,
+            scale: 1.0,
+        })
     }
 
     pub fn resize(&self, width: i32, height: i32) -> Result<()> {
@@ -120,6 +135,7 @@ impl Painter {
     pub fn clear(&mut self) {
         self.images = HashMap::new();
         self.layouts = HashMap::new();
+        self.layout_count = 0;
         let _ = self.surface.resize(1, 1);
     }
 
@@ -130,28 +146,32 @@ impl Painter {
 
     pub fn draw(&mut self, m: &Model, s: &Strings) -> Result<()> {
         self.make_images(m)?;
-        if self.layouts.len() > LAYOUTS {
+        if self.layout_count > LAYOUTS {
             self.layouts.clear();
+            self.layout_count = 0;
         }
         let roles = self.surface.roles();
         let (selection, on_selection) = roles.selection(kit::highlight(kit::accent()), kit::TEXT);
         let ink = Ink { roles, selection, on_selection };
-        self.make_emojis(m, &ink)?;
+        let mut shown = self.grid(m, &ink);
+        let grid_len = shown.len();
+        shown.extend(self.tone_choice(m, &ink));
+        self.make_emojis(&shown)?;
         self.surface.begin();
         self.surface.paint_base(Part::Start);
         self.transform(None);
-        let drawn = self.content(m, s, &ink);
+        let drawn = self.content(m, s, &ink, &shown[..grid_len], &shown[grid_len..]);
         // SAFETY: back to pixels for the next frame's base layer.
         unsafe { self.surface.ctx.SetTransform(&Matrix3x2::identity()) };
         self.surface.end().and(drawn)
     }
 
-    fn content(&mut self, m: &Model, s: &Strings, ink: &Ink) -> Result<()> {
-        self.plate(PANE, kit::PANE_RADIUS, kit::PANE)?;
-        self.plate(rail_frame(m.page as usize), kit::ROW_RADIUS, kit::CURRENT)?;
+    fn content(&mut self, m: &Model, s: &Strings, ink: &Ink, grid: &[Shown], tones: &[Shown]) -> Result<()> {
+        self.plate(PANE, kit::PANE_RADIUS, kit::PANE, ink);
+        self.plate(rail_frame(m.page as usize), kit::ROW_RADIUS, kit::CURRENT, ink);
         let on_item = matches!(m.selected, Some(Target::Item(_)));
         if !on_item {
-            self.highlight(m, ink)?;
+            self.highlight(m, ink);
         }
         for (target, glyph) in [(Target::Page(Page::Clipboard), CLIPBOARD), (Target::Page(Page::Emoji), EMOJI)] {
             let rest = if target == Target::Page(m.page) { kit::TEXT } else { kit::TEXT_SECOND };
@@ -160,45 +180,45 @@ impl Painter {
         if m.can_clear() {
             self.button(m, ink, Target::Clear, Font::Icon, DELETE, kit::TEXT_SECOND)?;
         }
-        self.field(m, s)?;
+        self.field(m, s, ink)?;
         self.strip(m, ink)?;
         self.message(m, s, ink)?;
         // SAFETY: a clip popped below, also when an item fails to draw.
         unsafe { self.surface.ctx.PushAxisAlignedClip(&rect(m.view()), D2D1_ANTIALIAS_MODE_ALIASED) };
-        let items = (|| {
+        let items = {
             if on_item {
-                self.highlight(m, ink)?;
+                self.highlight(m, ink);
             }
-            self.items(m, s, ink)
-        })();
+            self.items(m, s, ink, grid)
+        };
         unsafe { self.surface.ctx.PopAxisAlignedClip() };
         items?;
-        self.tones(m, ink)
-    }
-
-    fn highlight(&self, m: &Model, ink: &Ink) -> Result<()> {
-        // While the tones are open the highlight is on them, over their box.
-        if m.tones.is_some() {
-            return Ok(());
-        }
-        let Some((at, opacity)) = m.glide.shown() else { return Ok(()) };
-        self.highlight_at(at, opacity, ink)
-    }
-
-    fn highlight_at(&self, at: Frame, opacity: f32, ink: &Ink) -> Result<()> {
-        let [r, g, b, a] = ink.selection;
-        let brush = self.surface.resolved_brush([r, g, b, a * opacity])?;
-        self.round(at, kit::ROW_RADIUS, &brush);
+        self.tones(m, ink, tones);
         Ok(())
     }
 
-    fn field(&mut self, m: &Model, s: &Strings) -> Result<()> {
+    fn highlight(&self, m: &Model, ink: &Ink) {
+        // While the tones are open the highlight is on them, over their box.
+        if m.tones.is_some() {
+            return;
+        }
+        let Some((at, opacity)) = m.glide.shown() else { return };
+        self.highlight_at(at, opacity, ink);
+    }
+
+    fn highlight_at(&self, at: Frame, opacity: f32, ink: &Ink) {
+        let [r, g, b, a] = ink.selection;
+        let brush = self.set_resolved([r, g, b, a * opacity]);
+        self.round(at, kit::ROW_RADIUS, brush);
+    }
+
+    fn field(&mut self, m: &Model, s: &Strings, ink: &Ink) -> Result<()> {
         let [x, y, w, _] = PANE;
-        self.label(Font::Icon, SEARCH, [x + 10.0, y, 40.0, HEADER], kit::TEXT_SECOND)?;
+        self.label(Font::Icon, SEARCH, [x + 10.0, y, 40.0, HEADER], kit::TEXT_SECOND, ink)?;
         let room = [x + 56.0, y, w - 56.0 - 14.0, HEADER];
         if m.query.is_empty() {
             let name = m.name(s.french);
-            return self.clipped(room, |p| p.label(Font::Field, if name.is_empty() { s.search } else { name }, room, kit::TEXT_FAINT));
+            return self.clipped(room, |p| p.label(Font::Field, if name.is_empty() { s.search } else { name }, room, kit::TEXT_FAINT, ink));
         }
         let mut size = DWRITE_TEXT_METRICS::default();
         // SAFETY: measures a layout into a local.
@@ -207,8 +227,9 @@ impl Painter {
         // The end of a long text stays in sight, with the caret.
         let left = room[0] + (room[2] - 4.0 - typed).min(0.0);
         self.clipped(room, |p| {
-            p.label(Font::Field, &m.query, [left, y, 2000.0, HEADER], kit::TEXT)?;
-            p.fill([left + typed + 1.0, y + HEADER / 2.0 - 11.0, 1.5, 22.0], 0.0, kit::TEXT)
+            p.label(Font::Field, &m.query, [left, y, 2000.0, HEADER], kit::TEXT, ink)?;
+            p.fill([left + typed + 1.0, y + HEADER / 2.0 - 11.0, 1.5, 22.0], 0.0, kit::TEXT);
+            Ok(())
         })
     }
 
@@ -217,7 +238,7 @@ impl Painter {
         for (i, group) in Group::ALL.into_iter().enumerate().take(m.groups_shown()) {
             let target = Target::Group(i);
             if m.query.is_empty() && current == Some(group) && m.selected != Some(target) {
-                self.plate(m.frame_of(target).unwrap_or_default(), kit::ROW_RADIUS, kit::CURRENT)?;
+                self.plate(m.frame_of(target).unwrap_or_default(), kit::ROW_RADIUS, kit::CURRENT, ink);
             }
             let font = match group {
                 Group::Recent => Font::SmallIcon,
@@ -241,23 +262,23 @@ impl Painter {
             (_, History::On) if m.entries.is_empty() => s.empty,
             (_, History::On) => s.no_results,
         };
-        self.label(Font::Message, text, [PANE[0] + 24.0, 176.0, PANE[2] - 48.0, 52.0], kit::TEXT_SECOND)?;
+        self.label(Font::Message, text, [PANE[0] + 24.0, 176.0, PANE[2] - 48.0, 52.0], kit::TEXT_SECOND, ink)?;
         if (m.page, m.history) == (Page::Clipboard, History::Off) {
             if m.selected != Some(Target::Enable) {
-                self.plate(m.frame_of(Target::Enable).unwrap_or_default(), kit::ROW_RADIUS, kit::CURRENT)?;
+                self.plate(m.frame_of(Target::Enable).unwrap_or_default(), kit::ROW_RADIUS, kit::CURRENT, ink);
             }
             self.button(m, ink, Target::Enable, Font::Message, s.turn_on, kit::TEXT)?;
         }
         Ok(())
     }
 
-    fn items(&mut self, m: &Model, s: &Strings, ink: &Ink) -> Result<()> {
+    fn items(&mut self, m: &Model, s: &Strings, ink: &Ink, grid: &[Shown]) -> Result<()> {
         let view = m.view();
         let seen = |f: Frame| f[1] < view[1] + view[3] && f[1] + f[3] > view[1];
         for &(group, y) in &m.headings {
             let at = m.on_panel([PANE[0] + 16.0, y, PANE[2] - 32.0, 30.0]);
             if seen(at) {
-                self.label(Font::Heading, s.group(group), at, kit::TEXT_FAINT)?;
+                self.label(Font::Heading, s.group(group), at, kit::TEXT_FAINT, ink)?;
             }
         }
         for (i, cell) in m.cells.iter().enumerate() {
@@ -278,7 +299,7 @@ impl Painter {
                 _ => self.grown(at, over * GROW, |p| p.colored(Font::Kaomoji, m.text_of(&cell.what), at, color))?,
             }
         }
-        self.draw_emojis(&self.grid(m, ink));
+        self.draw_emojis(grid);
         Ok(())
     }
 
@@ -301,9 +322,7 @@ impl Painter {
     }
 
     /// Puts the emojis of the frame in their bitmap, as many as the frame has time for.
-    fn make_emojis(&mut self, m: &Model, ink: &Ink) -> Result<()> {
-        let mut shown = self.grid(m, ink);
-        shown.extend(self.tone_choice(m, ink));
+    fn make_emojis(&mut self, shown: &[Shown]) -> Result<()> {
         self.unfinished = false;
         if shown.is_empty() {
             return Ok(());
@@ -312,7 +331,7 @@ impl Painter {
             Some(emojis) => emojis,
             None => Emojis::new(&self.surface, self.scale)?,
         };
-        let made = emojis.prepare(&self.surface, &shown, |text| self.new_layout(Font::Emoji, text, emojis::BOX, emojis::BOX));
+        let made = emojis.prepare(&self.surface, &self.brush, shown, |text| self.new_layout(Font::Emoji, text, emojis::BOX, emojis::BOX));
         self.emojis = Some(emojis);
         self.unfinished = made?;
         Ok(())
@@ -320,7 +339,7 @@ impl Painter {
 
     fn draw_emojis(&mut self, shown: &[Shown]) {
         if let Some(emojis) = &mut self.emojis {
-            shown.iter().for_each(|e| emojis.draw(&self.surface.ctx, e));
+            emojis.draw_all(&self.surface.ctx, shown);
         }
         self.transform(None);
     }
@@ -343,19 +362,18 @@ impl Painter {
         }
     }
 
-    fn tones(&mut self, m: &Model, ink: &Ink) -> Result<()> {
-        let Some(t) = &m.tones else { return Ok(()) };
+    fn tones(&mut self, m: &Model, ink: &Ink, tones: &[Shown]) {
+        let Some(t) = &m.tones else { return };
         let ground = ink.roles.role_or(Role::Background, [0.17, 0.17, 0.18, 1.0]);
-        let brush = self.surface.resolved_brush(ground)?;
-        self.round(t.frame, kit::CARD_RADIUS, &brush);
+        let brush = self.set_resolved(ground);
+        self.round(t.frame, kit::CARD_RADIUS, brush);
         if ink.roles.contrast {
-            self.edge(t.frame, kit::CARD_RADIUS)?;
+            self.edge(t.frame, kit::CARD_RADIUS, ink);
         }
         if let Some((at, opacity)) = m.glide.shown() {
-            self.highlight_at(at, opacity, ink)?;
+            self.highlight_at(at, opacity, ink);
         }
-        self.draw_emojis(&self.tone_choice(m, ink));
-        Ok(())
+        self.draw_emojis(tones);
     }
 
     /// A glyph or a word in the middle of a target, larger under the highlight.
@@ -399,23 +417,39 @@ impl Painter {
         drawn
     }
 
-    fn fill(&self, at: Frame, radius: f32, color: kit::Rgba) -> Result<()> {
-        let brush = self.surface.brush(style::color(color))?;
-        self.round(at, radius, &brush);
-        Ok(())
+    fn set_resolved(&self, color: kit::Rgba) -> &ID2D1SolidColorBrush {
+        let c = style::color(color);
+        // SAFETY: updates the color of this thread's own solid brush.
+        unsafe { self.brush.SetColor(&c) };
+        &self.brush
+    }
+
+    fn set_ink(&self, color: kit::Rgba) -> &ID2D1SolidColorBrush {
+        let c = self.surface.ink(style::color(color));
+        // SAFETY: updates the color of this thread's own solid brush.
+        unsafe { self.brush.SetColor(&c) };
+        &self.brush
+    }
+
+    fn fill(&self, at: Frame, radius: f32, color: kit::Rgba) {
+        let brush = self.set_ink(color);
+        self.round(at, radius, brush);
     }
 
     /// A faint fill, which High Contrast shows as an outline.
-    fn plate(&self, at: Frame, radius: f32, color: kit::Rgba) -> Result<()> {
-        if self.surface.roles().contrast { self.edge(at, radius) } else { self.fill(at, radius, color) }
+    fn plate(&self, at: Frame, radius: f32, color: kit::Rgba, ink: &Ink) {
+        if ink.roles.contrast {
+            self.edge(at, radius, ink);
+        } else {
+            self.fill(at, radius, color);
+        }
     }
 
-    fn edge(&self, [x, y, w, h]: Frame, radius: f32) -> Result<()> {
-        let brush = self.surface.resolved_brush(self.surface.roles().text)?;
+    fn edge(&self, [x, y, w, h]: Frame, radius: f32, ink: &Ink) {
+        let brush = self.set_resolved(ink.roles.text);
         let shape = D2D1_ROUNDED_RECT { rect: rect([x + 0.5, y + 0.5, w - 1.0, h - 1.0]), radiusX: radius, radiusY: radius };
         // SAFETY: draws with a live brush.
-        unsafe { self.surface.ctx.DrawRoundedRectangle(&shape, &brush, 1.0, None) };
-        Ok(())
+        unsafe { self.surface.ctx.DrawRoundedRectangle(&shape, brush, 1.0, None) };
     }
 
     fn round(&self, at: Frame, radius: f32, brush: &ID2D1SolidColorBrush) {
@@ -423,38 +457,56 @@ impl Painter {
         unsafe { self.surface.ctx.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: rect(at), radiusX: radius, radiusY: radius }, brush) };
     }
 
-    fn label(&mut self, font: Font, text: &str, at: Frame, color: kit::Rgba) -> Result<()> {
-        let color = self.surface.roles().ink(color);
+    fn label(&mut self, font: Font, text: &str, at: Frame, color: kit::Rgba, ink: &Ink) -> Result<()> {
+        let color = ink.roles.ink(color);
         self.colored(font, text, at, color)
     }
 
     /// Draws `text` in a box with a colour already resolved.
     fn colored(&mut self, font: Font, text: &str, [x, y, w, h]: Frame, color: kit::Rgba) -> Result<()> {
-        let brush = self.surface.resolved_brush(color)?;
         let layout = self.layout(font, text, w, h)?;
+        let brush = self.set_resolved(color);
         let options = match font {
             Font::Body => D2D1_DRAW_TEXT_OPTIONS_CLIP,
             _ => D2D1_DRAW_TEXT_OPTIONS_NONE,
         };
         // SAFETY: draws a live layout with a live brush.
-        unsafe { self.surface.ctx.DrawTextLayout(Vector2 { X: x, Y: y }, &layout, &brush, options) };
+        unsafe { self.surface.ctx.DrawTextLayout(Vector2 { X: x, Y: y }, &layout, brush, options) };
         Ok(())
     }
 
     fn layout(&mut self, font: Font, text: &str, w: f32, h: f32) -> Result<IDWriteTextLayout> {
-        let key = (font, (w.round() as u32) << 12 | h.round() as u32, text.to_string());
-        if let Some(layout) = self.layouts.get(&key) {
+        let bucket = (font, (w.round() as u32) << 12 | h.round() as u32);
+        if let Some(layout) = self.layouts.get(&bucket).and_then(|m| m.get(text)) {
             return Ok(layout.clone());
         }
         let layout = self.new_layout(font, text, w, h)?;
-        self.layouts.insert(key, layout.clone());
+        self.layouts.entry(bucket).or_default().insert(text.to_string(), layout.clone());
+        self.layout_count += 1;
         Ok(layout)
     }
 
     fn new_layout(&self, font: Font, text: &str, w: f32, h: f32) -> Result<IDWriteTextLayout> {
-        let units: Vec<u16> = text.encode_utf16().collect();
-        // SAFETY: a layout of a live buffer.
-        unsafe { self.text.factory.CreateTextLayout(&units, &self.formats[font as usize], w, h) }
+        let mut stack = [0u16; 64];
+        let mut n = 0usize;
+        let mut fits = true;
+        for unit in text.encode_utf16() {
+            if n < stack.len() {
+                stack[n] = unit;
+                n += 1;
+            } else {
+                fits = false;
+                break;
+            }
+        }
+        if fits {
+            // SAFETY: a layout of a live stack buffer.
+            unsafe { self.text.factory.CreateTextLayout(&stack[..n], &self.formats[font as usize], w, h) }
+        } else {
+            let units: Vec<u16> = text.encode_utf16().collect();
+            // SAFETY: a layout of a live heap buffer.
+            unsafe { self.text.factory.CreateTextLayout(&units, &self.formats[font as usize], w, h) }
+        }
     }
 
     /// Uploads the images of the entries on screen that have none yet.
