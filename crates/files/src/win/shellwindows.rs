@@ -6,10 +6,14 @@
 //! browser (`SID_STopLevelBrowser` gives an `IShellBrowser` whose active view selects items).
 
 use crate::automation::{self, Member};
+use crate::listing::{Queue, Update, Updates};
 use crate::win::shell::Pidl;
 use crate::win::{frame, log};
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Instant;
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::*;
@@ -21,7 +25,7 @@ use windows::Win32::UI::Controls::TBBUTTON;
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, HMENU, IsWindowVisible, MSG, PostMessageW, WM_APPCOMMAND, WM_CLOSE};
-use windows_core::{BSTR, GUID, IUnknownImpl, Interface, PCWSTR, Ref, Result, implement};
+use windows_core::{AgileReference, BSTR, GUID, IUnknownImpl, Interface, PCWSTR, Ref, Result, implement};
 
 /// The type library of `IWebBrowser2` (Microsoft Internet Controls), registered by Windows.
 const LIBID_SHDOCVW: GUID = GUID::from_u128(0xEAB2_2AC0_30C1_11CF_A7EB_0000_C05B_AE0B);
@@ -31,32 +35,67 @@ const READYSTATE_COMPLETE: i32 = 4;
 pub const CLASS: ShellWindowTypeConstants = SWC_BROWSER;
 
 thread_local! {
+    /// The connection of the notifier thread.
     static LIST: RefCell<Option<IShellWindows>> = const { RefCell::new(None) };
-    /// The cookie of `announce`, until `register` or the end of the opening.
-    static ANNOUNCED: Cell<Option<i32>> = const { Cell::new(None) };
+    /// What `announce` opened on this thread, until `register` or the end of the opening.
+    static ANNOUNCED: Cell<Option<Listing>> = const { Cell::new(None) };
     static ASKED: RefCell<Vec<(GUID, GUID)>> = const { RefCell::new(Vec::new()) };
 }
 
-pub fn clear_thread() {
-    LIST.with(|list| list.borrow_mut().take());
+/// The window list of the session: Explorer's, or shell32's local server without it.
+fn list() -> Option<IShellWindows> {
+    LIST.with(|list| list.borrow().clone()).or_else(connect)
 }
 
-/// The window list of the session (Explorer's, or shell32's local server without it).
-fn list() -> Option<IShellWindows> {
-    LIST.with(|l| {
-        let mut l = l.borrow_mut();
-        if l.is_none() {
-            match unsafe { CoCreateInstance::<_, IShellWindows>(&ShellWindows, None, CLSCTX_LOCAL_SERVER) } {
-                Ok(sw) => *l = Some(sw),
-                Err(e) => log::line(&format!("ShellWindows unavailable: {e}")),
-            }
+/// A new connection: the server of the last one may be gone. The last one goes after, so that a
+/// server which only lives for us does not end in between.
+fn connect() -> Option<IShellWindows> {
+    match unsafe { CoCreateInstance::<_, IShellWindows>(&ShellWindows, None, CLSCTX_LOCAL_SERVER) } {
+        Ok(list) => {
+            LIST.set(Some(list.clone()));
+            Some(list)
         }
-        l.clone()
-    })
+        Err(e) => {
+            log::line(&format!("ShellWindows unavailable: {e}"));
+            None
+        }
+    }
 }
 
 pub fn location(p: &Pidl) -> Option<VARIANT> {
     unsafe { InitVariantFromBuffer(p.0.as_ptr() as *const c_void, p.0.len() as u32).ok() }
+}
+
+/// One window in the list, from its announcement to its end. Its thread only queues what the list
+/// must hear: the list answers from another process, which may first have to start, and a window
+/// that waits for it opens late.
+#[derive(Clone, Copy)]
+pub struct Listing(u32);
+
+impl Listing {
+    fn new() -> Self {
+        static NEXT: AtomicU32 = AtomicU32::new(1);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+
+    /// The window now shows `place`.
+    pub fn navigate(self, place: &Pidl) {
+        self.tell(Update::Navigate(on_its_thread(place)));
+    }
+
+    pub fn activated(self, active: bool) {
+        self.tell(Update::Activated(active));
+    }
+
+    pub fn revoke(self) {
+        self.tell(Update::Revoke);
+    }
+
+    fn tell(self, update: Update<Place, Window>) {
+        let (queue, changed) = &**NOTIFIER.get_or_init(start_notifier);
+        queue.lock().unwrap().push(self.0, update);
+        changed.notify_one();
+    }
 }
 
 /// A folder this thread is opening, until its window registers or the value is dropped.
@@ -64,8 +103,8 @@ pub struct Announced;
 
 impl Drop for Announced {
     fn drop(&mut self) {
-        if let Some(cookie) = ANNOUNCED.take() {
-            revoke(cookie);
+        if let Some(listing) = ANNOUNCED.take() {
+            listing.revoke();
         }
     }
 }
@@ -73,153 +112,144 @@ impl Drop for Announced {
 /// Tells the list a window for `place` is on its way: another request for it then waits for that
 /// window instead of opening its own.
 pub fn announce(place: &Pidl) -> Announced {
-    ANNOUNCED.set(pending(place));
+    let listing = Listing::new();
+    listing.tell(Update::Announce(on_its_thread(place)));
+    if let Some(before) = ANNOUNCED.replace(Some(listing)) {
+        before.revoke();
+    }
     Announced
 }
 
-fn pending(place: &Pidl) -> Option<i32> {
-    let (sw, loc) = (list()?, location(place)?);
-    unsafe { sw.RegisterPending(GetCurrentThreadId() as i32, &loc, &VARIANT::default(), CLASS).ok() }
-}
-
-/// Registers `hwnd` showing `place`; returns its cookie.
-pub fn register(hwnd: HWND, place: &Pidl) -> Option<i32> {
-    let t = Instant::now();
-    let sw = list()?;
-    let loc = location(place)?;
-    let pending = ANNOUNCED.take().or_else(|| pending(place));
-    unsafe {
-        let disp: IWebBrowser2 = Browser { hwnd }.into();
-        let cookie = match sw.Register(&disp, hwnd.0 as isize as i32, CLASS) {
-            Ok(c) => c,
-            Err(e) => {
-                log::line(&format!("ShellWindows Register failed: {e}"));
-                if let Some(p) = pending {
-                    let _ = sw.Revoke(p);
-                }
-                return None;
-            }
-        };
-        if let Some(p) = pending.filter(|p| *p != cookie) {
-            let _ = sw.Revoke(p);
+/// Lists `hwnd`, a window of this thread that shows `place`.
+pub fn register(hwnd: HWND, place: &Pidl) -> Option<Listing> {
+    let listing = ANNOUNCED.take().unwrap_or_else(Listing::new);
+    let browser = IDispatch::from(IWebBrowser2::from(Browser { hwnd }));
+    match AgileReference::new(&browser) {
+        Ok(browser) => {
+            listing.tell(Update::Register(Window { hwnd: hwnd.0 as isize, browser, place: on_its_thread(place), asked: Instant::now() }));
+            Some(listing)
         }
-        let _ = sw.OnNavigate(cookie, &loc);
-        let _ = sw.OnActivated(cookie, VARIANT_TRUE);
-        log::line(&format!(
-            "ShellWindows: window {:#x} registered, cookie {cookie} (pending {pending:?}), {:.1} ms",
-            hwnd.0 as usize,
-            t.elapsed().as_secs_f64() * 1000.0
-        ));
-        Some(cookie)
+        Err(e) => {
+            log::line(&format!("ShellWindows: window {:#x} cannot be listed: {e}", hwnd.0 as usize));
+            listing.revoke();
+            None
+        }
     }
 }
 
-/// The window of `cookie` now shows `place`.
-pub fn navigate(cookie: i32, place: &Pidl) {
-    enqueue(Update::Navigate(cookie, place.clone()));
+/// A folder and the thread that shows it: the list knows an announced window by its thread.
+struct Place {
+    thread: u32,
+    folder: Pidl,
 }
 
-pub fn activated(cookie: i32, on: bool) {
-    enqueue(Update::Activated(cookie, on));
+fn on_its_thread(folder: &Pidl) -> Place {
+    // SAFETY: a plain query.
+    Place { thread: unsafe { GetCurrentThreadId() }, folder: folder.clone() }
 }
 
-pub fn revoke(cookie: i32) {
-    enqueue(Update::Revoke(cookie));
+struct Window {
+    hwnd: isize,
+    /// The list calls it on the window's own thread.
+    browser: AgileReference<IDispatch>,
+    place: Place,
+    asked: Instant,
 }
 
-enum Update {
-    Navigate(i32, Pidl),
-    Activated(i32, bool),
-    Revoke(i32),
+type Notifier = Arc<(Mutex<Queue<Place, Window>>, Condvar)>;
+
+static NOTIFIER: OnceLock<Notifier> = OnceLock::new();
+
+fn start_notifier() -> Notifier {
+    let notifier = Notifier::default();
+    let worker = Arc::clone(&notifier);
+    if let Err(error) = std::thread::Builder::new().name("files-shellwindows".into()).spawn(move || run_notifier(&worker)) {
+        log::line(&format!("ShellWindows notifier thread failed: {error}"));
+    }
+    notifier
 }
 
-struct Pending {
-    order: std::collections::VecDeque<i32>,
-    entries: std::collections::HashMap<i32, CookieUpdates>,
-}
-
+/// The cookies the list gave for a window.
 #[derive(Default)]
-struct CookieUpdates {
-    navigate: Option<Pidl>,
-    activated: Option<bool>,
-    revoke: bool,
+struct Cookies {
+    pending: Option<i32>,
+    listed: Option<i32>,
 }
 
-static NOTIFIER: std::sync::OnceLock<std::sync::Arc<(std::sync::Mutex<Pending>, std::sync::Condvar)>> = std::sync::OnceLock::new();
-
-fn enqueue(update: Update) {
-    let queue = NOTIFIER.get_or_init(|| {
-        let state = std::sync::Arc::new((
-            std::sync::Mutex::new(Pending {
-                order: std::collections::VecDeque::new(),
-                entries: std::collections::HashMap::new(),
-            }),
-            std::sync::Condvar::new(),
-        ));
-        let worker = std::sync::Arc::clone(&state);
-        if let Err(error) = std::thread::Builder::new().name("files-shellwindows".into()).spawn(move || {
-            run_notifier(&worker);
-        }) {
-            log::line(&format!("ShellWindows notifier thread failed: {error}"));
-        }
-        state
-    });
-    let (lock, changed) = &**queue;
-    let mut pending = lock.lock().unwrap();
-    let cookie = match &update {
-        Update::Navigate(c, _) | Update::Activated(c, _) | Update::Revoke(c) => *c,
-    };
-    let queued = pending.entries.contains_key(&cookie);
-    let entry = pending.entries.entry(cookie).or_default();
-    match update {
-        Update::Navigate(_, place) => entry.navigate = Some(place),
-        Update::Activated(_, on) => entry.activated = Some(on),
-        Update::Revoke(_) => {
-            entry.navigate = None;
-            entry.activated = None;
-            entry.revoke = true;
-        }
-    }
-    if !queued {
-        pending.order.push_back(cookie);
-    }
-    changed.notify_one();
-}
-
-fn run_notifier(queue: &(std::sync::Mutex<Pending>, std::sync::Condvar)) {
-    let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.ok();
-    if let Err(error) = &com {
+fn run_notifier((queue, changed): &(Mutex<Queue<Place, Window>>, Condvar)) {
+    if let Err(error) = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.ok() {
         log::line(&format!("ShellWindows notifier COM init failed: {error}"));
         return;
     }
-    let (lock, changed) = queue;
+    let mut known: HashMap<u32, Cookies> = HashMap::new();
     loop {
-        let (cookie, updates) = {
-            let mut pending = lock.lock().unwrap();
+        let (window, updates) = {
+            let mut waiting = queue.lock().unwrap();
             loop {
-                if let Some(cookie) = pending.order.pop_front()
-                    && let Some(updates) = pending.entries.remove(&cookie)
-                {
-                    break (cookie, updates);
+                match waiting.pop() {
+                    Some(next) => break next,
+                    None => waiting = changed.wait(waiting).unwrap(),
                 }
-                pending = changed.wait(pending).unwrap();
             }
         };
-        let Some(sw) = list() else { continue };
-        if updates.revoke {
-            let _ = unsafe { sw.Revoke(cookie) };
+        notify(known.entry(window).or_default(), updates);
+        known.retain(|_, cookies| cookies.pending.is_some() || cookies.listed.is_some());
+    }
+}
+
+fn notify(cookies: &mut Cookies, updates: Updates<Place, Window>) {
+    let arrives = updates.announce.is_some() || updates.register.is_some();
+    let Some(list) = (if arrives { connect() } else { list() }) else { return };
+    if let Some(place) = updates.announce {
+        cookies.pending = pending(&list, &place);
+    }
+    if let Some(window) = updates.register {
+        list_window(&list, cookies, &window);
+    }
+    if let (Some(cookie), Some(place)) = (cookies.listed, updates.navigate)
+        && let Some(location) = location(&place.folder)
+        && let Err(e) = unsafe { list.OnNavigate(cookie, &location) }
+    {
+        log::line(&format!("ShellWindows OnNavigate failed: {e}"));
+    }
+    if let (Some(cookie), Some(on)) = (cookies.listed, updates.activated) {
+        let _ = unsafe { list.OnActivated(cookie, VARIANT_BOOL::from(on)) };
+    }
+    if updates.revoke {
+        for cookie in [cookies.pending.take(), cookies.listed.take()].into_iter().flatten() {
+            let _ = unsafe { list.Revoke(cookie) };
             log::line(&format!("ShellWindows: cookie {cookie} revoked"));
-            continue;
         }
-        if let Some(place) = updates.navigate
-            && let Some(loc) = location(&place)
-            && let Err(e) = unsafe { sw.OnNavigate(cookie, &loc) }
-        {
-            log::line(&format!("ShellWindows OnNavigate failed: {e}"));
+    }
+}
+
+fn pending(list: &IShellWindows, place: &Place) -> Option<i32> {
+    let location = location(&place.folder)?;
+    unsafe { list.RegisterPending(place.thread as i32, &location, &VARIANT::default(), CLASS).ok() }
+}
+
+fn list_window(list: &IShellWindows, cookies: &mut Cookies, window: &Window) {
+    // A window nobody announced is announced now: the list matches the two.
+    let pending = cookies.pending.take().or_else(|| pending(list, &window.place));
+    // SAFETY: calls to the list; the browser is a proxy to the window's own thread.
+    unsafe {
+        let listed = window.browser.resolve().and_then(|browser| list.Register(&browser, window.hwnd as i32, CLASS));
+        if let Some(pending) = pending.filter(|pending| listed.as_ref().ok() != Some(pending)) {
+            let _ = list.Revoke(pending);
         }
-        if let Some(on) = updates.activated {
-            let _ = unsafe { sw.OnActivated(cookie, if on { VARIANT_TRUE } else { VARIANT_FALSE }) };
+        let cookie = match listed {
+            Ok(cookie) => cookie,
+            Err(e) => return log::line(&format!("ShellWindows Register failed: {e}")),
+        };
+        if let Some(location) = location(&window.place.folder) {
+            let _ = list.OnNavigate(cookie, &location);
         }
+        let _ = list.OnActivated(cookie, VARIANT_TRUE);
+        cookies.listed = Some(cookie);
+        log::line(&format!(
+            "ShellWindows: window {:#x} registered, cookie {cookie} (pending {pending:?}), {:.1} ms after it was asked",
+            window.hwnd, window.asked.elapsed().as_secs_f64() * 1000.0
+        ));
     }
 }
 

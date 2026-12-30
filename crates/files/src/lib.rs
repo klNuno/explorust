@@ -9,7 +9,8 @@
 //!
 //! `bus::Command::FilesOpen` (Win+E) opens a window on the configured Windows starting folder;
 //! `explorust-open.exe <path>` hands a path over with `WM_COPYDATA` (`handover`). A hidden window
-//! is kept ready for the next request with no path.
+//! is kept ready for the next request (`win::views`), its items, icons and free space painted
+//! ahead behind DWM's cloak. What may wait for another process comes after it is on screen.
 //!
 //! Contract with the shell (`crates/shell/src/components.rs`): `run()` is called on a thread of
 //! its own, creates its windows (its command window has the class `bus::class_of(Owner::Files)`),
@@ -39,6 +40,8 @@ pub mod handover;
 pub mod history;
 pub mod layout;
 #[cfg(any(test, target_os = "windows"))]
+mod listing;
+#[cfg(any(test, target_os = "windows"))]
 mod panes;
 pub mod placement;
 #[cfg(any(test, target_os = "windows"))]
@@ -46,6 +49,8 @@ mod restyle;
 mod scope;
 #[cfg(any(test, target_os = "windows"))]
 mod search_delivery;
+#[cfg(any(test, target_os = "windows"))]
+mod settle;
 #[cfg(any(test, target_os = "windows"))]
 mod shortcuts;
 #[cfg(any(test, target_os = "windows"))]
