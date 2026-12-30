@@ -7,11 +7,18 @@
 #[cfg(windows)]
 const LIMIT_MS: u32 = 1000;
 
+const HOOK_UP: u32 = 0x80;
+
+/// Whether a key held back ends the hold: the way out (Ctrl+Alt+Shift+F12) cannot wait, and its
+/// modifiers may be held back too, so any F12 sends all of them on.
+fn ends(vk: u32, flags: u32) -> bool {
+    vk == crate::chords::VK_F12 && flags & HOOK_UP == 0
+}
+
 /// What types a key of the hook again (`KBDLLHOOKSTRUCT` to `KEYBDINPUT`): virtual key, scan code
 /// and flags.
 fn again(vk: u32, scan: u32, flags: u32) -> (u16, u16, u32) {
     const HOOK_EXTENDED: u32 = 0x01;
-    const HOOK_UP: u32 = 0x80;
     const EXTENDED: u32 = 0x01;
     const UP: u32 = 0x02;
     const UNICODE: u32 = 0x04;
@@ -29,7 +36,7 @@ pub(crate) use win::*;
 
 #[cfg(windows)]
 mod win {
-    use super::{LIMIT_MS, again};
+    use super::{LIMIT_MS, again, ends};
     use std::cell::{Cell, RefCell};
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, SendInput, VIRTUAL_KEY,
@@ -58,6 +65,10 @@ mod win {
             r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VIRTUAL_KEY(vk), wScan: scan, dwFlags: KEYBD_EVENT_FLAGS(flags), ..Default::default() } },
         }));
+        if ends(kb.vkCode, kb.flags.0) {
+            // Posted: this hook must return before its key can be typed again.
+            crate::hook::hold_keys(false);
+        }
         true
     }
 
@@ -111,7 +122,7 @@ mod win {
 
 #[cfg(test)]
 mod tests {
-    use super::again;
+    use super::{again, ends};
 
     #[test]
     fn a_held_key_is_typed_again_as_it_was() {
@@ -121,5 +132,13 @@ mod tests {
         assert_eq!(again(0x27, 0x4D, 0x11), (0x27, 0x4D, 1), "typed by a program");
         assert_eq!(again(0xE7, 0xE9, 0x10), (0, 0xE9, 4), "a character without a key");
         assert_eq!(again(0xE7, 0xE9, 0x90), (0, 0xE9, 6));
+    }
+
+    #[test]
+    fn the_way_out_does_not_wait_for_the_end_of_the_hold() {
+        assert!(ends(0x7B, 0x00));
+        assert!(ends(0x7B, 0x20), "with Alt down");
+        assert!(!ends(0x7B, 0x80), "F12 up");
+        assert!(!ends(0x41, 0x00));
     }
 }

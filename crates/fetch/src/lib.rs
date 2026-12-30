@@ -2,6 +2,8 @@
 //! explorust carries a TLS library, and `winhttp.dll` is loaded by the first download only.
 
 use std::time::Duration;
+#[cfg(any(target_os = "windows", test))]
+use std::time::Instant;
 
 /// Why a download failed.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -40,14 +42,45 @@ fn timeouts(left: Duration) -> [i32; 4] {
     [ms(left.min(QUICK)), ms(left.min(QUICK)), ms(left), ms(left)]
 }
 
+/// Hands the body of `https://<host><path>` to `body` piece by piece, all of it within `limit`.
+/// Follows redirections, to HTTPS alone (WinHTTP's own rule).
 #[cfg(target_os = "windows")]
-pub use win::get;
+pub fn get(host: &str, path: &str, limit: Duration, body: impl FnMut(&[u8]) -> Result<(), String>) -> Result<(), Error> {
+    let (host, path) = (host.to_owned(), path.to_owned());
+    within(limit, move |end, piece| win::get(&host, &path, end, piece), body)
+}
+
+/// Runs `download` on a thread of its own and leaves it behind at the limit: WinHTTP searches the
+/// proxy for as long as it likes, whatever its timeouts say.
+#[cfg(any(target_os = "windows", test))]
+fn within(
+    limit: Duration,
+    download: impl FnOnce(Instant, &mut dyn FnMut(&[u8]) -> Result<(), String>) -> Result<(), Error> + Send + 'static,
+    mut body: impl FnMut(&[u8]) -> Result<(), String>,
+) -> Result<(), Error> {
+    let end = Instant::now() + limit;
+    let (sender, pieces) = std::sync::mpsc::sync_channel(4);
+    std::thread::Builder::new()
+        .name("download".into())
+        .spawn(move || {
+            let done = download(end, &mut |piece| sender.send(Ok(Some(piece.to_vec()))).map_err(|_| "nobody waits any more".into()));
+            let _ = sender.send(done.map(|()| None));
+        })
+        .map_err(|e| Error::Windows { call: "CreateThread", code: e.raw_os_error().unwrap_or(0) as u32 })?;
+    loop {
+        match pieces.recv_timeout(end.saturating_duration_since(Instant::now())) {
+            Ok(Ok(Some(piece))) => body(&piece).map_err(Error::Body)?,
+            Ok(done) => return done.map(|_| ()),
+            Err(_) => return Err(Error::Timeout),
+        }
+    }
+}
 
 #[cfg(target_os = "windows")]
 mod win {
     use super::{Error, timeouts};
     use std::ffi::c_void;
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
     use windows::Win32::Foundation::GetLastError;
     use windows::Win32::Networking::WinHttp::{
         ERROR_WINHTTP_TIMEOUT, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_QUERY_CONTENT_LENGTH,
@@ -114,13 +147,10 @@ mod win {
         }
     }
 
-    /// Hands the body of `https://<host><path>` to `body` piece by piece, all of it within `limit`.
-    /// Follows redirections, to HTTPS alone (WinHTTP's own rule).
-    pub fn get(host: &str, path: &str, limit: Duration, mut body: impl FnMut(&[u8]) -> Result<(), String>) -> Result<(), Error> {
-        let end = Instant::now() + limit;
+    pub fn get(host: &str, path: &str, end: Instant, body: &mut dyn FnMut(&[u8]) -> Result<(), String>) -> Result<(), Error> {
         let api = Api::load()?;
         let ok = |done: BOOL, call: &'static str| if done.as_bool() { Ok(()) } else { Err(failed(call)) };
-        // Every call that waits gets what is left of the limit, so none of them outlives it.
+        // Every call that waits gets what is left of the limit; the proxy search alone outlives it.
         let bound = |handle: &Handle| {
             let left = end.saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -200,6 +230,28 @@ mod tests {
         assert_eq!(timeouts(Duration::from_millis(900)), [900; 4]);
         assert_eq!(timeouts(Duration::from_micros(3)), [1; 4]);
         assert_eq!(timeouts(Duration::MAX)[3], i32::MAX);
+    }
+
+    #[test]
+    fn a_download_that_never_answers_is_left_behind_at_the_limit() {
+        let began = Instant::now();
+        let stuck = within(Duration::from_millis(50), |_, _| { std::thread::sleep(Duration::from_secs(20)); Ok(()) }, |_| Ok(()));
+        assert_eq!(stuck, Err(Error::Timeout));
+        assert!(began.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn the_body_comes_whole_and_the_end_is_the_one_of_the_download() {
+        let limit = Duration::from_secs(20);
+        let two = |end: Result<(), Error>| move |_: Instant, piece: &mut dyn FnMut(&[u8]) -> Result<(), String>| {
+            piece(b"ab").and_then(|()| piece(b"c")).map_err(Error::Body)?;
+            end
+        };
+        let mut got = Vec::new();
+        assert_eq!(within(limit, two(Ok(())), |b| { got.extend_from_slice(b); Ok(()) }), Ok(()));
+        assert_eq!(got, b"abc");
+        assert_eq!(within(limit, two(Err(Error::Status(404))), |_| Ok(())), Err(Error::Status(404)));
+        assert_eq!(within(limit, two(Ok(())), |_| Err("full".into())), Err(Error::Body("full".into())));
     }
 
     /// `cargo test -p fetch -- --ignored`, on a machine with a network.

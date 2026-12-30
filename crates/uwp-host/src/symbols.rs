@@ -451,17 +451,12 @@ fn download_pdb(name: &str, key: &str, age: u32, destination: &Path, limit: Dura
 }
 
 fn failure_of(error: &fetch::Error) -> Failure {
-    // WinHTTP's codes for a name that does not resolve, a server out of reach and a lost connection.
-    const NAME_NOT_RESOLVED: u32 = 12007;
-    const CANNOT_CONNECT: u32 = 12029;
-    const CONNECTION_ERROR: u32 = 12030;
     match error {
         fetch::Error::Status(status) => Failure::Status(*status),
         fetch::Error::Timeout => Failure::Timeout,
-        fetch::Error::Windows { code: NAME_NOT_RESOLVED, .. } => Failure::HostNotFound,
-        fetch::Error::Windows { code: CANNOT_CONNECT | CONNECTION_ERROR, .. } => Failure::ConnectionFailed,
+        fetch::Error::Windows { code, .. } => Failure::Io { kind: io::ErrorKind::Other, os: Some(*code as i32) },
         fetch::Error::Truncated { .. } => Failure::Io { kind: io::ErrorKind::UnexpectedEof, os: None },
-        fetch::Error::Windows { .. } | fetch::Error::Body(_) => Failure::Other,
+        fetch::Error::Body(_) => Failure::Other,
     }
 }
 

@@ -89,7 +89,8 @@ impl OwnHost {
         std::thread::Builder::new()
             .name("uwp-host".into())
             .spawn(move || {
-                let code = uwp_host::run_shell_host(registered_tx, ready_tx);
+                // A panic also has to wake the main loop, which sleeps until told of the end.
+                let code = std::panic::catch_unwind(|| uwp_host::run_shell_host(registered_tx, ready_tx));
                 log::line(&format!("uwp host ended: {code:?}"));
                 let _ = done_tx.send(());
                 events::wake_main();
@@ -98,7 +99,7 @@ impl OwnHost {
         Ok(Self { registered, ready, done })
     }
 
-    /// The host thread ended, or panicked (its sender dropped).
+    /// The host thread ended.
     fn ended_within(&self, limit: Duration) -> bool {
         !matches!(self.done.recv_timeout(limit), Err(mpsc::RecvTimeoutError::Timeout))
     }
@@ -324,7 +325,7 @@ fn shell(args: &Args) -> i32 {
             .ok()
     });
     crate::welcome::spawn();
-    compact_heaps();
+    compact_heap();
     loop {
         if let Some(code) = exits.requested(0) {
             return code;
@@ -338,7 +339,7 @@ fn shell(args: &Args) -> i32 {
                         if let Err(code) = start_immersive_parts(&exits) {
                             return code;
                         }
-                        compact_heaps();
+                        compact_heap();
                     }
                     Ok(uwp_host::HostStatus::Failed { error, .. }) => {
                         log::line(&format!("uwp host failed: {error}"));
@@ -368,19 +369,15 @@ fn shell(args: &Args) -> i32 {
     }
 }
 
-/// Releases temporary graphics staging buffers and compacts process heaps once startup peaks end.
-fn compact_heaps() {
-    use windows::Win32::Foundation::HANDLE;
-    use windows::Win32::System::Memory::{GetProcessHeaps, HEAP_FLAGS, HeapCompact};
+/// Releases temporary graphics staging buffers and compacts the process heap once startup peaks
+/// end. The other heaps belong to DLLs, which may destroy them or use them under their own lock.
+fn compact_heap() {
+    use windows::Win32::System::Memory::{GetProcessHeap, HEAP_FLAGS, HeapCompact};
     render::Device::trim_shared();
-    // SAFETY: GetProcessHeaps queries live heap handles in this process; HeapCompact is safe on each.
+    // SAFETY: the process heap is serialized and lives as long as the process.
     unsafe {
-        let mut heaps = [HANDLE::default(); 64];
-        let count = GetProcessHeaps(&mut heaps) as usize;
-        for &heap in &heaps[..count.min(heaps.len())] {
-            if !heap.is_invalid() {
-                let _ = HeapCompact(heap, HEAP_FLAGS(0));
-            }
+        if let Ok(heap) = GetProcessHeap() {
+            let _ = HeapCompact(heap, HEAP_FLAGS(0));
         }
     }
 }

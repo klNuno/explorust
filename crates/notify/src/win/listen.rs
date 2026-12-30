@@ -9,7 +9,7 @@ use crate::seen::Seen;
 use windows::Foundation::TypedEventHandler;
 use windows::UI::Notifications::Management::{UserNotificationListener, UserNotificationListenerAccessStatus};
 use windows::UI::Notifications::{KnownNotificationBindings, NotificationKinds, UserNotification, UserNotificationChangedKind};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WAIT_OBJECT_0, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM};
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::Win32::System::Threading::{
     CreateEventW, INFINITE, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
@@ -166,12 +166,13 @@ fn watch(listener: &UserNotificationListener, target: HWND) {
     }
     loop {
         if let Some(h) = helper {
-            // Wait directly on the change event and the helper process handle: zero idle wakeups
-            // and immediate detection if the helper exits.
+            // Wait directly on the change event and the helper process handle, which tells at once
+            // if the helper exits. A subscription can die in a helper that lives on: look anyway,
+            // once in a while.
             let handles = [wake_event, h];
             // SAFETY: both handles are valid and owned by this thread.
-            let r = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
-            if r != WAIT_OBJECT_0 {
+            let r = unsafe { WaitForMultipleObjects(&handles, false, HELPER_LOOK_MS) };
+            if r != WAIT_OBJECT_0 && r != WAIT_TIMEOUT {
                 log::line(&format!("listener: {} exited, polling every {POLL_MS} ms", helper::EXE));
                 // SAFETY: closes the helper handle opened in `helper::start`.
                 unsafe { let _ = CloseHandle(h); }
@@ -218,6 +219,8 @@ fn watch(listener: &UserNotificationListener, target: HWND) {
 
 const POLL_MS: u64 = 1000;
 const HELPER_WAIT_MS: u64 = 15_000;
+/// A diff costs about 7 ms of CPU.
+const HELPER_LOOK_MS: u32 = 60_000;
 
 /// Starts `explorust-notify.exe` and waits up to 15 s for its answer (its push channel sink alone
 /// may take 10 s); its handle when it subscribed.

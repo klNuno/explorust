@@ -336,6 +336,7 @@ fn rehearsal() -> bool {
         });
         (asked, GetTickCount64())
     };
+    let asked = asked && !combination_free();
     let held = ESCAPE_HELD.load(Relaxed);
     let leave = left_to_guard(asked, ESCAPE_LEFT.load(Relaxed), held, now);
     if leave && held == 0 {
@@ -344,6 +345,21 @@ fn rehearsal() -> bool {
     }
     ESCAPE_HELD.store(if leave { now } else { 0 }, Relaxed);
     leave
+}
+
+/// Whether nobody has Ctrl+Alt+Shift+F12 as a hotkey: the thread of the guard that would tell a
+/// rehearsal is then gone.
+fn combination_free() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{MOD_ALT, MOD_CONTROL, MOD_SHIFT, RegisterHotKey, UnregisterHotKey};
+    const ID: i32 = 1;
+    // SAFETY: a hotkey of this thread, given back at once.
+    unsafe {
+        let free = RegisterHotKey(None, ID, MOD_CONTROL | MOD_ALT | MOD_SHIFT, VK_F12).is_ok();
+        if free {
+            let _ = UnregisterHotKey(None, ID);
+        }
+        free
+    }
 }
 
 /// Sets the guard's fallback event (the guard then ends explorust and starts explorer). False when

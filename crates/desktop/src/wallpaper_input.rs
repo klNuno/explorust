@@ -2,10 +2,11 @@
 
 use super::folder_view;
 use crate::click_activation::ClickActivation;
+use crate::screen;
 use std::cell::{Cell, OnceCell};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::Arc;
-use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, WAIT_OBJECT_0, WPARAM};
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WAIT_OBJECT_0, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::System::Threading::{CreateEventW, INFINITE, SetEvent};
@@ -17,6 +18,9 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub const MSG_RIGHT: u32 = WM_APP + 0x25;
+
+/// A window that enters or leaves fullscreen, and a pointer let go, tell nobody.
+const LOOK_MS: u32 = 2_000;
 
 #[derive(Clone, Copy)]
 struct Target {
@@ -117,7 +121,7 @@ fn observe(observer: Observer, stop: HANDLE) -> windows_core::Result<()> {
             let Some(observer) = slot.get() else {
                 return Ok(());
             };
-            sync_mouse_hook(observer, super::fullscreen_in_front())
+            sync_mouse_hook(observer)
         });
         if let Err(e) = initial {
             if !fg_hook.is_invalid() {
@@ -125,6 +129,7 @@ fn observe(observer: Observer, stop: HANDLE) -> windows_core::Result<()> {
             }
             return Err(e);
         }
+        SetTimer(None, 0, LOOK_MS, Some(look));
         #[cfg(test)]
         tests::mark_observing(true);
         let handles = [stop];
@@ -155,8 +160,8 @@ fn observe(observer: Observer, stop: HANDLE) -> windows_core::Result<()> {
     }
 }
 
-fn sync_mouse_hook(observer: &Observer, fullscreen: bool) -> windows_core::Result<()> {
-    if fullscreen {
+fn sync_mouse_hook(observer: &Observer) -> windows_core::Result<()> {
+    if pointer_kept_in_front(observer.target.progman) {
         observer.down_on_wallpaper.set(None);
         if let Some(hook) = observer.hook.take() {
             // SAFETY: hook was installed on this thread.
@@ -182,27 +187,40 @@ fn sync_mouse_hook(observer: &Observer, fullscreen: bool) -> windows_core::Resul
 unsafe extern "system" fn foreground_changed(
     _: HWINEVENTHOOK,
     _: u32,
-    hwnd: HWND,
+    _: HWND,
     _: i32,
     _: i32,
     _: u32,
     _: u32,
 ) {
+    look_again();
+}
+
+unsafe extern "system" fn look(_: HWND, _: u32, _: usize, _: u32) {
+    look_again();
+}
+
+fn look_again() {
     OBSERVER.with(|slot| {
-        let Some(observer) = slot.get() else {
-            return;
-        };
-        let t = observer.target;
-        // SAFETY: read-only ancestor/child queries on the foreground window handle.
-        let desktop_fg = !hwnd.is_invalid()
-            && (hwnd == t.progman
-                || hwnd == t.view
-                || hwnd == t.worker
-                || unsafe { GetAncestor(hwnd, GA_ROOT) } == t.progman
-                || unsafe { IsChild(t.worker, hwnd) }.as_bool());
-        let paused = !desktop_fg && super::fullscreen_in_front();
-        let _ = sync_mouse_hook(observer, paused);
+        if let Some(observer) = slot.get() {
+            let _ = sync_mouse_hook(observer);
+        }
     });
+}
+
+/// True while no click can reach the wallpaper: the window in front covers every monitor, or a
+/// game keeps the pointer inside its own. Asks Windows alone, never that window, because the
+/// mouse of the whole session waits for this thread.
+fn pointer_kept_in_front(progman: HWND) -> bool {
+    let (mut front, mut reach) = (RECT::default(), RECT::default());
+    // SAFETY: plain queries into locals; a window that is gone fails them.
+    unsafe {
+        let window = GetForegroundWindow();
+        GetAncestor(window, GA_ROOT) != progman
+            && GetWindowRect(window, &mut front).is_ok()
+            && GetClipCursor(&mut reach).is_ok()
+            && screen::rect(&front).contains(&screen::rect(&reach))
+    }
 }
 
 unsafe extern "system" fn mouse(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
