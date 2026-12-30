@@ -689,6 +689,12 @@ fn on_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
             });
         }
         // The size and the scale are set when it opens; a change under an open panel closes it.
+        WM_SETTINGCHANGE if render::lang::is_change(lparam) => {
+            with(|p| {
+                p.strings = strings::for_langid(render::lang::ui_language());
+                p.dirty = true;
+            });
+        }
         WM_DPICHANGED if !MOVING.get() => hide(true, "scale changed"),
         WM_DPICHANGED => {}
         WM_CLOSE => hide(true, "closed"),

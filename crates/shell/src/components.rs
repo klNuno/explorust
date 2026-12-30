@@ -185,6 +185,19 @@ pub fn ready(owner: bus::Owner) -> bool {
     }.0 != 0)
 }
 
+/// The part marked its window as drawn (`bus::PAINTED_PROP`).
+pub fn painted(owner: bus::Owner) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::GetPropW;
+    let class = match owner {
+        bus::Owner::Taskbar => "Shell_TrayWnd",
+        bus::Owner::Desktop => "Progman",
+        _ => return ready(owner),
+    };
+    let window = find_window_for_pid(None, &windows::core::HSTRING::from(class), std::process::id());
+    // SAFETY: a read of a window that may be gone.
+    window.is_some_and(|window| !unsafe { GetPropW(window, &windows::core::HSTRING::from(bus::PAINTED_PROP)) }.is_invalid())
+}
+
 /// On screen, or drawn while out of sight on purpose (an auto-hidden taskbar at start, visible
 /// but cloaked). Only the taskbar marks its drawing, so only its unreadable cloak waits for it.
 fn shown_or_painted(window: windows::Win32::Foundation::HWND, taskbar: bool) -> bool {

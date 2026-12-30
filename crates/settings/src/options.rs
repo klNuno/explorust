@@ -11,6 +11,8 @@ pub enum Store {
     Developer(&'static str),
     /// `...\Explorer\StuckRects3` `Settings`, byte 8 bit 0 (auto-hide).
     AutoHide,
+    /// explorust's own language ([`render::lang`]), a text: 1 is "en", 2 is "fr", none is automatic.
+    Language,
 }
 
 pub const ADVANCED: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced";
@@ -24,6 +26,7 @@ impl Store {
             Store::Advanced(name) => (ADVANCED, name),
             Store::Developer(name) => (DEVELOPER, name),
             Store::AutoHide => (STUCK_RECTS, "Settings"),
+            Store::Language => (render::lang::PATH, render::lang::VALUE),
         }
     }
 }
@@ -66,6 +69,10 @@ pub const RECENT: u8 = 5;
 pub const END_TASK: u8 = 6;
 pub const DISPLAYS: u8 = 7;
 pub const EACH_APP: u8 = 8;
+/// The one row of the page of explorust itself.
+pub const LANGUAGE: u8 = 9;
+/// How many rows have a stored value.
+pub const ROWS: u8 = 10;
 
 pub const TASKBAR: [Item; 9] = [
     choices("Icons", "Icônes", Store::Advanced("TaskbarAl"), &[(0, "Left", "À gauche"), (1, "Center", "Au centre")], 1),
@@ -89,6 +96,29 @@ pub const TASKBAR: [Item; 9] = [
     ),
 ];
 
+/// A language keeps its own name in the other one.
+const LANGUAGE_ROW: Item =
+    choices("Language", "Langue", Store::Language, &[(0, "Automatic", "Automatique"), (1, "English", "English"), (2, "Français", "Français")], 0);
+
+/// The row `id`, None past the last one.
+pub fn item(id: u8) -> Option<Item> {
+    if id == LANGUAGE { Some(LANGUAGE_ROW) } else { TASKBAR.get(id as usize).copied() }
+}
+
+/// What the registry stores for a choice of [`Store::Language`], None for automatic.
+pub fn language_name(value: u32) -> Option<&'static str> {
+    match value {
+        1 => Some("en"),
+        2 => Some("fr"),
+        _ => None,
+    }
+}
+
+/// The choice a stored text stands for.
+pub fn language_value(name: &str) -> Option<u32> {
+    (1..=2).find(|&value| language_name(value).is_some_and(|n| n.eq_ignore_ascii_case(name)))
+}
+
 /// Whether a row is shown: the choice of a bar for each app only means something once every
 /// display has one.
 pub fn shown(id: u8, values: &[Option<u32>]) -> bool {
@@ -97,15 +127,14 @@ pub fn shown(id: u8, values: &[Option<u32>]) -> bool {
 
 /// Whether the switch of row `id` is on, `values` holding the stored DWORDs of the rows.
 pub fn on(id: u8, values: &[Option<u32>]) -> bool {
-    is_on(values.get(id as usize).copied().flatten(), TASKBAR[id as usize].default)
+    item(id).is_some_and(|item| is_on(values.get(id as usize).copied().flatten(), item.default))
 }
 
 /// The choice picked in row `id` (0 for a switch).
 pub fn picked(id: u8, values: &[Option<u32>]) -> usize {
-    let item = TASKBAR[id as usize];
-    match item.kind {
-        Kind::Choices(list) => choice_index(list, values.get(id as usize).copied().flatten(), item.default),
-        Kind::Toggle => 0,
+    match item(id) {
+        Some(Item { kind: Kind::Choices(list), default, .. }) => choice_index(list, values.get(id as usize).copied().flatten(), default),
+        _ => 0,
     }
 }
 
@@ -219,6 +248,24 @@ mod tests {
         ] {
             assert_eq!(TASKBAR[id as usize].store.location().1, name);
         }
+    }
+
+    #[test]
+    fn the_language_row_stores_what_every_program_reads() {
+        let row = item(LANGUAGE).unwrap();
+        assert_eq!(row.store.location(), (r"Software\explorust", "Language"));
+        assert_eq!(picked(LANGUAGE, &[None; ROWS as usize]), 0, "automatic until one is picked");
+        let Kind::Choices(list) = row.kind else { panic!() };
+        assert_eq!(list.iter().map(|c| (c.1, c.2)).collect::<Vec<_>>(), [("Automatic", "Automatique"), ("English", "English"), ("Français", "Français")]);
+        let (english, french) = (0x0409, 0x040C);
+        for (value, over_english, over_french) in [(0, false, true), (1, false, false), (2, true, true)] {
+            let name = language_name(value);
+            assert_eq!(render::lang::french_for(name, english), over_english);
+            assert_eq!(render::lang::french_for(name, french), over_french);
+            assert_eq!(name.and_then(language_value).unwrap_or(0), value);
+        }
+        assert_eq!(language_value("de"), None);
+        assert!(item(ROWS).is_none() && (0..ROWS).all(|id| item(id).is_some()));
     }
 
     #[test]

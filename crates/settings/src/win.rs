@@ -4,7 +4,7 @@ use render::kit;
 use render::style::{self, Document, Material, Part, Style};
 use settings::glass::{self, Under};
 use settings::layout::{MIN_H, MIN_W, START_H, START_W};
-use settings::options::TASKBAR;
+use settings::options::{self, Store};
 use settings::update::Update;
 use settings::view::{self, Action, Chrome, Ground, Hit, Model, Page, Rehearsal, Scene, Step, tr};
 use std::cell::RefCell;
@@ -36,7 +36,7 @@ mod update;
 mod welcome;
 use input::window_proc;
 
-const CLASS: PCWSTR = w!("explorust.Settings");
+const CLASS: PCWSTR = bus::yielded::SETTINGS;
 const TIMER_SAVE: usize = 1;
 /// The thread of [`pictures`] read something.
 pub const WM_PICTURES: u32 = WM_APP + 1;
@@ -144,13 +144,16 @@ fn french() -> bool {
     render::lang::ui_language() & 0x3ff == 0x0c
 }
 
+fn title(fr: bool) -> HSTRING {
+    HSTRING::from(tr(fr, "explorust settings", "Paramètres d’explorust"))
+}
+
 pub fn report_error(detail: &str) {
-    let title = tr(french(), "explorust settings", "Paramètres d’explorust");
     unsafe {
         MessageBoxW(
             None,
             &HSTRING::from(detail),
-            &HSTRING::from(title),
+            &title(french()),
             MB_ICONERROR | MB_OK,
         )
     };
@@ -203,7 +206,6 @@ pub fn run() -> Result<()> {
             LR_SHARED,
         )
         .unwrap_or_default();
-        let title = HSTRING::from(tr(fr, "explorust settings", "Paramètres d’explorust"));
         let wc = WNDCLASSW {
             lpfnWndProc: Some(window_proc),
             hInstance: instance.into(),
@@ -216,7 +218,7 @@ pub fn run() -> Result<()> {
         let hwnd = CreateWindowExW(
             WS_EX_NOREDIRECTIONBITMAP,
             CLASS,
-            &title,
+            &title(fr),
             // With WS_SYSMENU, Windows draws its own buttons under ours.
             WS_OVERLAPPEDWINDOW & !WS_SYSMENU,
             CW_USEDEFAULT,
@@ -282,6 +284,7 @@ pub fn run() -> Result<()> {
             light: registry::light_theme(),
             undo: None,
             values: read_values(),
+            yielded: bus::yielded::left(),
             scroll: 0.0,
             fr,
             error: doc.is_err(),
@@ -337,7 +340,7 @@ pub fn run() -> Result<()> {
 }
 
 fn read_values() -> Vec<Option<u32>> {
-    TASKBAR.iter().map(|item| registry::read(item.store)).collect()
+    (0..options::ROWS).map(|id| registry::read(options::item(id)?.store)).collect()
 }
 
 fn client_size(hwnd: HWND) -> SIZE {
@@ -494,25 +497,36 @@ impl Window {
         self.redraw();
     }
 
-    /// Windows' values changed (here or elsewhere): show them again.
+    /// The values, the language or what Smooth has changed (here or elsewhere): show them again.
     fn reload_values(&mut self) {
-        let (values, clock) = (read_values(), shelldata::clock::now());
-        if values != self.model.values || clock != self.model.clock {
+        let (values, clock, fr) = (read_values(), shelldata::clock::now(), french());
+        let yielded = bus::yielded::left();
+        if values != self.model.values || clock != self.model.clock || fr != self.model.fr || yielded != self.model.yielded {
+            self.model.yielded = yielded;
             self.model.values = values;
             self.model.clock = clock;
+            self.speak(fr);
             self.redraw();
         }
     }
 
-    /// Stores one option of the taskbar like Windows' Settings, then tells the shell.
+    fn speak(&mut self, fr: bool) {
+        if std::mem::replace(&mut self.model.fr, fr) != fr {
+            // SAFETY: names the window this thread owns.
+            let _ = unsafe { SetWindowTextW(self.hwnd, &title(fr)) };
+        }
+    }
+
+    /// Stores one option like Windows' Settings, then tells the shell.
     fn set_option(&mut self, id: u8, value: u32) {
-        let Some(item) = TASKBAR.get(id as usize) else { return };
+        let Some(item) = options::item(id) else { return };
         let result = registry::write(item.store, value);
         self.model.error = result.is_err();
         if result.is_ok() {
-            registry::broadcast();
+            registry::broadcast(if item.store == Store::Language { render::lang::AREA } else { "TraySettings" });
         }
         self.model.values = read_values();
+        self.speak(french());
         self.redraw();
     }
 

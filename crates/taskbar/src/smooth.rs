@@ -119,6 +119,24 @@ impl Config {
     }
 }
 
+/// What the taskbar publishes for a Smooth that runs (`bus::yielded`). `in_place`: its bar has the
+/// taskbar's place. Without the place it means to have it is only being tried out, or not up yet,
+/// and answers no key.
+pub fn left_to(config: &Config, in_place: bool, game: bool) -> u32 {
+    let keys = if in_place || !config.replace_taskbar { config.keys(game) } else { 0 };
+    keys | if in_place { yielded::BAR_ASIDE } else { 0 }
+}
+
+/// Whether the bar still leaves its place to a Smooth that starts with the session. `was_seen`: it
+/// ran at the last look. `now`: it runs, and whether its bar has the place.
+pub fn still_expected(expected: bool, was_seen: bool, now: Option<bool>, config: &Config) -> bool {
+    expected
+        && match now {
+            None => !was_seen,
+            Some(in_place) => !in_place && config.replace_taskbar,
+        }
+}
+
 /// Whether Smooth takes a fullscreen window of the program at `exe` for a game: Steam's folder, or
 /// `listed`, the ones Windows has seen. The games added by hand in its settings are not read.
 pub fn is_game(exe: &str, mut listed: impl Iterator<Item = String>) -> bool {
@@ -180,6 +198,30 @@ mod tests {
         assert!(!is_game("", listed()));
         assert!(is_game(r"c:\games\quake\QUAKE.EXE", listed()));
         assert!(is_game(r"D:\Steam\SteamApps\common\Game\game.exe", listed()));
+    }
+
+    #[test]
+    fn the_bar_is_aside_even_with_every_key_kept() {
+        let c = Config::default();
+        let kept = Config { win_key: false, clipboard: false, alt_tab: false, ..c };
+        assert_eq!(left_to(&kept, true, false), yielded::BAR_ASIDE);
+        assert_eq!(left_to(&c, true, false), ALL | yielded::BAR_ASIDE);
+        assert_eq!(left_to(&c, true, true), c.keys(true) | yielded::BAR_ASIDE, "a game does not bring the bar back");
+        assert_eq!(left_to(&c, false, false), 0, "without the place it means to have, it is not up yet");
+        assert_eq!(left_to(&Config { replace_taskbar: false, ..c }, false, false), ALL, "beside the bar it has its keys alone");
+        assert_eq!(ALL & yielded::BAR_ASIDE, 0);
+    }
+
+    #[test]
+    fn the_place_is_kept_until_smooth_has_it_or_goes() {
+        let c = Config::default();
+        assert!(still_expected(true, false, None, &c), "not started yet");
+        assert!(still_expected(true, false, Some(false), &c), "started, its bar is not up yet");
+        assert!(still_expected(true, true, Some(false), &c));
+        assert!(!still_expected(true, true, Some(true), &c), "it has the place: nothing to wait for");
+        assert!(!still_expected(true, true, None, &c), "it ended before its bar was up");
+        assert!(!still_expected(true, false, Some(false), &Config { replace_taskbar: false, ..c }), "it runs beside the bar");
+        assert!(!still_expected(false, false, None, &c));
     }
 
     #[test]

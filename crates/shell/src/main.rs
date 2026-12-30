@@ -85,6 +85,8 @@ mod switch_events;
 mod wallpaper;
 #[cfg(target_os = "windows")]
 mod welcome;
+#[cfg(target_os = "windows")]
+mod welcome_screen;
 
 #[cfg(target_os = "windows")]
 fn main() {

@@ -90,8 +90,8 @@ fn with<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
     APP.with(|a| a.try_borrow_mut().ok().and_then(|mut a| a.as_mut().map(f)))
 }
 
-fn french() -> bool {
-    unsafe { windows::Win32::Globalization::GetUserDefaultUILanguage() & 0x3ff == 0x0c }
+fn title(fr: bool) -> HSTRING {
+    HSTRING::from(if fr { "Gestionnaire des tâches" } else { "Task Manager" })
 }
 
 impl App {
@@ -158,12 +158,12 @@ fn window(dev: std::sync::mpsc::Receiver<windows_core::Result<render::Device>>) 
         let mut wa = RECT::default();
         let _ = SystemParametersInfoW(SPI_GETWORKAREA, 0, Some(&mut wa as *mut _ as _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
         let (ww, wh) = (980.min(wa.right - wa.left), 680.min(wa.bottom - wa.top));
-        let fr = french();
+        let fr = render::lang::french();
         // No GDI surface: DirectComposition draws the client area, Mica shows where it is clear.
         let Ok(hwnd) = CreateWindowExW(
             WS_EX_NOREDIRECTIONBITMAP,
             CLASS,
-            &HSTRING::from(if fr { "Gestionnaire des tâches" } else { "Task Manager" }),
+            &title(fr),
             WS_OVERLAPPEDWINDOW,
             wa.left + (wa.right - wa.left - ww) / 2,
             wa.top + (wa.bottom - wa.top - wh) / 2,
@@ -534,6 +534,12 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             WM_SETTINGCHANGE => {
                 with(|a| {
+                    let fr = render::lang::french();
+                    if fr != a.fr {
+                        a.fr = fr;
+                        let _ = SetWindowTextW(hwnd, &title(fr));
+                        a.paint();
+                    }
                     let l = theme::light();
                     if l != a.light {
                         a.light = l;

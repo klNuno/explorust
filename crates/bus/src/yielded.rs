@@ -1,6 +1,6 @@
-//! The keys explorust leaves to another shell program that runs over it (Smooth). The taskbar, which
-//! watches that program, publishes them on its command window; the keyboard hook, maybe in another
-//! process, reads them there.
+//! What explorust leaves to another shell program that runs over it (Smooth): keys, and the place of
+//! the taskbar. The taskbar, which watches that program, publishes it on its command window; the
+//! keyboard hook, maybe in another process, and Settings read it there.
 
 /// The Windows key alone.
 pub const WIN_TAP: u32 = 1;
@@ -12,28 +12,47 @@ pub const NOTIFICATIONS: u32 = 4;
 pub const CLIPBOARD: u32 = 8;
 /// Alt+Tab, with or without Ctrl.
 pub const ALT_TAB: u32 = 16;
+/// No key: the other program's bar has the taskbar's place, on every display.
+pub const BAR_ASIDE: u32 = 32;
+
+/// To the window of Settings: what is published changed. `WM_APP` + 0x105.
+pub const MSG_CHANGED: u32 = 0x8000 + 0x105;
 
 #[cfg(windows)]
-pub use win::{publish, wants};
+pub use win::{SETTINGS, left, publish, wants};
 
 #[cfg(windows)]
 mod win {
-    use windows::Win32::Foundation::{HANDLE, HWND};
-    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetPropW, RemovePropW, SetPropW};
+    use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetForegroundWindow, GetPropW, PostMessageW, RemovePropW, SetPropW};
     use windows::core::{PCWSTR, w};
 
     const PROP: PCWSTR = w!("explorust.yielded");
 
-    /// Publishes `keys` on the taskbar's command window, which the caller owns.
-    pub fn publish(taskbar: HWND, keys: u32) {
-        // SAFETY: a property of the caller's own window that holds a number.
+    /// The class of the window of Settings.
+    pub const SETTINGS: PCWSTR = w!("explorust.Settings");
+
+    /// Publishes `left` on the taskbar's command window, which the caller owns, and tells an open
+    /// Settings.
+    pub fn publish(taskbar: HWND, left: u32) {
+        // SAFETY: a property of the caller's own window that holds a number, then a message
+        // without pointers to a window that may be gone.
         unsafe {
-            if keys == 0 {
+            if left == 0 {
                 let _ = RemovePropW(taskbar, PROP);
             } else {
-                let _ = SetPropW(taskbar, PROP, Some(HANDLE(keys as usize as _)));
+                let _ = SetPropW(taskbar, PROP, Some(HANDLE(left as usize as _)));
+            }
+            if let Ok(settings) = FindWindowW(SETTINGS, None) {
+                let _ = PostMessageW(Some(settings), super::MSG_CHANGED, WPARAM(0), LPARAM(0));
             }
         }
+    }
+
+    /// What the taskbar published, 0 without one.
+    pub fn left() -> u32 {
+        // SAFETY: reads a number.
+        crate::target(crate::Owner::Taskbar).map_or(0, |taskbar| unsafe { GetPropW(taskbar, PROP) }.0 as usize as u32)
     }
 
     /// Whether another program answers one of `keys`. Not over an elevated window: Windows keeps

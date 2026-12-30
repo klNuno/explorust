@@ -33,10 +33,11 @@ pub fn create_window(class: PCWSTR) -> Result<HWND> {
     // SAFETY: a popup owned by this thread, shown later without activation.
     unsafe {
         let inst = GetModuleHandleW(None)?;
+        let title = if render::lang::french() { w!("Nouvelle notification") } else { w!("New notification") };
         CreateWindowExW(
             WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
             class,
-            w!("New notification"),
+            title,
             WS_POPUP,
             0,
             0,

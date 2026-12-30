@@ -58,7 +58,6 @@ pub mod winx;
 #[cfg(target_os = "windows")]
 mod win;
 
-/// Runs the taskbar until shutdown.
 /// Power items of the Win+X menu only log the call they would make (the dev exe's default).
 pub fn set_dry_power(dry: bool) {
     #[cfg(target_os = "windows")]
@@ -67,6 +66,20 @@ pub fn set_dry_power(dry: bool) {
     let _ = dry;
 }
 
+/// Windows starts Smooth with this session: told before `run`, the bar leaves its place empty for
+/// it from the first frame, for a few seconds.
+#[cfg(target_os = "windows")]
+pub fn smooth_starts_with_session() {
+    win::smooth::starts_with_session();
+}
+
+/// The bar still leaves its place to a Smooth whose own bar is not up.
+#[cfg(target_os = "windows")]
+pub fn smooth_is_awaited() -> bool {
+    win::smooth::is_awaited()
+}
+
+/// Runs the taskbar until shutdown.
 pub fn run() {
     #[cfg(target_os = "windows")]
     win::run();

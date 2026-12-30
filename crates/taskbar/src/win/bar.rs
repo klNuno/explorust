@@ -133,6 +133,8 @@ const TIMER_REVEAL: usize = 10;
 const TIMER_THUMB_PEEK: usize = 11;
 /// Looks at the foreground again after a foreground event that read null (auto-hide reveal).
 const TIMER_SURFACE: usize = 12;
+/// The end of the wait for a Smooth that starts with the session (`aside`).
+const TIMER_SMOOTH: usize = 13;
 const THUMB_PEEK_MS: u32 = 400;
 const REVEAL_CHECK_MS: u32 = 50;
 const HSHELL_RUDEAPPACTIVATED: usize = 0x8004;
@@ -442,8 +444,10 @@ fn create(class: &HSTRING) -> windows_core::Result<()> {
         let theme = current_theme();
         style_bar(hwnd);
         TASKBAR_CREATED.set(RegisterWindowMessageW(w!("TaskbarCreated")));
-        let mut smooth = Smooth::default();
-        smooth.refresh(hwnd, WM_APP_SMOOTH);
+        let smooth = Smooth::at_start(hwnd, WM_APP_SMOOTH);
+        if smooth.expected() {
+            SetTimer(Some(hwnd), TIMER_SMOOTH, smooth::EXPECT_MS, None);
+        }
         let settings = aside::settings(&smooth);
         let park = |h_px| S::slide_top(monitor.bottom, h_px, 0.0);
         let (h_px, scene) = place(hwnd, monitor, &theme, settings.aside, |h_px| if settings.autohide { park(h_px) } else { monitor.bottom - h_px })?;
@@ -2461,6 +2465,11 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                         let _ = unsafe { KillTimer(Some(hwnd), TIMER_ANIM) };
                     }
                     b.paint();
+                }
+                TIMER_SMOOTH => {
+                    // SAFETY: a timer of our own window.
+                    let _ = unsafe { KillTimer(Some(hwnd), TIMER_SMOOTH) };
+                    b.smooth_late();
                 }
                 TIMER_SURFACE => {
                     // SAFETY: our own timer.
