@@ -179,9 +179,7 @@ impl ICommDlgBrowser_Impl for Site_Impl {
 
     fn OnStateChange(&self, _: Ref<IShellView>, change: u32) -> Result<()> {
         if change == CDBOSC_SELCHANGE {
-            unsafe {
-                let _ = PostMessageW(Some(self.hwnd), MSG_SELECTION, WPARAM(self.id), LPARAM(0));
-            }
+            frame::selection_changed(self.hwnd, self.id);
         }
         Ok(())
     }

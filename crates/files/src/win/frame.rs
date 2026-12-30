@@ -135,6 +135,8 @@ pub struct Frame {
     extras: Vec<Extra>,
     extras_for: Option<extras::Made>,
     extra_spans: Vec<L::HitSpan>,
+    extra_spans_width: Option<u32>,
+    details_for: Option<(usize, usize, Option<Pidl>, i32, render::style::roles::Roles, (i32, i32, u32))>,
     selection_changes: usize,
     search_worker: Option<search::Worker>,
     operations: Option<operations::Worker>,
@@ -177,6 +179,10 @@ struct FrameSlot {
     search_wake: Cell<bool>,
     crumb_wake: Cell<bool>,
     operation_wake: Cell<Option<usize>>,
+    /// Coalesced selection-change wake: stores the browser id while a MSG_SELECTION is queued.
+    selection_wake: Cell<Option<usize>>,
+    /// A selection-change message that arrived while the frame was borrowed.
+    selection_deferred: Cell<Option<usize>>,
     /// A style change that arrived while the frame was borrowed (a nested menu or COM loop).
     restyle: Restyle,
     /// A new tab's wake that arrived while the frame was borrowed.
@@ -200,6 +206,9 @@ impl FrameSlot {
         }
         if let Some(worker) = self.operation_wake.take() {
             unsafe { let _ = PostMessageW(Some(hwnd), operations::MSG_OPERATION, WPARAM(worker), LPARAM(0)); }
+        }
+        if let Some(browser_id) = self.selection_deferred.take() {
+            unsafe { let _ = PostMessageW(Some(hwnd), tab::MSG_SELECTION, WPARAM(browser_id), LPARAM(0)); }
         }
         if self.new_tab_wake.replace(false) {
             unsafe { let _ = PostMessageW(Some(hwnd), MSG_NEW_TAB, WPARAM(0), LPARAM(0)); }
@@ -411,6 +420,8 @@ pub fn create(place: &Pidl, x: i32, y: i32, reload_folder: Arc<Mutex<Option<Stri
             extras: Vec::new(),
             extras_for: None,
             extra_spans: Vec::new(),
+            extra_spans_width: None,
+            details_for: None,
             selection_changes: 0,
             search_worker: None,
             operations: None,
@@ -440,6 +451,8 @@ pub fn create(place: &Pidl, x: i32, y: i32, reload_folder: Arc<Mutex<Option<Stri
             frame: RefCell::new(frame), navigation_wake: Cell::new(false), search_wake: Cell::new(false),
             crumb_wake: Cell::new(false),
             operation_wake: Cell::new(None),
+            selection_wake: Cell::new(None),
+            selection_deferred: Cell::new(None),
             restyle: Restyle::default(),
             new_tab_wake: Cell::new(false),
             minimized: Cell::new(false),
@@ -583,6 +596,16 @@ pub fn browse_tab_later(hwnd: HWND, id: usize, place: Pidl) {
 pub fn browser_navigated(hwnd: HWND, id: usize, event: tab::Navigation) {
     if unsafe { PostMessageW(Some(hwnd), tab::MSG_NAVIGATION, WPARAM(0), LPARAM(0)) }.is_ok() {
         NAVIGATION.with(|pending| pending.borrow_mut().push((hwnd, id, event)));
+    }
+}
+
+/// Coalesces rapid selection notifications so a multi-item change repaints the chrome once.
+pub fn selection_changed(hwnd: HWND, browser_id: usize) {
+    let should_post = find(hwnd).is_none_or(|slot| slot.selection_wake.replace(Some(browser_id)).is_none());
+    if should_post {
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), tab::MSG_SELECTION, WPARAM(browser_id), LPARAM(0));
+        }
     }
 }
 
@@ -910,7 +933,11 @@ impl Frame {
         let (applied, plan) = style::settled(self.hwnd, Part::Files);
         let roles = render::style::roles::Roles::of(&plan);
         self.canvas.set_roles(roles);
-        let extra_spans = chrome::extra_spans(&self.canvas, w, self.s, &self.extras);
+        let width_bits = w.to_bits();
+        if self.extra_spans_width != Some(width_bits) {
+            self.extra_spans = chrome::extra_spans(&self.canvas, w, self.s, &self.extras);
+            self.extra_spans_width = Some(width_bits);
+        }
         let view = chrome::View {
             w,
             bottom: L::chrome_bottom(k),
@@ -936,7 +963,7 @@ impl Frame {
             create,
             ready,
             details: self.details.is_some(),
-            extras: &extra_spans,
+            extras: &self.extra_spans,
             window_active: self.window_active,
             maximized: unsafe { IsZoomed(self.hwnd) }.as_bool(),
             s: self.s,
@@ -948,18 +975,28 @@ impl Frame {
             log::line(&format!("draw failed: {e}"));
         }
         let stops = if full_screen { Vec::new() } else { view.stops() };
-        spans.extend_from_slice(&extra_spans);
+        spans.extend_from_slice(&self.extra_spans);
         self.spans = spans;
-        self.extra_spans = extra_spans;
         self.stops = stops;
         if let Some(pane) = self.details.as_mut() {
-            let detail_item = match selected {
-                0 => t.and_then(|tab| tab.item.clone()),
-                1 => t.and_then(Tab::shell_view).as_ref().and_then(shell::single_selection),
-                _ => None,
-            };
-            if let Err(error) = pane.draw(detail_item.as_ref(), selected, roles, self.s) {
-                log::line(&format!("details draw failed: {error}"));
+            let details_key = (
+                t.map_or(0, |tab| tab.browser().id),
+                self.selection_changes,
+                t.and_then(|tab| tab.history.current().cloned()),
+                selected,
+                roles,
+                self.laid_out,
+            );
+            if self.details_for.as_ref() != Some(&details_key) {
+                let detail_item = match selected {
+                    0 => t.and_then(|tab| tab.item.clone()),
+                    1 => t.and_then(Tab::shell_view).as_ref().and_then(shell::single_selection),
+                    _ => None,
+                };
+                match pane.draw(detail_item.as_ref(), selected, roles, self.s) {
+                    Ok(()) => self.details_for = Some(details_key),
+                    Err(error) => log::line(&format!("details draw failed: {error}")),
+                }
             }
         }
     }
@@ -2297,12 +2334,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 LRESULT(0)
             }
             tab::MSG_SELECTION => {
-                with(hwnd, |f| {
-                    if f.tab().is_some_and(|t| t.browser().id == wp.0) {
-                        f.selection_changes += 1;
-                        f.draw();
+                if let Some(slot) = find(hwnd) {
+                    let browser_id = slot.selection_wake.take().unwrap_or(wp.0);
+                    if slot.with(hwnd, |f| {
+                        if f.tab().is_some_and(|t| t.browser().id == browser_id) {
+                            f.selection_changes += 1;
+                            f.draw();
+                        }
+                    }).is_none() {
+                        slot.selection_deferred.set(Some(browser_id));
                     }
-                });
+                }
                 LRESULT(0)
             }
             MSG_COMMAND_MENU => {

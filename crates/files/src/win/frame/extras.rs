@@ -23,6 +23,7 @@ impl Frame {
         let extras = selected.map(|names| contextual::extras(bin, tab.path.as_deref(), &names)).unwrap_or_default();
         self.extras = extras;
         self.extras_for = Some(made);
+        self.extra_spans_width = None;
     }
 
     /// The buttons the window is too narrow for.

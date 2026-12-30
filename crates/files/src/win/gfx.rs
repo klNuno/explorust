@@ -2,7 +2,8 @@
 
 use render::{Color, Device, SwapChain};
 use render::style::roles::Roles;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::*;
@@ -36,6 +37,8 @@ pub struct Shared {
     pub dcomp: IDCompositionDevice,
     pub dwrite: IDWriteFactory,
     pub fonts: Fonts,
+    /// Cached single-glyph layouts keyed by (Format address, size bits, glyph char).
+    glyphs: RefCell<HashMap<(usize, u32, char), IDWriteTextLayout>>,
 }
 
 fn format(dw: &IDWriteFactory, family: &str, size: f32, center: bool) -> Result<Format> {
@@ -76,7 +79,39 @@ impl Shared {
             glyph14: format(&dwrite, ICON_FONT, 14.0, true)?,
             glyph16: format(&dwrite, ICON_FONT, 16.0, true)?,
         };
-        Ok(Rc::new(Shared { device, dcomp, dwrite, fonts }))
+        Ok(Rc::new(Shared { device, dcomp, dwrite, fonts, glyphs: RefCell::new(HashMap::new()) }))
+    }
+}
+
+/// A DirectWrite layout reusable across measurement, hit testing, and drawing within one paint.
+pub struct TextLayout(IDWriteTextLayout);
+
+impl TextLayout {
+    pub fn width(&self) -> f32 {
+        let mut m = DWRITE_TEXT_METRICS::default();
+        let _ = unsafe { self.0.GetMetrics(&mut m) };
+        m.widthIncludingTrailingWhitespace
+    }
+
+    pub fn caret_x(&self, pos: usize) -> f32 {
+        let (mut x, mut y) = (0.0, 0.0);
+        let mut m = DWRITE_HIT_TEST_METRICS::default();
+        let _ = unsafe { self.0.HitTestTextPosition(pos as u32, false, &mut x, &mut y, &mut m) };
+        x
+    }
+
+    pub fn hit(&self, x: f32) -> usize {
+        let mut trailing = windows::core::BOOL(0);
+        let mut inside = windows::core::BOOL(0);
+        let mut metrics = DWRITE_HIT_TEST_METRICS::default();
+        if unsafe { self.0.HitTestPoint(x, 0.0, &mut trailing, &mut inside, &mut metrics) }.is_err() {
+            return 0;
+        }
+        (metrics.textPosition + if trailing.as_bool() { metrics.length } else { 0 }) as usize
+    }
+
+    pub fn set_max_width(&self, width: f32) {
+        let _ = unsafe { self.0.SetMaxWidth(width.max(1.0)) };
     }
 }
 
@@ -84,6 +119,7 @@ impl Shared {
 pub struct Canvas {
     pub sh: Rc<Shared>,
     pub ctx: ID2D1DeviceContext,
+    brush: ID2D1SolidColorBrush,
     swap: SwapChain,
     _target: Option<IDCompositionTarget>,
     visual: IDCompositionVisual,
@@ -95,7 +131,8 @@ pub struct Canvas {
 
 impl Canvas {
     pub fn new(sh: Rc<Shared>, hwnd: HWND, w: u32, h: u32, dpi: f32) -> Result<Canvas> {
-        let mut root = Self::layer(sh, w, h, dpi)?;
+        // Three buffers match Start's surface so rapid typing or hover does not stall on vblank.
+        let mut root = Self::layer(sh, w, h, dpi, 3)?;
         unsafe {
             let dev = &root.sh.device;
             let target = dev.check(root.sh.dcomp.CreateTargetForHwnd(hwnd, true))?;
@@ -107,7 +144,7 @@ impl Canvas {
     }
 
     pub fn add_layer(&self, w: u32, h: u32, dpi: f32) -> Result<Canvas> {
-        let layer = Self::layer(self.sh.clone(), w, h, dpi)?;
+        let layer = Self::layer(self.sh.clone(), w, h, dpi, 2)?;
         self.sh.device.check(unsafe { self.visual.AddVisual(&layer.visual, true, None::<&IDCompositionVisual>) })?;
         Ok(layer)
     }
@@ -127,14 +164,15 @@ impl Canvas {
         }
     }
 
-    fn layer(sh: Rc<Shared>, w: u32, h: u32, dpi: f32) -> Result<Canvas> {
+    fn layer(sh: Rc<Shared>, w: u32, h: u32, dpi: f32, buffers: u32) -> Result<Canvas> {
         unsafe {
-            let swap = sh.device.create_swap_chain(w, h, 2)?;
+            let swap = sh.device.create_swap_chain(w, h, buffers)?;
             let ctx = sh.device.create_context()?;
             ctx.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            let brush = sh.device.check(ctx.CreateSolidColorBrush(&D2D1_COLOR_F::default(), None))?;
             let visual = sh.device.check(sh.dcomp.CreateVisual())?;
             swap.attach(&visual)?;
-            let c = Canvas { sh, ctx, swap, _target: None, visual, dpi, roles: Cell::new(None) };
+            let c = Canvas { sh, ctx, brush, swap, _target: None, visual, dpi, roles: Cell::new(None) };
             c.bind()?;
             Ok(c)
         }
@@ -185,76 +223,80 @@ impl Canvas {
         self.roles.get().unwrap_or(Roles::recipe(true))
     }
 
-    fn brush(&self, c: impl Into<Ink>) -> Option<ID2D1SolidColorBrush> {
+    fn brush(&self, c: impl Into<Ink>) -> &ID2D1SolidColorBrush {
         let c = match c.into() {
             Ink::Recipe(c) => render::style::roles_ink(&self.roles(), c),
             Ink::Resolved(c) => render::style::color(c),
         };
-        unsafe { self.ctx.CreateSolidColorBrush(&c, None).ok() }
+        unsafe { self.brush.SetColor(&c) };
+        &self.brush
     }
 
     pub fn fill(&self, r: D2D_RECT_F, c: impl Into<Ink>) {
-        if let Some(b) = self.brush(c) {
-            unsafe { self.ctx.FillRectangle(&r, &b) };
-        }
+        let b = self.brush(c);
+        unsafe { self.ctx.FillRectangle(&r, b) };
     }
 
     pub fn round(&self, r: D2D_RECT_F, radius: f32, c: impl Into<Ink>) {
-        if let Some(b) = self.brush(c) {
-            let rr = D2D1_ROUNDED_RECT { rect: r, radiusX: radius, radiusY: radius };
-            unsafe { self.ctx.FillRoundedRectangle(&rr, &b) };
-        }
+        let b = self.brush(c);
+        let rr = D2D1_ROUNDED_RECT { rect: r, radiusX: radius, radiusY: radius };
+        unsafe { self.ctx.FillRoundedRectangle(&rr, b) };
     }
 
     /// A rounded outline `width` thick, inside `r`.
     pub fn outline(&self, r: D2D_RECT_F, radius: f32, width: f32, c: impl Into<Ink>) {
-        if let Some(b) = self.brush(c) {
-            let half = width / 2.0;
-            let inside = D2D_RECT_F { left: r.left + half, top: r.top + half, right: r.right - half, bottom: r.bottom - half };
-            let rr = D2D1_ROUNDED_RECT { rect: inside, radiusX: radius, radiusY: radius };
-            unsafe { self.ctx.DrawRoundedRectangle(&rr, &b, width, None) };
-        }
+        let b = self.brush(c);
+        let half = width / 2.0;
+        let inside = D2D_RECT_F { left: r.left + half, top: r.top + half, right: r.right - half, bottom: r.bottom - half };
+        let rr = D2D1_ROUNDED_RECT { rect: inside, radiusX: radius, radiusY: radius };
+        unsafe { self.ctx.DrawRoundedRectangle(&rr, b, width, None) };
     }
 
     fn layout(&self, f: &Format, s: &str, width: f32) -> Option<IDWriteTextLayout> {
-        let w: Vec<u16> = s.encode_utf16().collect();
-        unsafe { self.sh.dwrite.CreateTextLayout(&w, &f.f, width.max(1.0), 100.0).ok() }
+        let width = width.max(1.0);
+        let mut stack = [0u16; 128];
+        let mut len = 0;
+        let mut overflow = None;
+        for unit in s.encode_utf16() {
+            if let Some(vec) = overflow.as_mut() {
+                vec.push(unit);
+            } else if len < stack.len() {
+                stack[len] = unit;
+                len += 1;
+            } else {
+                let mut vec = Vec::with_capacity(s.len());
+                vec.extend_from_slice(&stack);
+                vec.push(unit);
+                overflow = Some(vec);
+            }
+        }
+        let units = overflow.as_deref().unwrap_or(&stack[..len]);
+        unsafe { self.sh.dwrite.CreateTextLayout(units, &f.f, width, 100.0).ok() }
+    }
+
+    pub fn text_layout(&self, f: &Format, s: &str, width: f32) -> Option<TextLayout> {
+        self.layout(f, s, width).map(TextLayout)
+    }
+
+    pub fn draw_layout(&self, f: &Format, layout: &TextLayout, x0: f32, baseline: f32, c: impl Into<Ink>) {
+        let b = self.brush(c);
+        unsafe {
+            self.ctx.DrawTextLayout(Vector2 { X: x0, Y: baseline - f.baseline }, &layout.0, b, D2D1_DRAW_TEXT_OPTIONS_CLIP)
+        };
     }
 
     /// Text with its baseline at `baseline`, laid out in [x0, x1], trimmed with an ellipsis.
     pub fn text(&self, f: &Format, s: &str, x0: f32, x1: f32, baseline: f32, c: impl Into<Ink>) {
-        let (Some(l), Some(b)) = (self.layout(f, s, x1 - x0), self.brush(c)) else { return };
+        let Some(l) = self.layout(f, s, x1 - x0) else { return };
+        let b = self.brush(c);
         unsafe {
-            self.ctx.DrawTextLayout(Vector2 { X: x0, Y: baseline - f.baseline }, &l, &b, D2D1_DRAW_TEXT_OPTIONS_CLIP)
+            self.ctx.DrawTextLayout(Vector2 { X: x0, Y: baseline - f.baseline }, &l, b, D2D1_DRAW_TEXT_OPTIONS_CLIP)
         };
     }
 
     /// Width of `s` in `f`.
     pub fn measure(&self, f: &Format, s: &str) -> f32 {
-        let Some(l) = self.layout(f, s, 1_000_000.0) else { return 0.0 };
-        let mut m = DWRITE_TEXT_METRICS::default();
-        let _ = unsafe { l.GetMetrics(&mut m) };
-        m.widthIncludingTrailingWhitespace
-    }
-
-    /// X offset of the UTF-16 position `pos` in `s`.
-    pub fn caret_x(&self, f: &Format, s: &str, pos: usize) -> f32 {
-        let Some(l) = self.layout(f, s, 1_000_000.0) else { return 0.0 };
-        let (mut x, mut y) = (0.0, 0.0);
-        let mut m = DWRITE_HIT_TEST_METRICS::default();
-        let _ = unsafe { l.HitTestTextPosition(pos as u32, false, &mut x, &mut y, &mut m) };
-        x
-    }
-
-    pub fn hit_text(&self, f: &Format, s: &str, x: f32) -> usize {
-        let Some(layout) = self.layout(f, s, 1_000_000.0) else { return 0 };
-        let mut trailing = windows::core::BOOL(0);
-        let mut inside = windows::core::BOOL(0);
-        let mut metrics = DWRITE_HIT_TEST_METRICS::default();
-        if unsafe { layout.HitTestPoint(x, 0.0, &mut trailing, &mut inside, &mut metrics) }.is_err() {
-            return 0;
-        }
-        (metrics.textPosition + if trailing.as_bool() { metrics.length } else { 0 }) as usize
+        self.text_layout(f, s, 1_000_000.0).map_or(0.0, |l| l.width())
     }
 
     pub fn with_clip(&self, bounds: D2D_RECT_F, draw: impl FnOnce()) {
@@ -266,7 +308,25 @@ impl Canvas {
     /// A Segoe Fluent Icons glyph centered on (cx, cy).
     pub fn glyph(&self, f: &Format, g: char, cx: f32, cy: f32, size: f32, c: Color) {
         let top = cy - size / 2.0;
-        self.text(f, &g.to_string(), cx - size, cx + size, top + f.baseline, c);
+        let key = (f as *const Format as usize, size.to_bits(), g);
+        let mut cache = self.sh.glyphs.borrow_mut();
+        let layout = match cache.get(&key) {
+            Some(l) => l.clone(),
+            None => {
+                let mut buf = [0u16; 2];
+                let units = g.encode_utf16(&mut buf);
+                let Ok(l) = (unsafe { self.sh.dwrite.CreateTextLayout(units, &f.f, (size * 2.0).max(1.0), 100.0) }) else {
+                    return;
+                };
+                cache.insert(key, l.clone());
+                l
+            }
+        };
+        drop(cache);
+        let b = self.brush(c);
+        unsafe {
+            self.ctx.DrawTextLayout(Vector2 { X: cx - size, Y: top }, &layout, b, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        }
     }
 
     pub fn image(&self, b: &ID2D1Bitmap1, x: f32, y: f32, size: f32) {

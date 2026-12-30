@@ -204,6 +204,15 @@ pub fn is_recycle_bin(folder: Option<&Pidl>) -> bool {
 
 /// The names of the selected files, a folder's empty. None past `most`.
 pub fn selected_names(view: &IShellView, most: usize) -> Option<Vec<String>> {
+    if let Ok(folder_view) = view.cast::<IFolderView2>() {
+        let count = unsafe { folder_view.ItemCount(SVGIO_SELECTION).unwrap_or(0) };
+        if count <= 0 {
+            return Some(Vec::new());
+        }
+        if count as usize > most {
+            return None;
+        }
+    }
     let Ok(items) = (unsafe { view.GetItemObject::<IShellItemArray>(SVGIO_SELECTION) }) else { return Some(Vec::new()) };
     unsafe {
         let count = items.GetCount().ok()?;
