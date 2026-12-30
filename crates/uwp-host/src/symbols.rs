@@ -222,7 +222,7 @@ pub(crate) fn fetch_in_background(stop: &dyn Fn() -> bool) -> Option<Result<(), 
 
 fn cache_pdb(module_name: &str, image_path: &Path, verbose: bool) -> Result<(PathBuf, PathBuf), SymbolError> {
     let image =
-        fs::read(&image_path).map_err(|error| format!("read {}: {error}", image_path.display()))?;
+        fs::read(image_path).map_err(|error| format!("read {}: {error}", image_path.display()))?;
     let pe = object::File::parse(image.as_slice())
         .map_err(|error| format!("parse {}: {error}", image_path.display()))?;
     let codeview = pe
