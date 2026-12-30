@@ -105,7 +105,7 @@ pub fn background_after(attempt: u32) -> Duration {
 /// Whether background try `attempt` goes to the log: the first few, then one in ten, so a PC
 /// that stays offline for hours does not fill it.
 pub fn logs_background(attempt: u32) -> bool {
-    attempt <= 5 || attempt % 10 == 0
+    attempt <= 5 || attempt.is_multiple_of(10)
 }
 
 #[cfg(test)]

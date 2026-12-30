@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/bus", "crates/logfile", "crates/taskbar", "crates/desktop", "crates/start", "crates/switcher", "crates/notify", "crates/files", "crates/render", "crates/shelldata", "crates/taskbar-proto", "crates/taskbar-egui", "crates/explorer-proto", "crates/guard", "crates/switch", "crates/uwp-host", "crates/shell", "crates/devkeys", "crates/keys", "crates/viewer", "crates/taskman", "crates/index", "crates/setup", "crates/fetch", "crates/settings", "crates/panels"]
+members = ["crates/bus", "crates/logfile", "crates/taskbar", "crates/desktop", "crates/start", "crates/switcher", "crates/notify", "crates/files", "crates/render", "crates/shelldata", "crates/taskbar-proto", "crates/taskbar-egui", "crates/explorer-proto", "crates/guard", "crates/switch", "crates/uwp-host", "crates/shell", "crates/devkeys", "crates/keys", "crates/viewer", "crates/taskman", "crates/index", "crates/setup", "crates/inject-dll", "crates/fetch", "crates/settings", "crates/panels"]
 
 [workspace.package]
 edition = "2024"
@@ -11,9 +11,33 @@ publish = false
 windows = "0.62"
 windows-core = "0.62"
 
+# Size first: most of the code answers one click or one message at a time, where the calls into
+# Windows take the time. What works through whole tables of names keeps opt-level 3.
 [profile.release]
-opt-level = 3
-lto = "thin"
-codegen-units = 4
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
 strip = true
+# Never "abort": the shell starts a crashed part again (`crates/shell/src/components.rs`), and the
+# injected DLL must not end the program it is in.
 panic = "unwind"
+
+# Both of these are programs too, and a package with settings of its own does not get `strip` above.
+[profile.release.package.fsindex]
+opt-level = 3
+strip = true
+# The program's own level is the one the link runs at: below 3 it would not vectorize `start`.
+[profile.release.package.shell]
+opt-level = 3
+strip = true
+[profile.release.package.start]
+opt-level = 3
+[profile.release.package.memchr]
+opt-level = 3
+[profile.release.package.crc32fast]
+opt-level = 3
+[profile.release.package.lz4_flex]
+opt-level = 3
+# The installer's payload is packed by its build script, which is slow without this.
+[profile.release.package.lzma-rust2]
+opt-level = 3

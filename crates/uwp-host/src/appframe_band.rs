@@ -155,7 +155,7 @@ fn cloak(hwnd: HWND, value: bool) -> windows::core::Result<()> {
 fn cloak_until_attached(hwnd: HWND) {
     // SAFETY: this is the frame we just created. The property prevents an HWND recycled
     // between ticks from being mistaken for one we cloaked.
-    if unsafe { SetPropW(hwnd, CLOAK_PROPERTY, Some(HANDLE(1usize as *mut c_void))) }.is_err() {
+    if unsafe { SetPropW(hwnd, CLOAK_PROPERTY, Some(HANDLE(std::ptr::dangling_mut::<c_void>()))) }.is_err() {
         return;
     }
     if let Err(error) = cloak(hwnd, true) {

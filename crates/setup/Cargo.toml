@@ -9,6 +9,13 @@ name = "explorust-setup"
 path = "src/main.rs"
 
 [dependencies]
+# Unpacks the payload (a pure Rust reader; without the encoder, which only the build script uses).
+lzma-rust2 = { version = "0.27", default-features = false, features = ["std", "optimization"] }
+
+[build-dependencies]
+lzma-rust2 = { version = "0.27", default-features = false, features = ["std", "optimization", "encoder"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
 windows = { workspace = true, features = [
   "Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_System_Threading", "Win32_Security",
   "Win32_Security_Authorization", "Win32_Storage_FileSystem",

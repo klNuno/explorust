@@ -8,21 +8,52 @@
 
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
+use lzma_rust2::LzmaReader;
+use lzma_rust2::filter::bcj::BcjReader;
+use std::io::{Read, Result};
+
 include!(concat!(env!("OUT_DIR"), "/payload.rs"));
+
+/// Unpacks the payload and hands each file to `write`, in order. The stream must end exactly where
+/// the last file does with the coder in its final state, so a damaged installer is refused.
+fn unpack(write: impl Fn(&str, &[u8]) -> Result<()>) -> std::result::Result<(), String> {
+    let damaged = |_| "This installer is damaged: download it again.".to_string();
+    let total: usize = FILES.iter().map(|(_, size)| size).sum();
+    let mut lzma = LzmaReader::new_with_props(PACKED, total as u64, PROPS, DICT, None).map_err(damaged)?;
+    lzma.set_relaxed_end_condition(false);
+    let mut stream = BcjReader::new_x86(lzma, 0);
+    let mut bytes = Vec::new();
+    for (name, size) in FILES {
+        bytes.resize(*size, 0);
+        stream.read_exact(&mut bytes).map_err(damaged)?;
+        write(name, &bytes).map_err(|e| format!("{name}: {e}"))?;
+    }
+    // The coder checks its final state when it is asked for more.
+    stream.read(&mut [0]).map_err(damaged)?;
+    Ok(())
+}
 
 #[cfg(target_os = "windows")]
 fn main() {
     std::process::exit(win::run() as i32);
 }
 
+/// Elsewhere it unpacks into the folder given, which is how the build checks the payload.
 #[cfg(not(target_os = "windows"))]
-fn main() {
-    println!("explorust-setup runs on Windows; payload of {} files", FILES.len());
+fn main() -> std::result::Result<(), String> {
+    let out = std::env::args_os().nth(1).map(std::path::PathBuf::from);
+    let start = std::time::Instant::now();
+    unpack(|name, bytes| match &out {
+        Some(dir) => std::fs::write(dir.join(name), bytes),
+        None => Ok(()),
+    })?;
+    println!("{} files, {} bytes packed, unpacked in {:?}", FILES.len(), PACKED.len(), start.elapsed());
+    Ok(())
 }
 
 #[cfg(target_os = "windows")]
 mod win {
-    use super::FILES;
+    use super::{FILES, unpack};
     use std::path::PathBuf;
     use windows::Win32::Foundation::{HLOCAL, LocalFree};
     use windows::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
@@ -69,20 +100,21 @@ mod win {
             Ok(d) => d,
             Err(e) => return fail(&e),
         };
-        for (name, bytes) in FILES {
+        let written = unpack(|name, bytes| {
             // create_new: nothing in the fresh folder may be replaced, only written once.
-            let written = std::fs::OpenOptions::new()
+            std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(dir.join(name))
-                .and_then(|mut f| std::io::Write::write_all(&mut f, bytes));
-            if let Err(e) = written {
-                let _ = std::fs::remove_dir_all(&dir);
-                return fail(&format!("{name}: {e}"));
-            }
+                .and_then(|mut f| std::io::Write::write_all(&mut f, bytes))
+        });
+        if let Err(e) = written {
+            let _ = std::fs::remove_dir_all(&dir);
+            return fail(&e);
         }
-        // This process is elevated, so the guard is too.
-        let code = match std::process::Command::new(dir.join("explorust-guard.exe")).arg("--setup").current_dir(&dir).status() {
+        // This process is elevated, so the guard is too. It alone knows what the arguments mean.
+        let args = std::env::args_os().skip(1);
+        let code = match std::process::Command::new(dir.join("explorust-guard.exe")).arg("--setup").args(args).current_dir(&dir).status() {
             Ok(s) => s.code().unwrap_or(1) as u32,
             Err(e) => fail(&format!("explorust-guard.exe: {e}")),
         };

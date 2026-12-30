@@ -1,0 +1,18 @@
+[package]
+name = "inject-dll"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+# `explorust_inject.dll`: the hook procedure of `crates/inject` in a crate of its own. Cargo skips
+# link-time optimization for a crate built as both a DLL and a Rust library, and without it the DLL
+# loaded into other programs carries the loader and unused code.
+[lib]
+name = "explorust_inject"
+crate-type = ["cdylib"]
+test = false
+doctest = false
+doc = false
+
+[dependencies]
+inject = { path = "../inject" }
