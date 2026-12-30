@@ -79,19 +79,6 @@ fn arm_layers_fast(workerw: HWND) {
     }
 }
 
-/// True when a fullscreen application covers the foreground monitor, so background desktop
-/// housekeeping can be skipped until the user leaves fullscreen.
-pub(crate) fn fullscreen_in_front() -> bool {
-    use windows::Win32::UI::Shell::{
-        QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState,
-    };
-    // SAFETY: plain Shell query returning the user notification state enum.
-    matches!(
-        unsafe { SHQueryUserNotificationState() },
-        Ok(QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_BUSY)
-    )
-}
-
 #[path = "wallpaper_input.rs"]
 pub mod input;
 
@@ -302,15 +289,6 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             Some(LRESULT(0))
         }
         WM_TIMER if wp.0 == LAYERS_TIMER => {
-            if fullscreen_in_front() {
-                if LAYER_PERIOD.get() != LAYERS_IDLE_MS {
-                    // SAFETY: stretches the timer on this thread's own WorkerW while fullscreen is in front.
-                    if unsafe { SetTimer(Some(hwnd), LAYERS_TIMER, LAYERS_IDLE_MS, None) } != 0 {
-                        LAYER_PERIOD.set(LAYERS_IDLE_MS);
-                    }
-                }
-                return Some(LRESULT(0));
-            }
             if keep_layers(hwnd) {
                 arm_layers_fast(hwnd);
             } else {
