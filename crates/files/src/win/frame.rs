@@ -184,10 +184,10 @@ struct FrameSlot {
     crumb_wake: Cell<bool>,
     icon_wake: Cell<bool>,
     operation_wake: Cell<Option<usize>>,
-    /// Coalesced selection-change wake: stores the browser id while a MSG_SELECTION is queued.
-    selection_wake: Cell<Option<usize>>,
+    /// Coalesced selection-change wake: set while a MSG_SELECTION is queued.
+    selection_wake: Cell<bool>,
     /// A selection-change message that arrived while the frame was borrowed.
-    selection_deferred: Cell<Option<usize>>,
+    selection_deferred: Cell<bool>,
     /// A style change that arrived while the frame was borrowed (a nested menu or COM loop).
     restyle: Restyle,
     /// A new tab's wake that arrived while the frame was borrowed.
@@ -215,8 +215,8 @@ impl FrameSlot {
         if let Some(worker) = self.operation_wake.take() {
             unsafe { let _ = PostMessageW(Some(hwnd), operations::MSG_OPERATION, WPARAM(worker), LPARAM(0)); }
         }
-        if let Some(browser_id) = self.selection_deferred.take() {
-            unsafe { let _ = PostMessageW(Some(hwnd), tab::MSG_SELECTION, WPARAM(browser_id), LPARAM(0)); }
+        if self.selection_deferred.replace(false) {
+            unsafe { let _ = PostMessageW(Some(hwnd), tab::MSG_SELECTION, WPARAM(0), LPARAM(0)); }
         }
         if self.new_tab_wake.replace(false) {
             unsafe { let _ = PostMessageW(Some(hwnd), MSG_NEW_TAB, WPARAM(0), LPARAM(0)); }
@@ -462,8 +462,8 @@ pub fn create(place: &Pidl, x: i32, y: i32, reload_folder: Arc<Mutex<Option<Stri
             crumb_wake: Cell::new(false),
             icon_wake: Cell::new(false),
             operation_wake: Cell::new(None),
-            selection_wake: Cell::new(None),
-            selection_deferred: Cell::new(None),
+            selection_wake: Cell::new(false),
+            selection_deferred: Cell::new(false),
             restyle: Restyle::default(),
             new_tab_wake: Cell::new(false),
             minimized: Cell::new(false),
@@ -532,11 +532,16 @@ pub fn prepare(hwnd: HWND) -> Preparation {
             f.view_created(browser);
         }
         f.parked = false;
-        f.restore_right_pane();
+        f.restore_panes();
         f.window_active = true;
         f.draw();
         Preparation::Ready
     }).unwrap_or(Preparation::Failed)
+}
+
+/// Gives a window prepared ahead the panes chosen since.
+pub fn restore_panes(hwnd: HWND) {
+    with(hwnd, Frame::restore_panes);
 }
 
 /// Paint native children once the HWND is visible to User32, then reveal the composed tree.
@@ -627,12 +632,12 @@ pub fn browser_navigated(hwnd: HWND, id: usize, event: tab::Navigation) {
 }
 
 /// Coalesces rapid selection notifications so a multi-item change repaints the chrome once.
-pub fn selection_changed(hwnd: HWND, browser_id: usize) {
-    let should_post = find(hwnd).is_none_or(|slot| slot.selection_wake.replace(Some(browser_id)).is_none());
-    if should_post {
-        unsafe {
-            let _ = PostMessageW(Some(hwnd), tab::MSG_SELECTION, WPARAM(browser_id), LPARAM(0));
-        }
+pub fn selection_changed(hwnd: HWND) {
+    let Some(slot) = find(hwnd) else { return };
+    if !slot.selection_wake.replace(true)
+        && unsafe { PostMessageW(Some(hwnd), tab::MSG_SELECTION, WPARAM(0), LPARAM(0)) }.is_err()
+    {
+        slot.selection_wake.set(false);
     }
 }
 
@@ -1811,6 +1816,10 @@ impl Frame {
         let tab = &mut self.tabs[self.active];
         let first = tab.query.is_empty();
         tab.query = query;
+        // Results of Windows Search come late: the rows of the old text must not wait for them.
+        if tab.index_results_id().is_none() {
+            tab.dismiss_results(true);
+        }
         tab.begin_search();
         if first {
             self.tell_list();
@@ -1884,10 +1893,14 @@ impl Frame {
         t.navigated(p);
         log::line(&format!("tab {id}: displaying {:?}", t.path.as_deref().unwrap_or(&t.title)));
         let title = t.title.clone();
-        if let Some(cached) = self.icon_cache.get(&place).cloned() {
-            self.icons.insert(id, cached);
-        } else {
-            self.icons.remove(&id);
+        let cached = self.icon_cache.get(&place).cloned();
+        // The icon of a virtual folder can change by itself: the Recycle Bin, full then empty.
+        let ask = cached.is_none() || t.path.is_none();
+        match cached {
+            Some(cached) => self.icons.insert(id, cached),
+            None => self.icons.remove(&id),
+        };
+        if ask {
             if self.icon_worker.is_none() {
                 match icons::Worker::new(self.hwnd) {
                     Ok(worker) => self.icon_worker = Some(worker),
@@ -2392,14 +2405,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             tab::MSG_SELECTION => {
                 if let Some(slot) = find(hwnd) {
-                    let browser_id = slot.selection_wake.take().unwrap_or(wp.0);
+                    slot.selection_wake.set(false);
                     if slot.with(hwnd, |f| {
-                        if f.tab().is_some_and(|t| t.browser().id == browser_id) {
-                            f.selection_changes += 1;
-                            f.draw();
-                        }
+                        f.selection_changes += 1;
+                        f.draw();
                     }).is_none() {
-                        slot.selection_deferred.set(Some(browser_id));
+                        slot.selection_deferred.set(true);
                     }
                 }
                 LRESULT(0)
