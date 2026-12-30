@@ -238,6 +238,7 @@ fn start_watch() {
     WATCH.call_once(|| {
         let _ = std::thread::Builder::new()
             .name("appearance".into())
+            .stack_size(256 * 1024)
             .spawn(watch);
     });
 }
@@ -284,7 +285,7 @@ fn watch() {
     };
     // Watch changes by name. The shell frequently writes logs in the same directory.
     unsafe {
-        let mut buffer = [0u32; 4096];
+        let mut buffer = [0u32; 512];
         let mut needs_refresh = true;
         loop {
             let mut request = OVERLAPPED::default();
@@ -325,7 +326,9 @@ fn style_changed(mut bytes: &[u8]) -> bool {
         let size = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
         if size == NAME.len() * 2
             && bytes.get(12..12 + size).is_some_and(|name| {
-                name.chunks_exact(2)
+                name.as_chunks::<2>()
+                    .0
+                    .iter()
                     .zip(NAME)
                     .all(|(wide, &ascii)| wide[1] == 0 && wide[0].eq_ignore_ascii_case(&ascii))
             })

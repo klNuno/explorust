@@ -35,30 +35,67 @@ struct Window {
     pid: u32,
 }
 
+const FRAME_CLASS: &str = "ApplicationFrameWindow";
+const CORE_CLASS: &str = "Windows.UI.Core.CoreWindow";
+
+fn class_eq(buf: &[u16], expected: &str) -> bool {
+    buf.len() == expected.len() && buf.iter().zip(expected.bytes()).all(|(&w, b)| w == u16::from(b))
+}
+
+fn classify(hwnd: HWND) -> Option<bool> {
+    let mut name = [0u16; 64];
+    // SAFETY: Windows validates the HWND and the output buffer is writable.
+    let length = unsafe { GetClassNameW(hwnd, &mut name) }.max(0) as usize;
+    let slice = &name[..length];
+    if class_eq(slice, FRAME_CLASS) {
+        Some(true)
+    } else if class_eq(slice, CORE_CLASS) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn is_uwp_window_class(hwnd: HWND) -> bool {
+    classify(hwnd).is_some()
+}
+
 fn windows() -> Vec<(Window, bool)> {
-    unsafe extern "system" fn visit(hwnd: HWND, data: LPARAM) -> BOOL {
-        let mut name = [0u16; 128];
-        // SAFETY: Windows validates the HWND and the output buffers are writable.
-        let length = unsafe { GetClassNameW(hwnd, &mut name) }.max(0) as usize;
-        let name = String::from_utf16_lossy(&name[..length]);
-        if name == "ApplicationFrameWindow" || name == "Windows.UI.Core.CoreWindow" {
+    unsafe extern "system" fn visit_child(hwnd: HWND, data: LPARAM) -> BOOL {
+        if let Some(is_frame) = classify(hwnd) {
             let mut pid = 0;
+            // SAFETY: Windows validates the HWND and writes the process ID.
             unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
-            // SAFETY: EnumWindows/EnumChildWindows invoke synchronously with this Vec.
+            // SAFETY: EnumChildWindows invokes synchronously with this Vec.
             unsafe { &mut *(data.0 as *mut Vec<(Window, bool)>) }.push((
                 Window {
                     hwnd: hwnd.0 as usize,
                     pid,
                 },
-                name == "ApplicationFrameWindow",
+                is_frame,
             ));
         }
         BOOL(1)
     }
     unsafe extern "system" fn top(hwnd: HWND, data: LPARAM) -> BOOL {
-        // SAFETY: Synchronous callbacks share the same valid output Vec.
-        let _ = unsafe { visit(hwnd, data) };
-        let _ = unsafe { EnumChildWindows(Some(hwnd), Some(visit), data) };
+        let Some(is_frame) = classify(hwnd) else {
+            return BOOL(1);
+        };
+        let mut pid = 0;
+        // SAFETY: Windows validates the HWND and writes the process ID.
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        // SAFETY: EnumWindows invokes synchronously with this Vec.
+        unsafe { &mut *(data.0 as *mut Vec<(Window, bool)>) }.push((
+            Window {
+                hwnd: hwnd.0 as usize,
+                pid,
+            },
+            is_frame,
+        ));
+        // Only ApplicationFrameWindow hosts child CoreWindows that AutoPresent tracks.
+        if is_frame {
+            let _ = unsafe { EnumChildWindows(Some(hwnd), Some(visit_child), data) };
+        }
         BOOL(1)
     }
     let mut result = Vec::new();
@@ -344,10 +381,15 @@ fn unique_core_for_app(
     old_cores.next().is_none().then_some(core)
 }
 
+const UNLABELLED_GRACE: Duration = Duration::from_secs(5);
+
 pub struct AutoPresent {
     preexisting_cores: HashSet<Window>,
     complete: HashSet<(Window, Window)>,
     pending: HashMap<Window, Pending>,
+    /// Frames seen without an AUMID yet: retried briefly in case the property store is populated
+    /// right after creation without another WinEvent.
+    unlabelled: HashMap<Window, Instant>,
 }
 
 impl AutoPresent {
@@ -360,21 +402,31 @@ impl AutoPresent {
                 .collect(),
             complete: HashSet::new(),
             pending: HashMap::new(),
+            unlabelled: HashMap::new(),
         }
     }
 
-    pub fn tick(&mut self) {
+    /// Scans live UWP frames and CoreWindows, reconciles pending presentations, and returns the
+    /// live HWND set so the host's WinEvent hook can watch for their destruction.
+    pub fn tick(&mut self) -> HashSet<usize> {
+        let now = Instant::now();
         let all = windows();
         let live: HashSet<_> = all.iter().map(|(w, _)| *w).collect();
         self.complete
             .retain(|(frame, core)| live.contains(frame) && live.contains(core));
         self.pending.retain(|frame, _| live.contains(frame));
         self.preexisting_cores.retain(|w| live.contains(w));
+        self.unlabelled.retain(|frame, _| live.contains(frame));
+        let mut pid_apps: HashMap<u32, Option<String>> = HashMap::new();
         let cores: Vec<_> = all
             .iter()
             .filter(|(_, frame)| !frame)
             .filter_map(|(w, _)| {
-                process_app_id(w.pid).map(|app_id| CoreWindow {
+                let app_id = pid_apps
+                    .entry(w.pid)
+                    .or_insert_with(|| process_app_id(w.pid))
+                    .clone()?;
+                Some(CoreWindow {
                     window: *w,
                     app_id,
                     // SAFETY: Windows validates the enumerated HWND.
@@ -384,12 +436,48 @@ impl AutoPresent {
                 })
             })
             .collect();
-        let frames: Vec<_> = all
-            .iter()
-            .filter(|(_, frame)| *frame)
-            .filter_map(|(w, _)| frame_app_id(w.hwnd).map(|id| (*w, id)))
-            .collect();
-        self.reconcile(Instant::now(), &frames, &cores, &mut NativePresentation);
+        let mut frames = Vec::new();
+        for (w, is_frame) in &all {
+            if !*is_frame {
+                continue;
+            }
+            if let Some(id) = frame_app_id(w.hwnd) {
+                self.unlabelled.remove(w);
+                frames.push((*w, id));
+            } else {
+                self.unlabelled.entry(*w).or_insert(now);
+            }
+        }
+        self.reconcile(now, &frames, &cores, &mut NativePresentation);
+        all.into_iter().map(|(w, _)| w.hwnd).collect()
+    }
+
+    /// Delay in milliseconds until the next retry is due, or `None` when every tracked window is
+    /// either complete, parked waiting for a window event, or past its unlabelled grace period.
+    pub fn next_tick_ms(&self, now: Instant) -> Option<u32> {
+        let mut soonest: Option<Duration> = None;
+        for pending in self.pending.values() {
+            if pending.parked.is_some() {
+                continue;
+            }
+            let delay = pending.next_attempt.saturating_duration_since(now);
+            soonest = Some(match soonest {
+                Some(current) => current.min(delay),
+                None => delay,
+            });
+        }
+        if self
+            .unlabelled
+            .values()
+            .any(|&since| now.duration_since(since) < UNLABELLED_GRACE)
+        {
+            let delay = Duration::from_millis(250);
+            soonest = Some(match soonest {
+                Some(current) => current.min(delay),
+                None => delay,
+            });
+        }
+        soonest.map(|d| (d.as_millis().min(u32::MAX as u128) as u32).max(10))
     }
 
     fn reconcile(
@@ -826,6 +914,7 @@ mod recovery_tests {
             preexisting_cores: HashSet::new(),
             complete: HashSet::new(),
             pending: HashMap::new(),
+            unlabelled: HashMap::new(),
         }
     }
     fn platform() -> FakePresentation {
@@ -1160,5 +1249,37 @@ mod recovery_tests {
         platform.result = Ok(true);
         run(&mut host, now, 61..=63, &frames, &cores[1..], &mut platform);
         assert!(host.complete.contains(&(window(3), window(4))));
+    }
+
+    #[test]
+    fn next_tick_stops_when_idle_or_parked() {
+        let now = Instant::now();
+        let mut host = host();
+        assert_eq!(host.next_tick_ms(now), None);
+
+        let (frames, cores) = text_input();
+        let mut platform = platform();
+        host.reconcile(now, &frames, &cores, &mut platform);
+        assert_eq!(host.next_tick_ms(now), Some(250));
+
+        run(&mut host, now, 1..=20, &frames, &cores, &mut platform);
+        assert_eq!(host.next_tick_ms(now + Duration::from_secs(20)), None);
+    }
+
+    #[test]
+    fn next_tick_stretches_for_slow_pending_and_stops_for_old_unlabelled() {
+        let now = Instant::now();
+        let mut host = host();
+        let mut platform = platform();
+        tick(&mut host, now, &[core(2, None)], &mut platform);
+        assert_eq!(host.next_tick_ms(now), Some(250));
+
+        tick(&mut host, now + Duration::from_secs(16), &[core(2, None)], &mut platform);
+        assert_eq!(host.next_tick_ms(now + Duration::from_secs(16)), Some(5000));
+
+        host.pending.clear();
+        host.unlabelled.insert(window(9), now);
+        assert_eq!(host.next_tick_ms(now + Duration::from_secs(1)), Some(250));
+        assert_eq!(host.next_tick_ms(now + Duration::from_secs(6)), None);
     }
 }

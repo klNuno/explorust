@@ -131,6 +131,11 @@ impl Runtime {
         }
     }
 
+    /// Its waitable process handle, signalled when Windows' app host ends.
+    pub fn process_handle(&self) -> HANDLE {
+        raw(&self.process)
+    }
+
     /// Its exit code once it has ended.
     pub fn exited(&self) -> Option<u32> {
         let mut code = 0;

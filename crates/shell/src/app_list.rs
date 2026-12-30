@@ -35,10 +35,23 @@ unsafe trait IStartMenuItemsCache: IUnknown {
     fn refresh_cache(&self, flags: u32) -> HRESULT;
 }
 
-/// Starts the thread that owns the list and returns once it does. Call it before anything else in
-/// the process reads the list: the first reader's thread receives the folders' change messages, and
-/// it must keep a message loop for the life of the process.
-pub fn spawn() {
+/// Handle returned by `start()`; wait on it before spawning parts that read `shell:AppsFolder`.
+pub struct Init(Option<std::sync::mpsc::Receiver<()>>);
+
+impl Init {
+    pub fn wait(self) {
+        if let Some(rx) = self.0
+            && rx.recv_timeout(OWNER_WAIT).is_err()
+        {
+            log::line("app list: slow to start, new apps may not be listed");
+        }
+    }
+}
+
+/// Starts the thread that owns the list so its COM creation overlaps earlier startup work. Wait
+/// on the returned handle before anything else in the process reads the list: the first reader's
+/// thread receives the folders' change messages and must keep a message loop for the process.
+pub fn start() -> Init {
     let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
     let spawned = std::thread::Builder::new().name("app-list".into()).spawn(move || {
         // SAFETY: COM for this thread, which lives as long as the process.
@@ -66,11 +79,10 @@ pub fn spawn() {
         }
     });
     match spawned {
-        Ok(_) => {
-            if rx.recv_timeout(OWNER_WAIT).is_err() {
-                log::line("app list: slow to start, new apps may not be listed");
-            }
+        Ok(_) => Init(Some(rx)),
+        Err(e) => {
+            log::line(&format!("app list: thread not started: {e}"));
+            Init(None)
         }
-        Err(e) => log::line(&format!("app list: thread not started: {e}")),
     }
 }

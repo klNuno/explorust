@@ -19,18 +19,31 @@ pub fn old_path(path: &Path) -> PathBuf {
 /// A log that cannot be renamed (a reader holds it without delete sharing) is emptied in place
 /// with a line saying so; an error means the line was not written.
 pub fn write(path: &Path, line: &[u8], cap: u64) -> std::io::Result<()> {
-    let len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-    let mut out = Vec::new();
-    if len > 0 && len + line.len() as u64 > cap {
-        #[cfg(test)]
-        crate::tests::pause_before_roll();
-        if let Err(e) = std::fs::rename(path, old_path(path)) {
-            empty(path)?;
-            out.extend_from_slice(format!("[log] could not roll over to {}: {e}; emptied instead\r\n", old_path(path).display()).as_bytes());
-        }
+    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    if len == 0 || len + line.len() as u64 <= cap {
+        return file.write_all(line);
     }
-    out.extend_from_slice(line);
-    OpenOptions::new().create(true).append(true).open(path)?.write_all(&out)
+    drop(file);
+    #[cfg(test)]
+    crate::tests::pause_before_roll();
+    let mut prefix = None;
+    if let Err(e) = std::fs::rename(path, old_path(path)) {
+        empty(path)?;
+        prefix = Some(format!(
+            "[log] could not roll over to {}: {e}; emptied instead\r\n",
+            old_path(path).display()
+        ));
+    }
+    let mut fresh = OpenOptions::new().create(true).append(true).open(path)?;
+    if let Some(p) = prefix {
+        let mut out = Vec::with_capacity(p.len() + line.len());
+        out.extend_from_slice(p.as_bytes());
+        out.extend_from_slice(line);
+        fresh.write_all(&out)
+    } else {
+        fresh.write_all(line)
+    }
 }
 
 /// Empties the log through a handle with write-data access: an append-only handle lacks

@@ -73,11 +73,20 @@ mod watch {
     }
 
     unsafe extern "system" fn on_event(_: HWINEVENTHOOK, event: u32, hwnd: HWND, object: i32, _: i32, _: u32, _: u32) {
-        // SAFETY: queries on a window that may be gone, which Windows answers with nothing.
-        let (top_level, root) = unsafe { (GetAncestor(hwnd, GA_ROOT) == hwnd, hwnd == GetDesktopWindow()) };
-        if concerns(event, object, top_level, root)
-            && let Some(desktop) = progman::hwnd()
-        {
+        let matched = match event {
+            EVENT_OBJECT_SHOW => {
+                object == super::OBJID_WINDOW
+                    && !hwnd.is_invalid()
+                    // SAFETY: queries on a window that may be gone, which Windows answers with nothing.
+                    && concerns(event, object, unsafe { GetAncestor(hwnd, GA_ROOT) } == hwnd, false)
+            }
+            EVENT_OBJECT_REORDER => {
+                // SAFETY: GetDesktopWindow is a plain query; skip GetAncestor on reorder events.
+                concerns(event, object, false, hwnd == unsafe { GetDesktopWindow() })
+            }
+            _ => false,
+        };
+        if matched && let Some(desktop) = progman::hwnd() {
             keep(desktop);
         }
     }

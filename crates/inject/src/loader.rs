@@ -238,7 +238,7 @@ fn scan_existing() {
         if !unsafe { IsWindowVisible(h) }.as_bool() {
             continue;
         }
-        if class_of(h) == target::FRAME_WINDOW {
+        if class_eq(h, target::FRAME_WINDOW) {
             // SAFETY: plain query.
             if let Ok(core) = unsafe { FindWindowExW(Some(h), None, &HSTRING::from(target::CORE_WINDOW), PCWSTR::null()) } {
                 consider(core);
@@ -256,6 +256,30 @@ fn class_of(h: HWND) -> String {
     String::from_utf16_lossy(&buf[..n])
 }
 
+fn class_eq(h: HWND, expected: &str) -> bool {
+    let mut buf = [0u16; 128];
+    // SAFETY: the buffer outlives the call.
+    let n = unsafe { GetClassNameW(h, &mut buf) } as usize;
+    n > 0 && buf[..n].iter().copied().eq(expected.encode_utf16())
+}
+
+fn match_target_class(h: HWND) -> Option<&'static str> {
+    let mut buf = [0u16; 128];
+    // SAFETY: the buffer outlives the call.
+    let n = unsafe { GetClassNameW(h, &mut buf) } as usize;
+    if n == 0 {
+        return None;
+    }
+    let slice = &buf[..n];
+    if slice.iter().copied().eq(target::DIALOG_CLASS.encode_utf16()) {
+        Some(target::DIALOG_CLASS)
+    } else if slice.iter().copied().eq(target::CORE_WINDOW.encode_utf16()) {
+        Some(target::CORE_WINDOW)
+    } else {
+        None
+    }
+}
+
 fn pid_tid(h: HWND) -> (u32, u32) {
     let mut pid = 0u32;
     // SAFETY: writes the pid only.
@@ -268,7 +292,7 @@ fn has_descendant(root: HWND, class: &str) -> bool {
     unsafe extern "system" fn each(h: HWND, lp: LPARAM) -> BOOL {
         // SAFETY: lp is the &mut Find below, alive for the whole enumeration.
         let f = unsafe { &mut *(lp.0 as *mut Find) };
-        if class_of(h) == f.0 {
+        if class_eq(h, f.0) {
             f.1 = true;
             return false.into();
         }
@@ -286,7 +310,7 @@ fn has_descendant(root: HWND, class: &str) -> bool {
 /// DLL sees the dialog being built and shown. Most dialogs are not file dialogs; their hook goes at
 /// their show.
 fn created(hwnd: HWND) {
-    if class_of(hwnd) != target::DIALOG_CLASS {
+    if !class_eq(hwnd, target::DIALOG_CLASS) {
         return;
     }
     // SAFETY: plain query.
@@ -322,11 +346,9 @@ fn created(hwnd: HWND) {
 }
 
 fn consider(hwnd: HWND) {
-    let class = class_of(hwnd);
-    let interesting = class == target::DIALOG_CLASS || class == target::CORE_WINDOW;
-    if !interesting {
+    let Some(class) = match_target_class(hwnd) else {
         return;
-    }
+    };
     let key = hwnd.0 as isize;
     let early = STATE.with(|s| s.borrow_mut().as_mut().is_some_and(|st| st.created.remove(&key)));
     if !early && STATE.with(|s| s.borrow().as_ref().is_none_or(|st| st.seen.contains_key(&key))) {
@@ -341,7 +363,7 @@ fn consider(hwnd: HWND) {
     let top = unsafe { GetAncestor(hwnd, GA_ROOT) } == hwnd;
     let mark = class == target::DIALOG_CLASS && top && has_descendant(hwnd, target::DIALOG_MARK);
     let h = host::host(pid);
-    let kind = target::classify(&class, &h.exe, mark, false);
+    let kind = target::classify(class, &h.exe, mark, false);
     if early && kind != Some(Kind::FileDialog) {
         // Hooked at creation, but not a file dialog: let it go.
         forget(hwnd);

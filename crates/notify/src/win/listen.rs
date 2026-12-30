@@ -9,8 +9,11 @@ use crate::seen::Seen;
 use windows::Foundation::TypedEventHandler;
 use windows::UI::Notifications::Management::{UserNotificationListener, UserNotificationListenerAccessStatus};
 use windows::UI::Notifications::{KnownNotificationBindings, NotificationKinds, UserNotification, UserNotificationChangedKind};
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WAIT_OBJECT_0, WPARAM};
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+use windows::Win32::System::Threading::{
+    CreateEventW, INFINITE, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
+};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 /// lParam = `Box<Toast>` raw pointer, owned by the receiver.
@@ -25,21 +28,30 @@ pub const MSG_HELPER: u32 = 0x8000 + 0x204;
 /// 0 no answer yet, 1 the helper subscribed, 2 it was refused.
 static HELPER: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
-/// Set by `wake`, taken by the listener: whether a park ended on a change rather than a timeout.
+/// Set by `wake`, taken by the listener: whether a wait ended on a change rather than a fallback tick.
 static WOKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Auto-reset event signalled whenever the UI thread or WNF wakes the listener thread.
+static WAKE_EVENT: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+fn signal_wake() {
+    let raw = WAKE_EVENT.load(std::sync::atomic::Ordering::Acquire);
+    if raw != 0 {
+        // SAFETY: handle lives for the lifetime of the listener thread (process lifetime).
+        let _ = unsafe { SetEvent(HANDLE(raw as _)) };
+    }
+}
 
 /// UI thread, on `MSG_WAKE`: the listener diffs the center now.
 pub fn wake() {
     WOKEN.store(true, std::sync::atomic::Ordering::Release);
-    if let Some(t) = LISTENER.get() {
-        t.unpark();
-    }
+    signal_wake();
 }
 
 /// UI thread, on `MSG_HELPER`.
 pub fn helper_said(ok: bool) {
     HELPER.store(if ok { 1 } else { 2 }, std::sync::atomic::Ordering::Release);
-    wake();
+    signal_wake();
 }
 
 /// Starts the listener thread; it lives as long as the process (the event keeps it registered).
@@ -139,32 +151,41 @@ fn watch(listener: &UserNotificationListener, target: HWND) {
     let t0 = std::time::Instant::now();
     let mut seen = Seen::start(ids(listener).into_iter().map(|(id, _)| id));
     let first_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let _ = LISTENER.set(std::thread::current());
-    let mut helper = start_helper(target);
+    // SAFETY: unnamed auto-reset event kept for the lifetime of this process-long thread.
+    let wake_event = match unsafe { CreateEventW(None, false, false, None) } {
+        Ok(e) => e,
+        Err(e) => return log::line(&format!("listener: wake event failed: {e}")),
+    };
+    WAKE_EVENT.store(wake_event.0 as isize, std::sync::atomic::Ordering::Release);
+    let mut helper = start_helper(target, wake_event);
     let mut woken = helper.is_some() || subscribe();
     match (helper.is_some(), woken) {
         (true, _) => log::line(&format!("listener: waiting on {}, {} toasts already in the center, one diff {first_ms:.2} ms", helper::EXE, seen.len())),
         (false, true) => log::line(&format!("listener: waiting on WNF, {} toasts already in the center, one diff {first_ms:.2} ms", seen.len())),
         (false, false) => log::line(&format!("listener: no WNF subscription, polling every {POLL_MS} ms, {} toasts in the center", seen.len())),
     }
-    // The helper's own answer woke this thread once already.
-    WOKEN.store(false, std::sync::atomic::Ordering::Release);
     loop {
         if let Some(h) = helper {
-            // A safety net only: the helper wakes this thread on every change.
-            std::thread::park_timeout(std::time::Duration::from_secs(HELPER_CHECK_S));
-            if !helper::alive(h) {
+            // Wait directly on the change event and the helper process handle: zero idle wakeups
+            // and immediate detection if the helper exits.
+            let handles = [wake_event, h];
+            // SAFETY: both handles are valid and owned by this thread.
+            let r = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
+            if r != WAIT_OBJECT_0 {
                 log::line(&format!("listener: {} exited, polling every {POLL_MS} ms", helper::EXE));
+                // SAFETY: closes the helper handle opened in `helper::start`.
+                unsafe { let _ = CloseHandle(h); }
                 helper = None;
                 woken = false;
             }
         } else if woken {
-            std::thread::park();
+            // SAFETY: waits on this thread's wake event.
+            unsafe { WaitForSingleObject(wake_event, INFINITE) };
         } else {
-            std::thread::sleep(std::time::Duration::from_millis(POLL_MS));
+            // SAFETY: fallback poll interval when neither helper nor WNF is available.
+            unsafe { WaitForSingleObject(wake_event, POLL_MS as u32) };
         }
         // A change signal (helper or WNF) may come before the toast is readable: one late retry.
-        // The helper's 60 s safety net only checks once, quietly.
         let signalled = WOKEN.swap(false, std::sync::atomic::Ordering::AcqRel) || (woken && helper.is_none());
         for attempt in 0..2 {
             let t = std::time::Instant::now();
@@ -196,15 +217,25 @@ fn watch(listener: &UserNotificationListener, target: HWND) {
 }
 
 const POLL_MS: u64 = 1000;
-const HELPER_CHECK_S: u64 = 60;
+const HELPER_WAIT_MS: u64 = 15_000;
 
 /// Starts `explorust-notify.exe` and waits up to 15 s for its answer (its push channel sink alone
 /// may take 10 s); its handle when it subscribed.
-fn start_helper(target: HWND) -> Option<windows::Win32::Foundation::HANDLE> {
+fn start_helper(target: HWND, wake_event: HANDLE) -> Option<HANDLE> {
     let h = helper::start(target)?;
     let t0 = std::time::Instant::now();
-    while HELPER.load(std::sync::atomic::Ordering::Acquire) == 0 && t0.elapsed().as_secs() < 15 && helper::alive(h) {
-        std::thread::park_timeout(std::time::Duration::from_millis(200));
+    let handles = [wake_event, h];
+    while HELPER.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        let elapsed = t0.elapsed().as_millis() as u64;
+        if elapsed >= HELPER_WAIT_MS {
+            break;
+        }
+        let wait_ms = (HELPER_WAIT_MS - elapsed) as u32;
+        // SAFETY: waits on our own wake event and helper process handle.
+        let r = unsafe { WaitForMultipleObjects(&handles, false, wait_ms) };
+        if r != WAIT_OBJECT_0 {
+            break;
+        }
     }
     if HELPER.load(std::sync::atomic::Ordering::Acquire) == 1 {
         log::line(&format!("listener: {} subscribed after {:.1} ms", helper::EXE, t0.elapsed().as_secs_f64() * 1000.0));
@@ -215,6 +246,8 @@ fn start_helper(target: HWND) -> Option<windows::Win32::Foundation::HANDLE> {
         // SAFETY: ends our own child, which answered nothing useful.
         unsafe { let _ = windows::Win32::System::Threading::TerminateProcess(h, 1); }
     }
+    // SAFETY: closes the handle we are discarding.
+    unsafe { let _ = CloseHandle(h); }
     None
 }
 
@@ -227,13 +260,9 @@ fn wnf_names() -> Vec<u64> {
         .unwrap_or_default()
 }
 
-static LISTENER: std::sync::OnceLock<std::thread::Thread> = std::sync::OnceLock::new();
-
 unsafe extern "system" fn wnf_changed(name: u64, stamp: u32, _: *const c_void, _: *mut c_void, _: *const c_void, size: u32) -> i32 {
     log::line(&format!("listener: WNF {name:016x} stamp {stamp} ({size} bytes)"));
-    if let Some(t) = LISTENER.get() {
-        t.unpark();
-    }
+    wake();
     0
 }
 

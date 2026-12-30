@@ -19,6 +19,7 @@ pub fn report(why: String) {
     if first.is_none() {
         log::line(&format!("problem: {why}"));
         *first = Some(why);
+        crate::events::wake_main();
     }
 }
 
