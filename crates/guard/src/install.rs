@@ -246,6 +246,10 @@ pub fn user_setup_lock() -> Result<Lock, String> {
     named_lock(r"Local\explorust-user-setup", 0, "another explorust install or uninstall is running in this session")
 }
 
+pub fn update_lock() -> Result<Lock, String> {
+    named_lock(r"Local\explorust-update", 0, "another update of explorust is running in this session")
+}
+
 pub fn switch_lock_for(timeout_ms: u32) -> Result<Lock, String> {
     named_lock(crate::switch_events::SWITCH_MUTEX, timeout_ms, "another switch is running in this session")
 }
