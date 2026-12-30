@@ -257,8 +257,14 @@ impl Start {
 
     fn rebuild_rows(&mut self, keep: Option<search::Hit>) {
         let f = &self.found;
-        let folders: Vec<usize> = (0..f.files.len()).filter(|&i| f.files[i].folder).collect();
-        let files: Vec<usize> = (0..f.files.len()).filter(|&i| !f.files[i].folder).collect();
+        let folders: Vec<(usize, u32)> = (0..f.files.len())
+            .filter(|&i| f.files[i].folder)
+            .map(|i| (i, search::file_score(&f.files[i].name, &self.query, f.files[i].rank >= 4)))
+            .collect();
+        let files: Vec<(usize, u32)> = (0..f.files.len())
+            .filter(|&i| !f.files[i].folder)
+            .map(|i| (i, search::file_score(&f.files[i].name, &self.query, f.files[i].rank >= 4)))
+            .collect();
         let rows = search::rows(f.calc.is_some(), &f.apps, &f.settings, &folders, &files);
         let sel = keep
             .and_then(|k| rows.iter().position(|r| matches!(r, Row::Item(h) if h.kind == k.kind && h.index == k.index)))
