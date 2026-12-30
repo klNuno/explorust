@@ -211,6 +211,12 @@ pub fn build(i: &Input, french: bool) -> Vec<Entry> {
     out
 }
 
+/// The user went to another window (`now` in front) since a list was asked for over `asked`: the
+/// list would open over that window and take its keyboard. Null: no window is in front for a moment.
+pub fn moved_on(asked: isize, now: isize) -> bool {
+    asked != 0 && now != 0 && asked != now
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -323,6 +329,13 @@ mod tests {
         assert!(build(&two, true).contains(&Entry::Item(ID_END_TASK, "Terminer toutes les tâches".into())));
         assert!(build(&two, false).contains(&Entry::Item(ID_END_TASK, "End all tasks".into())));
         assert_eq!(pick(ID_END_TASK), Some(Pick::EndTask));
+    }
+
+    #[test]
+    fn a_late_list_does_not_open_over_another_window() {
+        assert!(moved_on(11, 22));
+        assert!(!moved_on(11, 11));
+        assert!(!moved_on(11, 0) && !moved_on(0, 22));
     }
 
     #[test]

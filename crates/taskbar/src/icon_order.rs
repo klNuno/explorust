@@ -57,9 +57,28 @@ pub fn stale_window_icons(loaded: &HashMap<String, isize>, first_window: impl Fn
     keys
 }
 
+/// The pictures read so far: an app's own (no window), or the one read from a window.
+pub type Pictures<T> = HashMap<(String, Option<isize>), T>;
+
+/// The picture an unpinned button may show, with the window it was read from: its app's own, else
+/// that of the window that leads it, never another window's.
+pub fn picture<'a, T>(read: &'a Pictures<T>, key: &str, lead: Option<isize>) -> Option<(Option<isize>, &'a T)> {
+    [None, lead].into_iter().find_map(|window| Some((window, read.get(&(key.to_string(), window))?)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_button_never_takes_the_picture_of_another_window() {
+        let read = Pictures::from([(("a.exe".to_string(), Some(11)), "window 11"), (("app".to_string(), None), "app")]);
+        assert_eq!(picture(&read, "a.exe", Some(11)), Some((Some(11), &"window 11")));
+        assert_eq!(picture(&read, "a.exe", Some(22)), None, "the other bar's window lent its picture");
+        // The app's own picture serves every window.
+        assert_eq!(picture(&read, "app", Some(22)), Some((None, &"app")));
+        assert_eq!(picture(&read, "b.exe", Some(11)), None);
+    }
 
     #[test]
     fn a_window_icon_is_read_again_when_its_window_leaves_the_button() {

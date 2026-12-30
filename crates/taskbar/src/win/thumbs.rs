@@ -263,7 +263,7 @@ impl ThumbFlyout {
 
     fn set_brush(&self, (r, g, b, a): (u8, u8, u8, f32)) -> &ID2D1SolidColorBrush {
         // SAFETY: updates the color of this thread's own solid brush.
-        unsafe { self.brush.SetColor(&rgba(r, g, b, a)) };
+        unsafe { self.brush.SetColor(&self.surface.ink(rgba(r, g, b, a))) };
         &self.brush
     }
 

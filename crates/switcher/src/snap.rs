@@ -226,8 +226,13 @@ fn snap_to(h: HWND, zone: Zone, work: RECT) -> String {
     let (l, t, r, b) = S::zone_px(zone, (work.left, work.top, work.right, work.bottom));
     // SAFETY: window placement calls on another process's top-level window.
     unsafe {
+        // The calls below wait for the window: one that hangs stays where it is.
+        if IsHungAppWindow(h).as_bool() {
+            return "not responding, left in place".into();
+        }
         if IsZoomed(h).as_bool() || IsIconic(h).as_bool() {
-            let _ = ShowWindowAsync(h, SW_RESTORE);
+            // Restored before its rect is read: a queued restore would undo the placement.
+            let _ = ShowWindow(h, SW_RESTORE);
         }
         let mut win = RECT::default();
         let _ = GetWindowRect(h, &mut win);

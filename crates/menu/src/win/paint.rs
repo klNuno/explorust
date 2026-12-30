@@ -155,9 +155,6 @@ pub struct View<'a> {
 
 pub fn draw(s: &Surface, brush: &ID2D1SolidColorBrush, f: &Fonts, v: &View, scale: f32) -> Result<()> {
     let ctx = &s.ctx;
-    let white = rgba(255, 255, 255, 1.0);
-    let grey = rgba(255, 255, 255, 0.36);
-    let shortcut = rgba(255, 255, 255, 0.6);
     // The menu's own settled plan: the tint over its acrylic or Mica, its solid colour without
     // transparency or when DWM refused it, OLED black, High Contrast's window colour.
     let plan = style::settled(s.hwnd, Part::Menus).1;
@@ -166,6 +163,7 @@ pub fn draw(s: &Surface, brush: &ID2D1SolidColorBrush, f: &Fonts, v: &View, scal
     // The hot row is the selection pair and separators the text, resolved from the menu's roles
     // and drawn as they are: the system pair in High Contrast, the menu's own colours otherwise.
     let roles = s.roles();
+    let [white, grey, shortcut] = [1.0, 0.36, 0.6].map(|a| style::roles_ink(&roles, rgba(255, 255, 255, a)));
     let hover_fill = [1.0, 1.0, 1.0, if v.pressed { 0.04 } else { 0.065 }];
     let (hot_fill, hot_ink) = roles.selection(hover_fill, [1.0, 1.0, 1.0, 1.0]);
     let hover = color_f(hot_fill);

@@ -180,9 +180,9 @@ impl Scene {
         self.icons.insert(key.to_string(), bmp);
     }
 
-    /// Drops a button's icon so the next load reads it again; true when there was one.
-    pub fn forget_icon(&mut self, key: &str) -> bool {
-        self.icons.remove(key).is_some()
+    /// Drops the icon of a button that is gone.
+    pub fn forget_icon(&mut self, key: &str) {
+        self.icons.remove(key);
     }
 
     pub fn keep_window_icons(&mut self, groups: &[crate::model::Group]) {
@@ -290,7 +290,7 @@ impl Scene {
     /// Sets the reusable solid-color brush and returns a reference to it.
     fn brush(&self, c: Rgba) -> &ID2D1SolidColorBrush {
         // SAFETY: updates the color of this thread's own D2D solid color brush.
-        unsafe { self.brush.SetColor(&rgba(c.0, c.1, c.2, c.3)) };
+        unsafe { self.brush.SetColor(&self.surface.ink(rgba(c.0, c.1, c.2, c.3))) };
         &self.brush
     }
 

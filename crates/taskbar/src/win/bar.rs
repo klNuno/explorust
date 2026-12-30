@@ -221,8 +221,9 @@ struct Bar {
     last_tray_click: Option<(HWND, super::tray_settings::Registration)>,
     task_lookup: task_lookup::Lookup,
     icon_worker: icon_worker::Worker,
-    /// Cached unpinned group images loaded by `icon_worker`, reused across views and thumbnails.
-    icon_cache: HashMap<String, (i32, Option<shelldata::Image>)>,
+    /// Cached unpinned group images loaded by `icon_worker`, with their size in px, reused across
+    /// views and thumbnails.
+    icon_cache: icon_order::Pictures<(i32, Option<shelldata::Image>)>,
     /// Exe path and original-case app id of each task window.
     exes: HashMap<isize, String>,
     /// The icon handle each window answered last, to reload its button's icon on WM_SETICON.
@@ -1171,20 +1172,25 @@ impl Bar {
     }
 
     fn load_icons(&mut self) {
-        // A button showing a window's own icon reads it again once another window leads it.
+        // A button showing a window's own icon reads it again once another window leads it, and
+        // keeps the old one until then.
         let stale = icon_order::stale_window_icons(&self.icon_wins, |key| {
             self.groups.iter().find(|g| g.pin.is_none() && g.key == key).and_then(|g| g.wins.first().copied())
         });
-        for key in stale {
-            self.icon_wins.remove(&key);
-            self.icon_cache.remove(&key);
-            if let Some(scene) = self.scene.as_mut() {
-                scene.forget_icon(&key);
+        for key in &stale {
+            let window = self.icon_wins.remove(key);
+            // A window that moved to another bar leads there with the same picture.
+            if !self.views.iter().any(|v| v.icon_wins.get(key) == window.as_ref()) {
+                self.icon_cache.remove(&(key.clone(), window));
+            }
+            let gone = !self.groups.iter().any(|g| g.key == *key);
+            if gone && let Some(scene) = self.scene.as_mut() {
+                scene.forget_icon(key);
             }
         }
         let Some(scene) = self.scene.as_ref() else { return };
         let px = scene.icon_px();
-        let missing: Vec<Group> = self.groups.iter().filter(|g| !scene.has_icon(&g.key)).cloned().collect();
+        let missing: Vec<Group> = self.groups.iter().filter(|g| !scene.has_icon(&g.key) || stale.contains(&g.key)).cloned().collect();
         for g in &missing {
             if let Some(p) = g.pin {
                 let img = self.pins[p].item.as_ref().and_then(|item| item.icon.clone());
@@ -1194,25 +1200,37 @@ impl Bar {
                 }
                 continue;
             }
-            if let Some((cached_px, img)) = self.icon_cache.get(&g.key)
+            let lead = g.wins.first().copied();
+            if let Some((window, (cached_px, img))) = icon_order::picture(&self.icon_cache, &g.key, lead)
                 && *cached_px == px
             {
                 let img = img.clone();
+                if let Some(window) = window {
+                    self.icon_wins.insert(g.key.clone(), window);
+                }
                 if let Some(scene) = self.scene.as_mut() {
                     scene.set_icon(&g.key, img);
                 }
                 continue;
             }
-            let id = self.ids.get(&g.key).cloned().unwrap_or_else(|| g.key.clone());
-            let exe = g.wins.first().and_then(|h| self.exes.get(h)).cloned().unwrap_or_else(|| g.key.clone());
-            self.icon_worker.request_icon(icon_worker::IconRequest {
-                key: g.key.clone(),
-                id,
-                window: g.wins.first().copied(),
-                exe,
-                px,
-            });
+            // Until the answer, so that another lead window meanwhile is asked in its turn.
+            if let Some(lead) = lead {
+                self.icon_wins.insert(g.key.clone(), lead);
+            }
+            self.request_icon(g, px);
         }
+    }
+
+    fn request_icon(&mut self, g: &Group, px: i32) {
+        let id = self.ids.get(&g.key).cloned().unwrap_or_else(|| g.key.clone());
+        let exe = g.wins.first().and_then(|h| self.exes.get(h)).cloned().unwrap_or_else(|| g.key.clone());
+        self.icon_worker.request_icon(icon_worker::IconRequest {
+            key: g.key.clone(),
+            id,
+            window: g.wins.first().copied(),
+            exe,
+            px,
+        });
     }
 
     fn ctx(&self) -> (HWND, RECT, f32) {
@@ -1759,7 +1777,7 @@ impl Bar {
         if let Some(p) = g.pin {
             return self.pins[p].item.as_ref().and_then(|item| item.icon.clone());
         }
-        self.icon_cache.get(&g.key).and_then(|(_, img)| img.clone())
+        icon_order::picture(&self.icon_cache, &g.key, g.wins.first().copied()).and_then(|(_, (_, img))| img.clone())
     }
 
     /// HSHELL_REDRAW: probes whether an unpinned button's leading window changed its icon handle
@@ -1784,32 +1802,34 @@ impl Bar {
                         if res.image.is_some() { "loaded" } else { "missing" },
                         res.ms
                     ));
-                    self.icon_cache.insert(res.key.clone(), (res.px, res.image.clone()));
-                    if self.icon_cache.len() > self.model.groups().len() + 128 {
-                        let live = self.model.groups();
-                        self.icon_cache.retain(|k, _| live.iter().any(|g| g.key == *k));
-                    }
                     let key = res.key;
                     let px = res.px;
                     let window = res.window;
                     let img = res.image;
+                    let mut taken = false;
                     self.each_view(|b| {
                         let Some(g) = b.groups.iter().find(|g| g.pin.is_none() && g.key == key) else { return };
                         if g.wins.first().copied() != window {
                             return;
                         }
+                        let Some(scene) = b.scene.as_mut().filter(|scene| scene.icon_px() == px) else { return };
+                        scene.set_icon(&key, img.clone());
+                        taken = true;
                         if let Some(first) = window && by_window {
                             b.icon_wins.insert(key.clone(), first);
                         } else {
                             b.icon_wins.remove(&key);
                         }
-                        if let Some(scene) = b.scene.as_mut()
-                            && scene.icon_px() == px
-                        {
-                            scene.set_icon(&key, img.clone());
-                            repaint = true;
-                        }
                     });
+                    // An answer no button waits for any more is that of a window that left.
+                    if taken {
+                        repaint = true;
+                        self.icon_cache.insert((key, window.filter(|_| by_window)), (px, img));
+                        if self.icon_cache.len() > self.model.groups().len() + 128 {
+                            let live = self.model.groups();
+                            self.icon_cache.retain(|(k, _), _| live.iter().any(|g| g.key == *k));
+                        }
+                    }
                 }
                 icon_worker::Reply::Probe(p) => {
                     if self.win_icons.insert(p.window, p.icon) == Some(p.icon) {
@@ -1817,21 +1837,20 @@ impl Bar {
                     }
                     let id = p.window;
                     let key = p.key;
-                    self.icon_cache.remove(&key);
                     self.each_view(|b| {
-                        let leads = b.groups.iter().any(|g| g.pin.is_none() && g.key == key && g.wins.first() == Some(&id));
-                        if leads
-                            && let Some(scene) = b.scene.as_mut()
-                            && scene.forget_icon(&key)
+                        let lead = b.groups.iter().find(|g| g.pin.is_none() && g.key == key && g.wins.first() == Some(&id)).cloned();
+                        if let Some(g) = lead
+                            && let Some(px) = b.scene.as_ref().filter(|scene| scene.has_icon(&key)).map(Scene::icon_px)
                         {
                             log::line(&format!("icon {key}: window {id:#x} set icon {:#x}, reloading", p.icon));
-                            b.load_icons();
-                            repaint = true;
+                            b.request_icon(&g, px);
                         }
                     });
                 }
                 icon_worker::Reply::Jump(ready) => {
-                    if !self.menu_up {
+                    // SAFETY: a plain query.
+                    let front = unsafe { GetForegroundWindow() }.0 as isize;
+                    if !self.menu_up && !jump::moved_on(ready.front, front) {
                         let owner = HWND(ready.owner as _);
                         self.effects.push((owner, Effect::ShowJumpList(Box::new(ready))));
                     }
@@ -2119,7 +2138,8 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             // The status read waits on COM with the side free: a tray call nested in it is answered.
             let sources = &b.sources;
             let changed = match (msg, wp.0) {
-                (WM_POWERBROADCAST, _) => lent::refresh(&b.side, || sources.read_battery(), |s, v| s.set_battery(v)),
+                // After a sleep the network may have changed too: everything is read, below.
+                (WM_POWERBROADCAST, event) if event != PBT_APMRESUMEAUTOMATIC as usize => lent::refresh(&b.side, || sources.read_battery(), |s, v| s.set_battery(v)),
                 (WM_APP_AUDIO_OUTPUT, _) | (WM_APP_STATUS, status::STATUS_AUDIO) => {
                     lent::refresh(&b.side, || sources.read_volume(), |s, v| s.set_volume(v))
                 }
@@ -2157,6 +2177,7 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         // The clicks themselves act on release; the press puts an open flyout away.
         WM_MBUTTONDOWN | WM_MBUTTONDBLCLK => with_view(hwnd, |b| {
             b.thumb_gate.buttons(wp.0);
+            b.icon_worker.cancel_jump();
             b.close_thumbs();
             LRESULT(0)
         }),
