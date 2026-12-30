@@ -76,7 +76,7 @@ pub struct App {
     pub view: View,
     pub hover: Option<paint::Button>,
     pub pressed: Option<paint::Button>,
-    pub error: Option<String>,
+    pub error: Option<Trouble>,
     full: Option<(WINDOWPLACEMENT, i32)>,
     drag: Option<(i32, i32, f32, f32)>,
     epoch: u64,
@@ -265,7 +265,7 @@ fn window(path: Option<String>, dev: std::sync::mpsc::Receiver<windows_core::Res
             view: View { cx: 0.0, cy: 0.0, scale: 1.0, turns: 0, fit: true },
             hover: None,
             pressed: None,
-            error: path.is_none().then(|| tr("Open an image with explorust-viewer.exe <file>", "Ouvrez une image avec explorust-viewer.exe <fichier>").into()),
+            error: path.is_none().then_some(Trouble::NoFile),
             full: None,
             drag: None,
             epoch: 0,
@@ -320,10 +320,28 @@ fn window(path: Option<String>, dev: std::sync::mpsc::Receiver<windows_core::Res
     }
 }
 
-/// French text when the user's UI language is French, English otherwise.
-pub fn tr(en: &'static str, fr: &'static str) -> &'static str {
-    let lang = unsafe { windows::Win32::Globalization::GetUserDefaultUILanguage() };
-    if lang & 0x3ff == 0x0c { fr } else { en }
+/// The English or the French text, in the language explorust speaks now.
+fn tr(en: &'static str, fr: &'static str) -> &'static str {
+    if render::lang::french() { fr } else { en }
+}
+
+/// What is shown in place of an image.
+#[derive(Clone, Copy)]
+pub enum Trouble {
+    NoFile,
+    Unreadable { code: i32, codec: bool },
+}
+
+impl Trouble {
+    pub fn text(self) -> String {
+        match self {
+            Self::NoFile => tr("Open an image with explorust-viewer.exe <file>", "Ouvrez une image avec explorust-viewer.exe <fichier>").into(),
+            Self::Unreadable { code, codec } => {
+                let why = if codec { "" } else { tr(", no codec", ", aucun codec") };
+                format!("{} ({code:#x}{why})", tr("Cannot open this file", "Impossible d'ouvrir ce fichier"))
+            }
+        }
+    }
 }
 
 const PCWSTR_ICON: windows_core::PCWSTR = windows_core::PCWSTR(1 as _);
@@ -396,8 +414,7 @@ impl App {
                 }
             }
             Err(e) => {
-                let ok = decode::can_open(&self.wic, &self.path);
-                self.error = Some(format!("{} ({:#x}{})", tr("Cannot open this file", "Impossible d'ouvrir ce fichier"), e.code().0, if ok { "" } else { tr(", no codec", ", aucun codec") }));
+                self.error = Some(Trouble::Unreadable { code: e.code().0, codec: decode::can_open(&self.wic, &self.path) });
                 log::line(&format!("decode {} failed: {e:?}", self.path));
             }
         }
@@ -786,7 +803,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 LRESULT(0)
             }
             WM_SETTINGCHANGE => {
+                let changed = render::lang::is_change(lp);
                 with(|a| {
+                    if changed {
+                        a.paint();
+                    }
                     let l = theme::light();
                     if l != a.light {
                         a.light = l;

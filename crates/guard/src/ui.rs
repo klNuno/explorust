@@ -1,10 +1,9 @@
-//! What the user sees from the guard: task dialogs in the Windows display language (French or
-//! English). comctl32's TaskDialogIndirect is looked up at run time: should it be missing, the guard
-//! still runs and falls back to a plain message box, so a dialog can never keep a session from
-//! getting a shell.
+//! What the user sees from the guard: task dialogs in French or English, like the shell.
+//! comctl32's TaskDialogIndirect is looked up at run time: should it be missing, the guard still
+//! runs and falls back to a plain message box, so a dialog can never keep a session from getting a
+//! shell.
 
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
-use windows::Win32::Globalization::GetUserDefaultUILanguage;
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::UI::Controls::{
     TASKDIALOG_BUTTON, TASKDIALOG_FLAGS, TASKDIALOG_NOTIFICATIONS, TASKDIALOGCONFIG, TASKDIALOGCONFIG_0, TD_INFORMATION_ICON, TD_SHIELD_ICON,
@@ -19,14 +18,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{HRESULT, HSTRING, PCWSTR, s, w};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
-/// True when Windows shows its menus in French.
-pub fn french() -> bool {
-    // SAFETY: a plain query.
-    let lang = unsafe { GetUserDefaultUILanguage() };
-    lang & 0x3ff == 0x0c
-}
+pub use crate::lang::french;
 
-/// The French or the English text, after the display language.
+/// The French or the English text, in the language explorust speaks.
 pub fn tr(fr: &'static str, en: &'static str) -> &'static str {
     if french() { fr } else { en }
 }

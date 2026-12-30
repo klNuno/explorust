@@ -80,7 +80,7 @@ pub enum Action {
     /// Gives every surface the look of this one.
     Everywhere(Part),
     Reset(Part),
-    /// The switch of a row of [`crate::options::TASKBAR`].
+    /// The switch of a row of [`crate::options`].
     Switch(u8),
     /// One choice of a row.
     Pick(u8, u8),

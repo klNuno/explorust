@@ -74,13 +74,13 @@ impl Window {
         match action {
             Action::Page(_) => self.go(action.page()?),
             Action::Switch(id) => {
-                let item = TASKBAR.get(id as usize)?;
+                let item = options::item(id)?;
                 let raw = self.model.values.get(id as usize).copied().flatten();
                 self.set_option(id, options::flipped(raw, item.default));
                 return None;
             }
             Action::Pick(id, i) => {
-                if let Kind::Choices(list) = TASKBAR.get(id as usize)?.kind {
+                if let Kind::Choices(list) = options::item(id)?.kind {
                     self.set_option(id, list.get(i as usize)?.0);
                 }
                 return None;

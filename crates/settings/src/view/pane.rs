@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::layout::{Content, Control, Row, Want};
-use crate::options::{self, Kind, TASKBAR};
+use crate::options::{self, Item, Kind, LANGUAGE, TASKBAR};
 
 /// From the end of the slider's track to the middle of its knob at 0 and at 100.
 pub const KNOB: f32 = 9.0;
@@ -74,14 +74,19 @@ impl Pen<'_> {
         match m.page {
             Page::Surface(part) => {
                 let takes_tint = m.doc.get(part).material.can_tint();
-                let rows = if part == Part::Taskbar { shown(m).map(|id| self.want(id)).collect() } else { Vec::new() };
+                let rows = if part == Part::Taskbar { shown(m).filter_map(|id| self.want(id)).collect() } else { Vec::new() };
                 Content { material: Some(tint.unwrap_or(f32::from(takes_tint))), rows, ..Default::default() }
             }
             Page::Explorust => Content {
                 version: true,
-                rows: asks(m)
-                    .iter()
-                    .map(|a| Want { label: self.width(a.label, Font::Body), hint: true, control: Control::Button(self.width(a.button, Font::Body)) })
+                rows: self
+                    .want(LANGUAGE)
+                    .into_iter()
+                    .chain(asks(m).iter().map(|a| Want {
+                        label: self.width(a.label, Font::Body),
+                        hint: true,
+                        control: Control::Button(self.width(a.button, Font::Body)),
+                    }))
                     .collect(),
                 ..Default::default()
             },
@@ -89,14 +94,14 @@ impl Pen<'_> {
         }
     }
 
-    fn want(&self, id: u8) -> Want {
-        let (item, fr) = (TASKBAR[id as usize], self.m.fr);
+    fn want(&self, id: u8) -> Option<Want> {
+        let (item, fr) = (options::item(id)?, self.m.fr);
         let width = |text| self.width(text, Font::Body);
         let control = match item.kind {
             Kind::Toggle => Control::Switch,
             Kind::Choices(list) => Control::Segments(list.iter().map(|c| width(tr(fr, c.1, c.2))).collect()),
         };
-        Want { label: width(tr(fr, item.en, item.fr)), hint: false, control }
+        Some(Want { label: width(tr(fr, item.en, item.fr)), hint: false, control })
     }
 
     /// Returns how far it is scrolled in this frame.
@@ -127,7 +132,11 @@ impl Pen<'_> {
                 }
                 _ => {
                     self.version(page.header.shifted(dx, dy), &mut out);
-                    for (ask, row) in asks(m).iter().zip(&page.rows) {
+                    let mut rows = page.rows.iter();
+                    if let Some(row) = rows.next() {
+                        self.option(LANGUAGE, &moved(row, dx, dy), &mut out);
+                    }
+                    for (ask, row) in asks(m).iter().zip(rows) {
                         let row = moved(row, dx, dy);
                         self.label(ask.label, Font::Body, row.label, kit::TEXT);
                         self.label(ask.hint, Font::Small, row.hint, kit::TEXT_SECOND);
@@ -248,11 +257,11 @@ impl Pen<'_> {
     }
 
     fn option(&self, id: u8, row: &Row, out: &mut Out) {
-        let item = TASKBAR[id as usize];
+        let Some(Item { en, fr, kind, .. }) = options::item(id) else { return };
         let action = Action::Switch(id);
         self.fill(row.rect, glass::ROW_RADIUS, white(0.055 * self.lit(action)));
-        self.label(tr(self.m.fr, item.en, item.fr), Font::Body, row.label, kit::TEXT);
-        match item.kind {
+        self.label(tr(self.m.fr, en, fr), Font::Body, row.label, kit::TEXT);
+        match kind {
             Kind::Toggle => {
                 self.switch(id, row.control);
                 self.focus_ring(action, row.rect, glass::ROW_RADIUS);

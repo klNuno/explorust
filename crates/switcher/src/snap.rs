@@ -23,7 +23,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, VIRTUAL_KEY, VK_BACK, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows_core::{PCWSTR, w};
+use windows_core::{HSTRING, PCWSTR, w};
 
 const CLASS: PCWSTR = w!("explorust.switcher.snap");
 const TINT: u32 = 0xCC20_2020;
@@ -167,6 +167,7 @@ pub fn toggle() {
         draw(s);
         // SAFETY: shows our own window.
         unsafe {
+            let _ = SetWindowTextW(s.hwnd, &HSTRING::from(crate::tr("Snap layouts", "Dispositions d’ancrage")));
             let _ = ShowWindow(s.hwnd, SW_SHOW);
         }
         s.acting = true;

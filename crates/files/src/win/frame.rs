@@ -266,6 +266,13 @@ fn restyle(hwnd: HWND) {
     let Some(slot) = find(hwnd) else { return };
     let busy = slot.frame.try_borrow_mut().is_err();
     if !slot.restyle.request(busy) || slot.with(hwnd, |f| {
+        if let Some(s) = SHARED.with(|x| x.borrow().as_ref().map(|shared| shared.1)) && !std::ptr::eq(s, f.s) {
+            f.s = s;
+            f.extra_spans_width = None;
+            if let Some(details) = &mut f.details {
+                details.forget();
+            }
+        }
         f.extend_frame();
         f.draw();
     }).is_none() {
@@ -274,6 +281,17 @@ fn restyle(hwnd: HWND) {
     unsafe {
         let _ = RedrawWindow(Some(hwnd), None, None, RDW_ERASE | RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN);
     }
+}
+
+/// The language changed: the texts of this thread's frames are read again and drawn.
+fn speak(hwnd: HWND) {
+    let s = crate::text::for_language(&super::ui_language());
+    SHARED.with(|x| {
+        if let Some(shared) = x.borrow_mut().as_mut() {
+            shared.1 = s;
+        }
+    });
+    restyle(hwnd);
 }
 
 /// Runs `f` on the frame of `hwnd` unless it is already in use further up the stack.
@@ -2433,6 +2451,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         SendMessageW(window, WM_SETTINGCHANGE, Some(wp), Some(lp));
                     }
                 }
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+            WM_SETTINGCHANGE if render::lang::is_change(lp) => {
+                speak(hwnd);
                 DefWindowProcW(hwnd, msg, wp, lp)
             }
             WM_CLIPBOARDUPDATE => {

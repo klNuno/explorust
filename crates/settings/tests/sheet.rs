@@ -8,7 +8,7 @@ use render::style::{Document, Material, Part, Style};
 use settings::canvas::{Canvas, Font, Image, Wall};
 use settings::glass::Under;
 use settings::layout::{MIN_H, MIN_W, Rect, START_H, START_W};
-use settings::options::TASKBAR;
+use settings::options::{LANGUAGE, ROWS};
 use settings::update::{Step as Work, Update};
 use settings::view::{Action, Chrome, Ground, Model, Page, Rehearsal, Scene, Step};
 use std::cell::{Cell, RefCell};
@@ -173,7 +173,7 @@ fn model(page: Page, fr: bool) -> Model {
         focused: None,
         keyboard: false,
         scroll: 0.0,
-        values: vec![None; TASKBAR.len()],
+        values: vec![None; ROWS as usize],
         fr,
         error: false,
         undo: None,
@@ -236,6 +236,18 @@ fn every_page_keeps_its_texts_and_controls_inside_the_window() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn the_page_of_explorust_offers_the_three_languages() {
+    for fr in [false, true] {
+        let frame = draw(&format!("language-{fr}"), &model(Page::Explorust, fr), USUAL, Under::Backdrop);
+        let offered = |i| frame.hits.iter().any(|h| h.action == Action::Pick(LANGUAGE, i));
+        assert!((0..3).all(offered) && !offered(3));
+        // Not on the page of the taskbar, whose rows are Windows' own.
+        let frame = draw("taskbar", &model(Page::Surface(Part::Taskbar), fr), USUAL, Under::Backdrop);
+        assert!(!frame.hits.iter().any(|h| matches!(h.action, Action::Pick(LANGUAGE, _))));
     }
 }
 
