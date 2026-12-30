@@ -16,14 +16,18 @@ pub fn find_wrapper(frame: usize) -> Result<Wrapper, Box<dyn std::error::Error>>
                     TH32CS_SNAPMODULE, TH32CS_SNAPMODULE32,
                 },
             },
+            LibraryLoader::GetModuleHandleW,
             Memory::{
                 MEM_COMMIT, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READWRITE,
                 PAGE_GUARD, PAGE_READWRITE, PAGE_WRITECOPY, VirtualQueryEx,
             },
-            Threading::{OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ},
+            Threading::{
+                GetCurrentProcess, OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ,
+            },
         },
         UI::WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId, IsWindow},
     };
+    use windows::core::w;
 
     const MAX_SCAN_BYTES: usize = 512 * 1024 * 1024;
     const CHUNK_BYTES: usize = 64 * 1024;
@@ -33,6 +37,19 @@ pub fn find_wrapper(frame: usize) -> Result<Wrapper, Box<dyn std::error::Error>>
         fn drop(&mut self) {
             // SAFETY: This guard owns the process or snapshot handle.
             let _ = unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    struct ProcessHandle {
+        handle: HANDLE,
+        owned: bool,
+    }
+    impl Drop for ProcessHandle {
+        fn drop(&mut self) {
+            if self.owned {
+                // SAFETY: owned handles were returned by OpenProcess.
+                let _ = unsafe { CloseHandle(self.handle) };
+            }
         }
     }
 
@@ -72,39 +89,56 @@ pub fn find_wrapper(frame: usize) -> Result<Wrapper, Box<dyn std::error::Error>>
     if host_pid == 0 {
         return Err("shell window has no process ID".into());
     }
-    // SAFETY: The requested rights allow read-only inspection of this user's
-    // shell host; Windows checks the PID and access token.
-    let process = OwnedHandle(unsafe {
-        OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, host_pid)?
-    });
-    // SAFETY: Snapshot enumeration returns a handle owned by this guard.
-    let snapshot = OwnedHandle(unsafe {
-        CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, host_pid)?
-    });
-    let mut module = MODULEENTRY32W {
-        dwSize: size_of::<MODULEENTRY32W>() as u32,
-        ..Default::default()
+    let same_process = host_pid == std::process::id();
+    let process = if same_process {
+        // SAFETY: GetCurrentProcess returns a pseudo-handle that must not be closed.
+        ProcessHandle { handle: unsafe { GetCurrentProcess() }, owned: false }
+    } else {
+        // SAFETY: The requested rights allow read-only inspection of this user's
+        // shell host; Windows checks the PID and access token.
+        ProcessHandle {
+            handle: unsafe {
+                OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, host_pid)?
+            },
+            owned: true,
+        }
     };
-    let mut twinui_base = None;
-    // SAFETY: module.dwSize describes the writable structure passed to the
-    // snapshot functions, and the snapshot remains open for this loop.
-    if unsafe { Module32FirstW(snapshot.0, &mut module) }.is_ok() {
-        loop {
-            let name_end = module
-                .szModule
-                .iter()
-                .position(|&character| character == 0)
-                .unwrap_or(module.szModule.len());
-            let name = String::from_utf16_lossy(&module.szModule[..name_end]);
-            if name.eq_ignore_ascii_case("twinui.pcshell.dll") {
-                twinui_base = Some(module.modBaseAddr as usize);
-                break;
-            }
-            if unsafe { Module32NextW(snapshot.0, &mut module) }.is_err() {
-                break;
+    let twinui_base = if same_process {
+        // SAFETY: queries an already-loaded module base in the current process without a snapshot.
+        unsafe { GetModuleHandleW(w!("twinui.pcshell.dll")) }
+            .ok()
+            .map(|module| module.0 as usize)
+    } else {
+        // SAFETY: Snapshot enumeration returns a handle owned by this guard.
+        let snapshot = OwnedHandle(unsafe {
+            CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, host_pid)?
+        });
+        let mut module = MODULEENTRY32W {
+            dwSize: size_of::<MODULEENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut found = None;
+        // SAFETY: module.dwSize describes the writable structure passed to the
+        // snapshot functions, and the snapshot remains open for this loop.
+        if unsafe { Module32FirstW(snapshot.0, &mut module) }.is_ok() {
+            loop {
+                let name_end = module
+                    .szModule
+                    .iter()
+                    .position(|&character| character == 0)
+                    .unwrap_or(module.szModule.len());
+                let name = String::from_utf16_lossy(&module.szModule[..name_end]);
+                if name.eq_ignore_ascii_case("twinui.pcshell.dll") {
+                    found = Some(module.modBaseAddr as usize);
+                    break;
+                }
+                if unsafe { Module32NextW(snapshot.0, &mut module) }.is_err() {
+                    break;
+                }
             }
         }
-    }
+        found
+    };
     let module_base = twinui_base.ok_or("twinui.pcshell.dll is not loaded in shell process")?;
     let dispatcher_vtable = module_base
         + crate::symbols::rva("twinui.pcshell.dll", "??_7UwpWindowEventDispatcher@@6B@")?;
@@ -127,14 +161,14 @@ pub fn find_wrapper(frame: usize) -> Result<Wrapper, Box<dyn std::error::Error>>
     // Validate cached ownership on every use. Shell restarts and dispatcher
     // replacement must not turn an old address into the active controller.
     let inspect = |dispatcher: usize| {
-        if read_usize(process.0, dispatcher) != Some(dispatcher_vtable)
-            || read_usize(process.0, dispatcher + 8) != Some(expected_second_vtable)
-            || read_usize(process.0, dispatcher + 0xd8) != Some(expected_collection_vtable)
+        if read_usize(process.handle, dispatcher) != Some(dispatcher_vtable)
+            || read_usize(process.handle, dispatcher + 8) != Some(expected_second_vtable)
+            || read_usize(process.handle, dispatcher + 0xd8) != Some(expected_collection_vtable)
         {
             return None;
         }
         wrapper_in_dispatcher(dispatcher, frame, expected_wrapper_vtable, |address| {
-            read_usize(process.0, address)
+            read_usize(process.handle, address)
         })
     };
     if let Some((pid, base, dispatcher)) = LAST_DISPATCHER.get()
@@ -154,7 +188,7 @@ pub fn find_wrapper(frame: usize) -> Result<Wrapper, Box<dyn std::error::Error>>
         // Windows validates each candidate address in the remote process.
         let reported = unsafe {
             VirtualQueryEx(
-                process.0,
+                process.handle,
                 Some(cursor as *const c_void),
                 &mut info,
                 size_of::<MEMORY_BASIC_INFORMATION>(),
@@ -184,7 +218,7 @@ pub fn find_wrapper(frame: usize) -> Result<Wrapper, Box<dyn std::error::Error>>
         let mut address = base;
         while address < end && scanned < MAX_SCAN_BYTES {
             let length = (end - address).min(CHUNK_BYTES);
-            let read = read_bytes(process.0, address, &mut buffer[..length]);
+            let read = read_bytes(process.handle, address, &mut buffer[..length]);
             scanned += read;
             for offset in
                 (0..read.saturating_sub(size_of::<usize>() - 1)).step_by(size_of::<usize>())

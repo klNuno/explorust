@@ -84,9 +84,13 @@ impl ShellHookBridge {
         Self { window: None, tries: 0 }
     }
 
+    pub(crate) fn active(&self) -> bool {
+        self.window.is_none() && self.tries < 40
+    }
+
     pub(crate) fn tick(&mut self) {
         // 40 tries at the host's 250 ms timer: 10 s for the controller to publish the service.
-        if self.window.is_some() || self.tries >= 40 {
+        if !self.active() {
             return;
         }
         self.tries += 1;

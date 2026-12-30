@@ -12,19 +12,19 @@
 use std::{
     ffi::c_void,
     path::PathBuf,
-    sync::{Mutex, atomic::{AtomicUsize, Ordering}},
+    sync::{Mutex, atomic::{AtomicIsize, AtomicU32, AtomicUsize, Ordering}},
     time::{Duration, Instant},
 };
 
 use libloading::Library;
 use windows::{
     Win32::{
-        Foundation::{HANDLE, HWND, LPARAM, RECT},
+        Foundation::{HANDLE, HWND, LPARAM, RECT, WPARAM},
         Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute},
         UI::WindowsAndMessaging::{
             EnumChildWindows, GA_ROOT, GWL_STYLE, GetAncestor, GetClassNameW, GetClientRect,
-            GetPropW, GetWindowLongW, IsWindowVisible, RemovePropW, SetPropW, WS_CHILD,
-            WS_EX_NOREDIRECTIONBITMAP, WS_VISIBLE,
+            GetPropW, GetWindowLongW, IsWindowVisible, PostMessageW, RemovePropW, SetPropW,
+            WS_CHILD, WS_EX_NOREDIRECTIONBITMAP, WS_VISIBLE,
         },
     },
     core::{BOOL, w},
@@ -61,6 +61,8 @@ unsafe extern "system" {
 
 static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 static UNATTACHED: Mutex<Vec<PendingFrame>> = Mutex::new(Vec::new());
+static WAKE_WINDOW: AtomicIsize = AtomicIsize::new(0);
+static WAKE_MESSAGE: AtomicU32 = AtomicU32::new(0);
 const CLOAK_PROPERTY: windows::core::PCWSTR = w!("explorust.unattached-appframe");
 const ATTACHMENT_GRACE: Duration = Duration::from_secs(30);
 
@@ -68,6 +70,32 @@ struct PendingFrame {
     hwnd: usize,
     since: Instant,
     reported: bool,
+}
+
+pub(crate) fn set_wake(window: HWND, message: u32) {
+    WAKE_MESSAGE.store(message, Ordering::Relaxed);
+    WAKE_WINDOW.store(window.0 as isize, Ordering::Release);
+}
+
+pub(crate) fn clear_wake() {
+    WAKE_WINDOW.store(0, Ordering::Release);
+}
+
+pub(crate) fn has_active_pending() -> bool {
+    UNATTACHED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|pending| !pending.reported)
+}
+
+fn wake_host() {
+    let raw = WAKE_WINDOW.load(Ordering::Acquire);
+    let msg = WAKE_MESSAGE.load(Ordering::Relaxed);
+    if raw != 0 && msg != 0 {
+        // SAFETY: the host clears WAKE_WINDOW before destroying its window.
+        let _ = unsafe { PostMessageW(Some(HWND(raw as *mut c_void)), msg, WPARAM(0), LPARAM(0)) };
+    }
 }
 
 fn class_is(hwnd: HWND, class: &str) -> bool {
@@ -140,6 +168,7 @@ fn cloak_until_attached(hwnd: HWND) {
         since: Instant::now(),
         reported: false,
     });
+    wake_host();
     hlog!("phase=appframe-window hwnd={:?} result=cloaked-until-attached", hwnd.0);
 }
 
