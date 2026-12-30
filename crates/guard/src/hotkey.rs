@@ -3,17 +3,24 @@
 //! a keyboard hook: the guard is told about that one combination and sees no other key, and Windows
 //! delivers it over elevated windows too. Once explorer has the session the hotkey is released
 //! (`release`), so a guard that only keeps explorer running holds nothing tied to the keyboard.
+//! One press may be the welcome's rehearsal instead (`practice`): it is confirmed, nothing more.
 
+use crate::practice::{HEARD_EVENT, PRACTICE_EVENT, Practice};
+use crate::proc::Event;
 use std::sync::Mutex;
 use std::sync::mpsc::sync_channel;
 use std::thread::JoinHandle;
-use windows::Win32::Foundation::{HANDLE, LPARAM, WPARAM};
-use windows::Win32::System::Threading::{GetCurrentThreadId, SetEvent};
+use std::time::Instant;
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, WAIT_FAILED, WPARAM};
+use windows::Win32::System::Threading::{GetCurrentThreadId, INFINITE, SetEvent};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey, UnregisterHotKey, VK_F12,
     VK_SHIFT,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GetMessageW, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, WM_HOTKEY, WM_QUIT, WM_USER};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetForegroundWindow, GetWindowThreadProcessId, IsHungAppWindow, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_NOREMOVE,
+    PM_REMOVE, PeekMessageW, PostThreadMessageW, QS_ALLINPUT, WM_HOTKEY, WM_QUIT, WM_USER, WaitMessage,
+};
 
 /// The id of the hotkey on its thread.
 const ID: i32 = 1;
@@ -46,12 +53,30 @@ pub fn spawn(fallback: HANDLE) {
         crate::log::line("hotkey Ctrl+Alt+Shift+F12 armed");
         // SAFETY: plain query of this thread's id.
         let _ = tx.send(Some(unsafe { GetCurrentThreadId() }));
-        // SAFETY: a thread message loop; WM_QUIT from `release` ends it.
-        while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
-            if msg.message == WM_HOTKEY && msg.wParam.0 == ID as usize {
-                crate::log::line("hotkey Ctrl+Alt+Shift+F12: fallback requested");
+        let mut rehearsal = Rehearsal::new();
+        'armed: loop {
+            // SAFETY: this thread's message queue; WM_QUIT from `release` ends the loop.
+            while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+                if msg.message == WM_QUIT {
+                    break 'armed;
+                }
+                if msg.message != WM_HOTKEY || msg.wParam.0 != ID as usize || rehearsal.as_mut().is_some_and(Rehearsal::press) {
+                    continue;
+                }
                 // SAFETY: the event handle lives for the whole process.
                 let _ = unsafe { SetEvent(HANDLE(event as *mut _)) };
+                crate::log::line("hotkey Ctrl+Alt+Shift+F12: fallback requested");
+            }
+            match &mut rehearsal {
+                // Back to the queue before anything sleeps: `WaitMessage` would sleep over a press
+                // that already woke this wait.
+                Some(running) => {
+                    if !running.wait() {
+                        rehearsal = None;
+                    }
+                }
+                // SAFETY: sleeps until this thread gets a message.
+                None => _ = unsafe { WaitMessage() },
             }
         }
         // SAFETY: drops the registration this thread made.
@@ -68,6 +93,78 @@ pub fn spawn(fallback: HANDLE) {
             let _ = join.join();
         }
     }
+}
+
+/// The welcome's rehearsal, as this thread sees it.
+struct Rehearsal {
+    practice: Practice,
+    asked: Event,
+    heard: Event,
+}
+
+/// How often an event that is set is looked at, for the welcome that takes it back.
+const LOOK_MS: u32 = 500;
+
+impl Rehearsal {
+    /// Without its events there is no rehearsal, and every press is the way out.
+    fn new() -> Option<Self> {
+        let events = Event::named(HEARD_EVENT).and_then(|heard| Ok((Event::named(PRACTICE_EVENT)?, heard)));
+        match events {
+            Ok((asked, heard)) => Some(Self { practice: Practice::default(), asked, heard }),
+            Err(e) => {
+                crate::log::line(&format!("hotkey: no rehearsal: {e}"));
+                None
+            }
+        }
+    }
+
+    /// Sleeps until a message comes or the event changes. False once there is nothing to wait for.
+    /// A program that keeps the event set wakes this thread twice a second at most.
+    fn wait(&mut self) -> bool {
+        let set = self.asked.signalled();
+        let now = Instant::now();
+        if self.practice.seen(set, now) {
+            let _ = self.heard.reset();
+        }
+        if self.practice.stale(now) {
+            let _ = self.asked.reset();
+            self.practice.seen(false, now);
+        }
+        let asked = [self.asked.0];
+        let (handles, ms) = if set { (None, LOOK_MS) } else { (Some(&asked[..]), INFINITE) };
+        // SAFETY: the event lives as long as self.
+        let woken = unsafe { MsgWaitForMultipleObjectsEx(handles, ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE) };
+        woken != WAIT_FAILED && !self.practice.over()
+    }
+
+    /// True when this press was the rehearsal, and is over with that.
+    fn press(&mut self) -> bool {
+        let set = self.asked.signalled();
+        let rehearsal = self.practice.press(set, Instant::now(), || settings_in_front().is_some());
+        if rehearsal {
+            let _ = self.asked.reset();
+            let _ = self.heard.signal();
+            crate::log::line("hotkey Ctrl+Alt+Shift+F12: rehearsal heard");
+        }
+        rehearsal
+    }
+}
+
+/// The window in front, when it is our settings' and it answers. Asks Windows alone, never that
+/// window, so a program that hangs cannot hold the caller.
+pub fn settings_in_front() -> Option<HWND> {
+    // SAFETY: plain queries; a window that is gone leaves 0.
+    let (front, pid) = unsafe {
+        let front = GetForegroundWindow();
+        let mut pid = 0;
+        GetWindowThreadProcessId(front, Some(&mut pid));
+        if pid == 0 || IsHungAppWindow(front).as_bool() {
+            return None;
+        }
+        (front, pid)
+    };
+    let ours = std::env::current_exe().ok()?.with_file_name(crate::apps::SETTINGS_EXE);
+    crate::taskbar::image_path(pid)?.eq_ignore_ascii_case(&ours.to_string_lossy()).then_some(front)
 }
 
 /// Unregisters the hotkey and ends its thread; nothing to do when it is not armed.
