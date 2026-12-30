@@ -10,10 +10,12 @@ use bus::{Command, yielded};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use windows::Win32::Foundation::{CloseHandle, LPARAM, LRESULT, WPARAM};
-use windows::Win32::System::Threading::{EVENT_MODIFY_STATE, GetCurrentThreadId, OpenEventW, SetEvent};
+use windows::Win32::System::Threading::{
+    EVENT_MODIFY_STATE, GetCurrentThread, GetCurrentThreadId, OpenEventW, SetEvent, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     ASFW_ANY, AllowSetForegroundWindow, CallNextHookEx, DispatchMessageW, GetMessageW, HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_ALTDOWN, MSG,
-    PostThreadMessageW, SetWindowsHookExW, WH_KEYBOARD_LL, WM_KEYDOWN, WM_QUIT, WM_SYSKEYDOWN, WM_TIMER,
+    PostThreadMessageW, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_KEYDOWN, WM_QUIT, WM_SYSKEYDOWN, WM_TIMER,
 };
 use windows::core::w;
 
@@ -104,12 +106,18 @@ pub fn spawn_for_shell(shell: u32, log_line: fn(&str)) -> Result<Hook, String> {
         .spawn(move || {
             // Dropped when the thread ends (`Hook::end`).
             let _alive = alive;
+            // WH_KEYBOARD_LL sits on every keystroke in every program; keep the pump above normal
+            // background work so CPU load never adds typing latency or trips LowLevelHooksTimeout.
+            // SAFETY: adjusts this thread's own priority.
+            let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
             // SAFETY: installs a hook on this thread, which then pumps messages for it.
-            let hook = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook), None, 0) };
-            if let Err(e) = hook {
-                let _ = tx.send(Err(format!("hook not installed: {e}")));
-                return;
-            }
+            let hook = match unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook), None, 0) } {
+                Ok(h) => h,
+                Err(e) => {
+                    let _ = tx.send(Err(format!("hook not installed: {e}")));
+                    return;
+                }
+            };
             // SAFETY: plain query of this thread's id.
             THREAD.store(unsafe { GetCurrentThreadId() }, Relaxed);
             let _ = tx.send(Ok(()));
@@ -139,6 +147,8 @@ pub fn spawn_for_shell(shell: u32, log_line: fn(&str)) -> Result<Hook, String> {
                 }
                 unsafe { DispatchMessageW(&msg) };
             }
+            // SAFETY: removes the hook installed by this thread before replaying held keys.
+            let _ = unsafe { UnhookWindowsHookEx(hook) };
             hold::end();
         })
         .map_err(|e| format!("hook thread: {e}"))?;
@@ -265,7 +275,7 @@ fn key(vk: u32, down: bool, alt: bool) -> Option<LRESULT> {
                 ALT_MASK.store(!ALT_MASK_OFF.load(Relaxed), Relaxed);
             }
         } else {
-            log(&format!("{cmd:?} has no owner, Win+{vk:#x} passed through"));
+            crate::activate::log_no_owner(cmd, vk);
         }
         return handled.then(|| swallow(vk));
     }
@@ -297,15 +307,12 @@ fn escape() -> bool {
             Ok(h) => {
                 let r = SetEvent(h);
                 let _ = CloseHandle(h);
-                r.map_err(|e| e.to_string())
+                r.map_err(|e| e.code())
             }
-            Err(e) => Err(e.to_string()),
+            Err(e) => Err(e.code()),
         }
     };
-    match &set {
-        Ok(()) => log("Ctrl+Alt+Shift+F12: guard fallback requested"),
-        Err(e) => log(&format!("Ctrl+Alt+Shift+F12: no guard ({e})")),
-    }
+    crate::activate::log_escape(set.err());
     set.is_ok()
 }
 
@@ -328,7 +335,7 @@ fn release_masked(released: u32, extended: bool) -> bool {
     // SAFETY: SendInput reads the three INPUTs from a live array.
     let sent = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
     if sent != inputs.len() as u32 {
-        log(&format!("masked key up for {released:#x} not sent ({sent} of 3): the real one goes through"));
+        crate::activate::log_masked_not_sent(released, sent);
         return false;
     }
     true
@@ -379,6 +386,6 @@ fn post(cmd: Command, arg: isize) -> bool {
 fn grant() {
     // SAFETY: plain call.
     if let Err(e) = unsafe { AllowSetForegroundWindow(ASFW_ANY) } {
-        log(&format!("AllowSetForegroundWindow: {e}"));
+        crate::activate::log_grant_err(e.code());
     }
 }

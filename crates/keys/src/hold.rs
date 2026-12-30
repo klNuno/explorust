@@ -41,7 +41,12 @@ mod win {
         /// The timer that ends the hold; 0 when no key is held back.
         static TIMER: Cell<usize> = const { Cell::new(0) };
         static KEYS: RefCell<Vec<INPUT>> = const { RefCell::new(Vec::new()) };
+        /// Retained scratch buffer swapped with `KEYS` on `end()` so both keep capacity across
+        /// cycles and `take()` inside WH_KEYBOARD_LL never allocates.
+        static SCRATCH: RefCell<Vec<INPUT>> = const { RefCell::new(Vec::new()) };
     }
+
+    const INITIAL_CAPACITY: usize = 32;
 
     /// Keeps the key when keys are held back.
     pub fn take(kb: &KBDLLHOOKSTRUCT) -> bool {
@@ -62,6 +67,13 @@ mod win {
     }
 
     pub fn start() {
+        KEYS.with(|k| {
+            let mut k = k.borrow_mut();
+            if k.capacity() < INITIAL_CAPACITY {
+                let need = INITIAL_CAPACITY.saturating_sub(k.len());
+                k.reserve(need);
+            }
+        });
         // SAFETY: a timer of this thread, set again when it already runs.
         TIMER.set(unsafe { SetTimer(None, TIMER.get(), LIMIT_MS, None) });
         if TIMER.get() == 0 {
@@ -78,15 +90,22 @@ mod win {
             // SAFETY: the timer set above.
             let _ = unsafe { KillTimer(None, timer) };
         }
-        let keys = KEYS.with(|k| k.take());
-        if keys.is_empty() {
+        let empty = KEYS.with(|k| k.borrow().is_empty());
+        if empty {
             return;
         }
-        // SAFETY: a slice of initialised inputs.
-        let sent = unsafe { SendInput(&keys, size_of::<INPUT>() as i32) };
-        if sent as usize != keys.len() {
-            crate::hook::log_line(&format!("held keys: {sent} of {} events sent on", keys.len()));
-        }
+        // Swap out of `KEYS` before `SendInput` so `KEYS` is unborrowed if anything re-enters.
+        SCRATCH.with(|s| {
+            let mut scratch = s.borrow_mut();
+            scratch.clear();
+            KEYS.with(|k| std::mem::swap(&mut *k.borrow_mut(), &mut *scratch));
+            // SAFETY: a slice of initialised inputs.
+            let sent = unsafe { SendInput(&scratch, size_of::<INPUT>() as i32) };
+            if sent as usize != scratch.len() {
+                crate::hook::log_line(&format!("held keys: {sent} of {} events sent on", scratch.len()));
+            }
+            scratch.clear();
+        });
     }
 }
 
