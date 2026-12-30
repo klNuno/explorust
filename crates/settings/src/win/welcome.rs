@@ -45,7 +45,8 @@ impl Window {
     /// On the step of the keys, in front, asks the guard to confirm them instead of leaving.
     pub(super) fn rehearse(&mut self) {
         let real = self.heard.is_some_and(|at| at.elapsed() < REAL);
-        if self.model.page != Page::Welcome(Step::Keys) || !self.active || real {
+        // One at a time: the one that ends takes back what both ask of the guard.
+        if self.practice.is_some() || self.model.page != Page::Welcome(Step::Keys) || !self.active || real {
             return;
         }
         let since = self.armed.filter(|armed| armed.last.elapsed() < practice::UNSEEN).map_or_else(Instant::now, |armed| armed.since);

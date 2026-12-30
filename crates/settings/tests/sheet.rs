@@ -180,7 +180,7 @@ fn model(page: Page, fr: bool) -> Model {
         accent: (0x8B, 0x5C, 0xF6),
         light: false,
         zoomed: false,
-        update: Update::Current,
+        update: Update::Current(env!("CARGO_PKG_VERSION").into()),
         rehearsal: Rehearsal::None,
         held: [false; 4],
         clock: ("14:32".into(), "30/12/2026".into()),

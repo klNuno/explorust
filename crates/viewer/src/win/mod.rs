@@ -296,7 +296,7 @@ fn window(path: Option<String>, dev: std::sync::mpsc::Receiver<windows_core::Res
             if !dir.is_empty() {
                 let slot = a.folder_slot.clone();
                 let target = a.hwnd.0 as usize;
-                let _ = std::thread::Builder::new().name("viewer-folder".into()).spawn(move || {
+                let started = std::thread::Builder::new().name("viewer-folder".into()).spawn(move || {
                     use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
                     let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
                     // Pass a null HWND from the background STA so shell enumeration never attempts cross-thread UI.
@@ -307,6 +307,7 @@ fn window(path: Option<String>, dev: std::sync::mpsc::Receiver<windows_core::Res
                     *slot.lock().unwrap() = Some((dir, list));
                     let _ = PostMessageW(Some(HWND(target as _)), WM_FOLDER, WPARAM(0), LPARAM(0));
                 });
+                a.listed = started.is_err();
             }
         });
         let mut msg = MSG::default();
@@ -519,6 +520,27 @@ impl App {
         self.paint();
     }
 
+    /// Takes the full image its thread left, if it is there and still the one on screen.
+    fn take_decoded(&mut self) {
+        let got = self.slot.lock().unwrap().take();
+        let Some((_, decoded)) = got.filter(|(epoch, _)| *epoch == self.epoch) else { return };
+        let view = self.view;
+        self.take(decoded);
+        if !view.fit {
+            self.view = view;
+        }
+        self.paint();
+        self.pending_full = false;
+        self.prefetch();
+    }
+
+    /// What came while a dialog was open: its loop dispatches WM_DECODED and WM_FOLDER while this App
+    /// is borrowed, and they are dropped.
+    fn after_dialog(&mut self) {
+        self.take_decoded();
+        self.take_folder();
+    }
+
     /// Takes the folder list its thread left, if it is there.
     fn take_folder(&mut self) {
         let Some((dir, list)) = self.folder_slot.lock().unwrap().take() else { return };
@@ -575,8 +597,7 @@ impl App {
             Prev => self.browse(false),
             Next => self.browse(true),
         }
-        // A dialog dispatches WM_FOLDER while this App is borrowed, and the message is dropped.
-        self.take_folder();
+        self.after_dialog();
     }
 }
 
@@ -623,22 +644,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 LRESULT(0)
             }
             WM_DECODED => {
-                with(|a| {
-                    let got = a.slot.lock().unwrap().take();
-                    if let Some((epoch, d)) = got
-                        && epoch == a.epoch
-                    {
-                        let fit = a.view.fit;
-                        let v = a.view;
-                        a.take(d);
-                        if !fit {
-                            a.view = v;
-                        }
-                        a.paint();
-                        a.pending_full = false;
-                        a.prefetch();
-                    }
-                });
+                with(App::take_decoded);
                 LRESULT(0)
             }
             WM_FOLDER => {
@@ -691,7 +697,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     match key {
                         VK_LEFT => a.browse(false),
                         VK_RIGHT => a.browse(true),
-                        VK_DELETE => a.delete(),
+                        VK_DELETE => a.act(paint::Button::Delete),
                         VK_F11 => a.toggle_full(),
                         VK_ESCAPE if a.fullscreen() => a.toggle_full(),
                         VK_ADD | VK_OEM_PLUS => a.zoom(1.25, cx, cy),
@@ -787,6 +793,15 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         let dark: i32 = (!l) as i32;
                         let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as _, 4);
                         a.paint();
+                    }
+                });
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+            WM_CLOSE => {
+                // A Delete that still waits for the folder's list is not lost with the window.
+                with(|a| {
+                    if std::mem::take(&mut a.delete_asked) {
+                        actions::recycle(a.hwnd, &a.path);
                     }
                 });
                 DefWindowProcW(hwnd, msg, wp, lp)

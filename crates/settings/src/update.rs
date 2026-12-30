@@ -6,7 +6,8 @@ use serde_json::Value;
 #[derive(Clone, Debug, PartialEq)]
 pub enum Update {
     Checking,
-    Current,
+    /// The version installed is the latest one.
+    Current(String),
     Available { version: String, size: u64 },
     Working { version: String, step: Step, done: f32 },
     /// The version that was just installed.
@@ -35,7 +36,7 @@ pub fn status(text: &str) -> Update {
     let Ok(v) = serde_json::from_str::<Value>(text.trim()) else { return Update::Failed(None) };
     let read = |name| v.get(name).and_then(Value::as_str).and_then(version);
     match (read("installed"), read("latest")) {
-        (Some(installed), Some(latest)) if installed == latest => Update::Current,
+        (Some(installed), Some(latest)) if installed == latest => Update::Current(latest),
         (Some(_), Some(version)) => Update::Available { version, size: v.get("size").and_then(Value::as_u64).unwrap_or(0) },
         _ => Update::Failed(None),
     }
@@ -94,7 +95,7 @@ mod tests {
 
     #[test]
     fn the_status_says_what_is_there_to_install() {
-        assert_eq!(status(r#"{"installed":"0.2.4","latest":"0.2.4","size":0,"notes":""}"#), Update::Current);
+        assert_eq!(status(r#"{"installed":"0.2.4","latest":"0.2.4","size":0,"notes":""}"#), Update::Current("0.2.4".into()));
         let newer = "{\"installed\":\"0.2.4\",\"latest\":\"0.2.5\",\"size\":4100000,\"notes\":\"a \\\"b\\\"\\n\"}\r\n";
         assert_eq!(status(newer), Update::Available { version: "0.2.5".into(), size: 4_100_000 });
         for bad in ["", "{", "[]", r#"{"error":"no network"}"#, r#"{"installed":"0.2.4","latest":"0.2.5 --evil"}"#] {

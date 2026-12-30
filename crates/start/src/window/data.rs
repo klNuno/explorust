@@ -6,9 +6,13 @@ use crate::{avatar, layout as L, log, refresh::{self, Refresh}, sources};
 use shelldata::Image;
 use std::cell::{Cell, RefCell};
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
-use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
+use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, KillTimer, PostMessageW, SetTimer, WM_APP};
+
+/// The first picture is drawn this long after the logon, before Start is opened.
+pub(super) const AHEAD_TIMER: usize = 2;
+const AHEAD_MS: u32 = 15_000;
 
 pub(super) const WM_LOADED: u32 = WM_APP + 1;
 pub(super) const WM_APPLY_DATA: u32 = WM_APP + 4;
@@ -115,6 +119,25 @@ pub(super) fn loaded(loaded: Loaded) {
     apply();
 }
 
+/// Sizes and draws the hidden Start, so that its first opening only shows it. Not when the bar in our
+/// taskbar's place answers the Windows key: its picture would stay in memory for nothing.
+pub(super) fn draw_ahead() {
+    with(|s| {
+        let mut r = RECT::default();
+        // SAFETY: our own timer and window.
+        let sized = unsafe {
+            let _ = KillTimer(Some(s.hwnd), AHEAD_TIMER);
+            GetClientRect(s.hwnd, &mut r).is_ok() && r.right > 1 && r.bottom > 1
+        };
+        if !sized || s.shown || s.surface_size != (1, 1) || bus::yielded::wants(bus::yielded::WIN_TAP) {
+            return;
+        }
+        if let Err(e) = s.resize_surface(r.right as u32, r.bottom as u32).and_then(|()| s.draw()) {
+            log::line(&format!("start drawn ahead: {e}"));
+        }
+    });
+}
+
 pub(super) fn apply_later(hwnd: HWND) {
     if PENDING.with(|p| p.borrow().is_some()) {
         // SAFETY: lets the picked choice finish with the rows it was offered for.
@@ -151,6 +174,8 @@ pub(super) fn apply() {
         s.set_picture(snapshot.picture.as_ref());
         if first {
             s.warm();
+            // SAFETY: a timer of our own window, on its thread.
+            unsafe { SetTimer(Some(s.hwnd), AHEAD_TIMER, AHEAD_MS, None) };
             if s.shown && s.geometry.rows != L::rows_for(s.pinned().len()) {
                 position::queue_rescale(s.hwnd);
             }

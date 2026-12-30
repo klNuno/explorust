@@ -107,9 +107,25 @@ pub(super) unsafe fn message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Op
     }
 }
 
+/// Dark menus, as the window is in both of Windows' themes: `SetPreferredAppMode`, which uxtheme
+/// exports by number since Windows 10 1903.
+fn dark_menus() {
+    use windows::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
+    type SetPreferredAppMode = unsafe extern "system" fn(i32) -> i32;
+    const FORCE_DARK: i32 = 2;
+    // SAFETY: a system library that stays loaded; the export takes a number and returns the old one.
+    unsafe {
+        let Ok(uxtheme) = LoadLibraryExW(w!("uxtheme.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) else { return };
+        if let Some(set) = GetProcAddress(uxtheme, windows_core::PCSTR(135 as *const u8)) {
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, SetPreferredAppMode>(set)(FORCE_DARK);
+        }
+    }
+}
+
 /// The menu a caption has. Windows only gives its own to a window with its own buttons.
 fn menu(hwnd: HWND, at: POINT) {
     let fr = french();
+    dark_menus();
     // SAFETY: a menu made, shown and freed here; the strings outlive the calls that copy them.
     unsafe {
         let Ok(menu) = CreatePopupMenu() else { return };

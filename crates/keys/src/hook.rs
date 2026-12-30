@@ -350,11 +350,11 @@ fn rehearsal() -> bool {
 /// Whether nobody has Ctrl+Alt+Shift+F12 as a hotkey: the thread of the guard that would tell a
 /// rehearsal is then gone.
 fn combination_free() -> bool {
-    use windows::Win32::UI::Input::KeyboardAndMouse::{MOD_ALT, MOD_CONTROL, MOD_SHIFT, RegisterHotKey, UnregisterHotKey};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey, UnregisterHotKey};
     const ID: i32 = 1;
     // SAFETY: a hotkey of this thread, given back at once.
     unsafe {
-        let free = RegisterHotKey(None, ID, MOD_CONTROL | MOD_ALT | MOD_SHIFT, VK_F12).is_ok();
+        let free = RegisterHotKey(None, ID, MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, VK_F12).is_ok();
         if free {
             let _ = UnregisterHotKey(None, ID);
         }

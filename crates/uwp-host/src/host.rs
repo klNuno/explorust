@@ -1172,6 +1172,8 @@ fn run_host_with_parent(
                 unsafe {
                     match next_ms {
                         Some(ms) => _ = SetTimer(Some(shell_window.window), HOST_TIMER, ms, None),
+                        // Asked for during this pass: its wake may be lost too, and the timer is the way back.
+                        None if HOST_WAKE_PENDING.get() => {}
                         None => _ = KillTimer(Some(shell_window.window), HOST_TIMER),
                     }
                 }

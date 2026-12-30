@@ -254,12 +254,17 @@ fn apply(layout: usize, zone: usize) {
     let Some((target, rect, work)) = with(|s| (s.target, s.layouts[layout][zone], s.work)) else { return };
     hide(false);
     let t = Instant::now();
-    let how = snap_to(target, rect, work);
-    let fg = activate::activate(target);
-    log::line(&format!(
-        "snap: {:?} to layout {} zone {} ({rect:?}): {how} in {:.1} ms, focus via {fg}",
-        wl::title(target), layout + 1, zone + 1, t.elapsed().as_secs_f32() * 1000.0
-    ));
+    let raw = target.0 as isize;
+    // Placing a window waits for its program: one that just froze must not hold Alt+Tab.
+    let _ = std::thread::Builder::new().name("switcher-snap".into()).spawn(move || {
+        let target = HWND(raw as _);
+        let how = snap_to(target, rect, work);
+        let fg = activate::activate(target);
+        log::line(&format!(
+            "snap: {:?} to layout {} zone {} ({rect:?}): {how} in {:.1} ms, focus via {fg}",
+            wl::title(target), layout + 1, zone + 1, t.elapsed().as_secs_f32() * 1000.0
+        ));
+    });
 }
 
 fn keyboard(key: VIRTUAL_KEY, repeated: bool) -> bool {

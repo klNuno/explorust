@@ -156,7 +156,7 @@ impl Pen<'_> {
         let newer = |v: &str| format!("{} {v}", tr(fr, "Update to", "Passer à la"));
         let (text, button) = match &self.m.update {
             Update::Checking => (tr(fr, "Looking for a newer version", "Recherche d’une nouvelle version").to_string(), None),
-            Update::Current => (tr(fr, "This is the latest version.", "C’est la dernière version.").into(), None),
+            Update::Current(_) => (tr(fr, "This is the latest version.", "C’est la dernière version.").into(), None),
             Update::Available { version, size } => {
                 let size = crate::update::size(*size, fr);
                 (format!("{version} {}, {size}.", tr(fr, "is available", "est disponible")), Some((newer(version), Action::Update)))
@@ -197,7 +197,7 @@ impl Pen<'_> {
         }
         let line = |y: f32, h: f32| Rect::new(r.x, r.y + y, right - r.x, h);
         // The program that ran the update stays the old one until its window closes.
-        let own = if let Update::Updated(version) = &self.m.update { version } else { env!("CARGO_PKG_VERSION") };
+        let own = if let Update::Updated(version) | Update::Current(version) = &self.m.update { version } else { env!("CARGO_PKG_VERSION") };
         self.label(&format!("explorust {own}"), Font::Title, line(12.0, 30.0), kit::TEXT);
         self.label(&text, Font::Small, line(42.0, 20.0), kit::TEXT_SECOND);
     }

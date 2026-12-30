@@ -7,7 +7,7 @@ use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, GetCl
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows_core::PCWSTR;
+use windows_core::{Interface, PCWSTR};
 
 pub(super) fn popup(hwnd: HWND, items: &[(u32, &str, bool)], at: POINT) -> u32 {
     unsafe {
@@ -66,18 +66,21 @@ pub fn set_view(v: &IFolderView2, index: usize) -> windows_core::Result<()> {
 
 /// Selects the items `wanted` keeps, told whether each was selected.
 pub fn select(v: &IFolderView2, wanted: impl Fn(bool) -> bool) -> windows_core::Result<()> {
-    // All and none do not depend on what each item was; -1 applies to every item in one call.
-    if wanted(true) == wanted(false) {
-        let flags = if wanted(false) { SVSI_SELECT } else { SVSI_DESELECT }.0 as u32;
-        return unsafe { v.SelectItem(-1, flags) };
+    if !wanted(true) && !wanted(false) {
+        // No item, and every other one deselected: one call for the whole folder.
+        let view: IShellView = v.cast()?;
+        return unsafe { view.SelectItem(std::ptr::null(), SVSI_DESELECTOTHERS.0 as u32) };
     }
     // SAFETY: calls on a live view; the ID list it hands out is freed after its use.
     unsafe {
         for i in 0..v.ItemCount(SVGIO_ALLVIEW)? {
-            let item = v.Item(i)?;
-            let state = v.GetSelectionState(item);
-            CoTaskMemFree(Some(item as _));
-            let on = wanted(state.is_ok_and(|state| state & SVSI_SELECT.0 as u32 != 0));
+            // Every item, whatever it was: no need to ask what it was.
+            let on = wanted(true) && wanted(false) || {
+                let item = v.Item(i)?;
+                let state = v.GetSelectionState(item);
+                CoTaskMemFree(Some(item as _));
+                wanted(state.is_ok_and(|state| state & SVSI_SELECT.0 as u32 != 0))
+            };
             v.SelectItem(i, if on { SVSI_SELECT } else { SVSI_DESELECT }.0 as u32)?;
         }
     }

@@ -1873,6 +1873,10 @@ impl Frame {
             Ok(true) => {
                 t.show_results(true);
                 log::line(&format!("tab {}: search presented", t.id));
+                // Enter came before the results: the keyboard waits in the folder they now cover.
+                if t.folder_has_focus() {
+                    self.focus_view();
+                }
             }
             Err(e) => {
                 log::line(&format!("tab {}: search in {:?} failed: {e}", t.id, t.path));
