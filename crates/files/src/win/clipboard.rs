@@ -150,6 +150,12 @@ pub fn can_paste() -> bool {
     if let Some(cut) = local_cut {
         return !cut.consumed();
     }
+    thread_local! {
+        static FORMAT_CACHE: std::cell::Cell<Option<(u32, bool)>> = const { std::cell::Cell::new(None) };
+    }
+    if let Some((cached, available)) = FORMAT_CACHE.with(|c| c.get()) && cached == sequence {
+        return available;
+    }
     static SHELL_FORMATS: OnceLock<[u32; 3]> = OnceLock::new();
     let formats = SHELL_FORMATS.get_or_init(|| {
         [
@@ -159,10 +165,12 @@ pub fn can_paste() -> bool {
         ]
         .map(|name| data::format(name).map_or(0, |format| format.cfFormat as u32))
     });
-    (unsafe { IsClipboardFormatAvailable(data::CF_HDROP as u32).is_ok() })
+    let available = (unsafe { IsClipboardFormatAvailable(data::CF_HDROP as u32).is_ok() })
         || formats
             .iter()
-            .any(|&format| format != 0 && unsafe { IsClipboardFormatAvailable(format).is_ok() })
+            .any(|&format| format != 0 && unsafe { IsClipboardFormatAvailable(format).is_ok() });
+    FORMAT_CACHE.with(|c| c.set(Some((sequence, available))));
+    available
 }
 
 pub fn release() {

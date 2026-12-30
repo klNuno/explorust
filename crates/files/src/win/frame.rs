@@ -19,7 +19,7 @@ use crate::restyle::Restyle;
 use crate::win::shell::{self, Pidl};
 use crate::win::tab::{self, Tab};
 use crate::win::input::{self, BrowserInput};
-use crate::win::{address, breadcrumb, clipboard, drops, folder_options, log, menus, operations, search, share, shellwindows, tree};
+use crate::win::{address, breadcrumb, clipboard, drops, folder_options, icons, log, menus, operations, search, share, shellwindows, tree};
 use render::style::{self, Native, Part, WindowStyle};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -97,13 +97,13 @@ fn resolve_new_tab(hwnd: HWND, folder: crate::start_folder::StartFolder, queue: 
         log::line(&format!("new tab: no resolver thread: {e}"));
     }
 }
-const TIMER_SEARCH: usize = 2;
 const TIMER_CLIPBOARD_NOTICE: usize = 3;
 const TIMER_ADDRESS_SCROLL: usize = 4;
 const TIMER_TIP: usize = 5;
 const TIMER_REVEAL: usize = 6;
-const SEARCH_DELAY_MS: u32 = 125;
 const ADDRESS_SCROLL_INTERVAL_MS: u32 = 30;
+
+type DetailsKey = (usize, usize, Option<Pidl>, i32, render::style::roles::Roles, (i32, i32, u32));
 
 pub struct Frame {
     pub hwnd: HWND,
@@ -137,8 +137,9 @@ pub struct Frame {
     extras: Vec<Extra>,
     extras_for: Option<extras::Made>,
     extra_spans: Vec<L::HitSpan>,
+    extra_spans_width: Option<u32>,
+    details_for: Option<DetailsKey>,
     selection_changes: usize,
-    search_timer: bool,
     search_worker: Option<search::Worker>,
     operations: Option<operations::Worker>,
     clipboard_notice: Option<menu::TrackingTip>,
@@ -155,6 +156,8 @@ pub struct Frame {
     wheel_rest: i32,
     s: &'static Strings,
     icons: HashMap<usize, ID2D1Bitmap1>,
+    icon_cache: icons::Cache<ID2D1Bitmap1>,
+    icon_worker: Option<icons::Worker>,
     window_active: bool,
     tracking: bool,
     parked: bool,
@@ -179,7 +182,12 @@ struct FrameSlot {
     navigation_wake: Cell<bool>,
     search_wake: Cell<bool>,
     crumb_wake: Cell<bool>,
+    icon_wake: Cell<bool>,
     operation_wake: Cell<Option<usize>>,
+    /// Coalesced selection-change wake: stores the browser id while a MSG_SELECTION is queued.
+    selection_wake: Cell<Option<usize>>,
+    /// A selection-change message that arrived while the frame was borrowed.
+    selection_deferred: Cell<Option<usize>>,
     /// A style change that arrived while the frame was borrowed (a nested menu or COM loop).
     restyle: Restyle,
     /// A new tab's wake that arrived while the frame was borrowed.
@@ -201,8 +209,14 @@ impl FrameSlot {
         if self.crumb_wake.replace(false) {
             unsafe { let _ = PostMessageW(Some(hwnd), breadcrumb::MSG_CHILDREN, WPARAM(0), LPARAM(0)); }
         }
+        if self.icon_wake.replace(false) {
+            unsafe { let _ = PostMessageW(Some(hwnd), icons::MSG_ICON, WPARAM(0), LPARAM(0)); }
+        }
         if let Some(worker) = self.operation_wake.take() {
             unsafe { let _ = PostMessageW(Some(hwnd), operations::MSG_OPERATION, WPARAM(worker), LPARAM(0)); }
+        }
+        if let Some(browser_id) = self.selection_deferred.take() {
+            unsafe { let _ = PostMessageW(Some(hwnd), tab::MSG_SELECTION, WPARAM(browser_id), LPARAM(0)); }
         }
         if self.new_tab_wake.replace(false) {
             unsafe { let _ = PostMessageW(Some(hwnd), MSG_NEW_TAB, WPARAM(0), LPARAM(0)); }
@@ -414,8 +428,9 @@ pub fn create(place: &Pidl, x: i32, y: i32, reload_folder: Arc<Mutex<Option<Stri
             extras: Vec::new(),
             extras_for: None,
             extra_spans: Vec::new(),
+            extra_spans_width: None,
+            details_for: None,
             selection_changes: 0,
-            search_timer: false,
             search_worker: None,
             operations: None,
             clipboard_notice: None,
@@ -428,6 +443,8 @@ pub fn create(place: &Pidl, x: i32, y: i32, reload_folder: Arc<Mutex<Option<Stri
             wheel_rest: 0,
             s,
             icons: HashMap::new(),
+            icon_cache: icons::Cache::default(),
+            icon_worker: None,
             window_active: false,
             tracking: false,
             parked: true,
@@ -443,7 +460,10 @@ pub fn create(place: &Pidl, x: i32, y: i32, reload_folder: Arc<Mutex<Option<Stri
         let rc = Rc::new(FrameSlot {
             frame: RefCell::new(frame), navigation_wake: Cell::new(false), search_wake: Cell::new(false),
             crumb_wake: Cell::new(false),
+            icon_wake: Cell::new(false),
             operation_wake: Cell::new(None),
+            selection_wake: Cell::new(None),
+            selection_deferred: Cell::new(None),
             restyle: Restyle::default(),
             new_tab_wake: Cell::new(false),
             minimized: Cell::new(false),
@@ -472,15 +492,28 @@ pub enum Preparation {
     Failed,
 }
 
-/// Rebuild the initial tab while keeping its prepared frame hidden.
-pub fn retarget_spare(hwnd: HWND, place: &Pidl, requested: Instant) -> bool {
+/// Retarget the initial tab while keeping its prepared frame and ExplorerBrowser alive.
+pub fn retarget_spare(hwnd: HWND, place: &Pidl, selection: Option<Pidl>, requested: Instant) -> bool {
     with(hwnd, |f| {
         f.parked = true;
         f.initial_view_themed = false;
+        f.initial_navigation_failed = false;
         f.opened = Some(requested);
-        f.tabs.clear();
+        f.select = selection;
         f.icons.clear();
         f.active = 0;
+        if let Some(tab) = f.tabs.first_mut() {
+            tab.history.clear();
+            tab.title.clear();
+            tab.crumbs.clear();
+            tab.item = None;
+            tab.path = None;
+            tab.clear_search(false);
+            if tab.browse(place).is_ok() {
+                return true;
+            }
+        }
+        f.tabs.clear();
         f.add_tab(place).is_ok()
     }).unwrap_or(false)
 }
@@ -553,7 +586,10 @@ fn cloak(hwnd: HWND, hide: bool) {
 
 /// Selects `item` (absolute) once the active tab shows its folder.
 pub fn select_after(hwnd: HWND, item: Pidl) {
-    with(hwnd, |f| f.select = Some(item));
+    with(hwnd, |f| {
+        f.select = Some(item);
+        f.select_pending();
+    });
 }
 
 /// The file system path (if any) and the display name of the folder `hwnd` shows.
@@ -587,6 +623,16 @@ pub fn browse_tab_later(hwnd: HWND, id: usize, place: Pidl) {
 pub fn browser_navigated(hwnd: HWND, id: usize, event: tab::Navigation) {
     if unsafe { PostMessageW(Some(hwnd), tab::MSG_NAVIGATION, WPARAM(0), LPARAM(0)) }.is_ok() {
         NAVIGATION.with(|pending| pending.borrow_mut().push((hwnd, id, event)));
+    }
+}
+
+/// Coalesces rapid selection notifications so a multi-item change repaints the chrome once.
+pub fn selection_changed(hwnd: HWND, browser_id: usize) {
+    let should_post = find(hwnd).is_none_or(|slot| slot.selection_wake.replace(Some(browser_id)).is_none());
+    if should_post {
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), tab::MSG_SELECTION, WPARAM(browser_id), LPARAM(0));
+        }
     }
 }
 
@@ -845,7 +891,7 @@ impl Frame {
             t.show(true);
         }
         self.sync_edit();
-        self.submit_search();
+        self.submit_search(true);
         self.title();
         self.tell_list();
     }
@@ -876,7 +922,7 @@ impl Frame {
         }
         self.sync_edit();
         if active_closed {
-            self.submit_search();
+            self.submit_search(true);
             self.tell_list();
         }
         self.title();
@@ -914,7 +960,11 @@ impl Frame {
         let (applied, plan) = style::settled(self.hwnd, Part::Files);
         let roles = render::style::roles::Roles::of(&plan);
         self.canvas.set_roles(roles);
-        let extra_spans = chrome::extra_spans(&self.canvas, w, self.s, &self.extras);
+        let width_bits = w.to_bits();
+        if self.extra_spans_width != Some(width_bits) {
+            self.extra_spans = chrome::extra_spans(&self.canvas, w, self.s, &self.extras);
+            self.extra_spans_width = Some(width_bits);
+        }
         let view = chrome::View {
             w,
             bottom: L::chrome_bottom(k),
@@ -940,7 +990,7 @@ impl Frame {
             create,
             ready,
             details: self.details.is_some(),
-            extras: &extra_spans,
+            extras: &self.extra_spans,
             window_active: self.window_active,
             maximized: unsafe { IsZoomed(self.hwnd) }.as_bool(),
             s: self.s,
@@ -952,18 +1002,28 @@ impl Frame {
             log::line(&format!("draw failed: {e}"));
         }
         let stops = if full_screen { Vec::new() } else { view.stops() };
-        spans.extend_from_slice(&extra_spans);
+        spans.extend_from_slice(&self.extra_spans);
         self.spans = spans;
-        self.extra_spans = extra_spans;
         self.stops = stops;
         if let Some(pane) = self.details.as_mut() {
-            let detail_item = match selected {
-                0 => t.and_then(|tab| tab.item.clone()),
-                1 => t.and_then(Tab::shell_view).as_ref().and_then(shell::single_selection),
-                _ => None,
-            };
-            if let Err(error) = pane.draw(detail_item.as_ref(), selected, roles, self.s) {
-                log::line(&format!("details draw failed: {error}"));
+            let details_key = (
+                t.map_or(0, |tab| tab.browser().id),
+                self.selection_changes,
+                t.and_then(|tab| tab.history.current().cloned()),
+                selected,
+                roles,
+                self.laid_out,
+            );
+            if self.details_for.as_ref() != Some(&details_key) {
+                let detail_item = match selected {
+                    0 => t.and_then(|tab| tab.item.clone()),
+                    1 => t.and_then(Tab::shell_view).as_ref().and_then(shell::single_selection),
+                    _ => None,
+                };
+                match pane.draw(detail_item.as_ref(), selected, roles, self.s) {
+                    Ok(()) => self.details_for = Some(details_key),
+                    Err(error) => log::line(&format!("details draw failed: {error}")),
+                }
             }
         }
     }
@@ -1575,7 +1635,7 @@ impl Frame {
             VK_RETURN => {
                 if searching {
                     self.end_edit();
-                    self.submit_search();
+                    self.submit_search(true);
                     self.focus_view();
                 } else {
                     let text = self.addresses.selected().map(str::to_owned).unwrap_or_else(|| e.text());
@@ -1715,10 +1775,6 @@ impl Frame {
     }
 
     fn cancel_search_work(&mut self) {
-        self.search_timer = false;
-        unsafe {
-            let _ = KillTimer(Some(self.hwnd), TIMER_SEARCH);
-        }
         if let Some(worker) = &self.search_worker {
             worker.cancel();
         }
@@ -1751,7 +1807,7 @@ impl Frame {
         if self.tab().is_none_or(|tab| tab.query == query) {
             return;
         }
-        self.suspend_search();
+        self.cancel_search_work();
         let tab = &mut self.tabs[self.active];
         let first = tab.query.is_empty();
         tab.query = query;
@@ -1759,20 +1815,13 @@ impl Frame {
         if first {
             self.tell_list();
         }
-        self.search_timer = unsafe { SetTimer(Some(self.hwnd), TIMER_SEARCH, SEARCH_DELAY_MS, None) } != 0;
-        if !self.search_timer {
-            self.submit_search();
-        }
+        self.submit_search(false);
     }
 
-    fn submit_search(&mut self) {
-        self.search_timer = false;
-        unsafe {
-            let _ = KillTimer(Some(self.hwnd), TIMER_SEARCH);
-        }
+    fn submit_search(&mut self, immediate: bool) {
         let Some(tab) = self.tabs.get_mut(self.active).filter(|tab| !tab.query.is_empty()) else { return };
         let Some(folder) = tab.history.current().cloned() else { return };
-        tab.invalidate_search(true);
+        tab.bump_search_generation();
         tab.begin_search();
         let request = search::Request {
             tab: tab.id,
@@ -1780,6 +1829,7 @@ impl Frame {
             folder,
             path: tab.path.clone(),
             query: tab.query.trim().to_owned(),
+            immediate,
         };
         if self.search_worker.is_none() {
             match search::Worker::new(self.hwnd) {
@@ -1830,14 +1880,24 @@ impl Frame {
     fn navigated(&mut self, id: usize, p: Pidl) {
         let active_id = self.tab().map(|t| t.id);
         let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) else { return };
+        let place = p.clone();
         t.navigated(p);
         log::line(&format!("tab {id}: displaying {:?}", t.path.as_deref().unwrap_or(&t.title)));
-        if let Some((w, h, px)) = &t.icon {
-            if let Ok(b) = self.canvas.bitmap(*w, *h, px) {
-                self.icons.insert(id, b);
+        let title = t.title.clone();
+        if let Some(cached) = self.icon_cache.get(&place).cloned() {
+            self.icons.insert(id, cached);
+        } else {
+            self.icons.remove(&id);
+            if self.icon_worker.is_none() {
+                match icons::Worker::new(self.hwnd) {
+                    Ok(worker) => self.icon_worker = Some(worker),
+                    Err(error) => log::line(&format!("icon worker failed: {error}")),
+                }
+            }
+            if let Some(worker) = &self.icon_worker {
+                worker.request(id, place);
             }
         }
-        let title = t.title.clone();
         if let Some(t0) = self.opened.take() {
             log::line(&format!(
                 "view ready on {title:?}: {:.1} ms after the open",
@@ -1850,6 +1910,22 @@ impl Frame {
             self.select_pending();
         }
         self.draw();
+    }
+
+    fn icon_results(&mut self) {
+        let Some(ready) = self.icon_worker.as_ref().map(icons::Worker::take_all) else { return };
+        let mut changed = false;
+        for icons::Ready { tab, place, image: (w, h, px) } in ready {
+            let Ok(bitmap) = self.canvas.bitmap(w, h, &px) else { continue };
+            self.icon_cache.insert(place.clone(), bitmap.clone());
+            if self.tabs.iter().any(|t| t.id == tab && t.history.current() == Some(&place)) {
+                self.icons.insert(tab, bitmap);
+                changed = true;
+            }
+        }
+        if changed {
+            self.draw();
+        }
     }
 
     fn drain_navigation(&mut self) {
@@ -2213,14 +2289,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 if !IsWindowVisible(hwnd).as_bool() {
                     return DefWindowProcW(hwnd, msg, wp, lp);
                 }
+                let active = (wp.0 & 0xffff) != 0;
                 let cookie = with(hwnd, |f| {
-                    f.window_active = (wp.0 & 0xffff) != 0;
+                    let changed = f.window_active != active;
+                    f.window_active = active;
                     f.hide_tip();
-                    f.draw();
+                    if changed {
+                        f.draw();
+                    }
                     f.sw_cookie
                 });
                 if let Some(Some(c)) = cookie {
-                    shellwindows::activated(c, (wp.0 & 0xffff) != 0);
+                    shellwindows::activated(c, active);
                 }
                 DefWindowProcW(hwnd, msg, wp, lp)
             }
@@ -2311,12 +2391,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 LRESULT(0)
             }
             tab::MSG_SELECTION => {
-                with(hwnd, |f| {
-                    if f.tab().is_some_and(|t| t.browser().id == wp.0) {
-                        f.selection_changes += 1;
-                        f.draw();
+                if let Some(slot) = find(hwnd) {
+                    let browser_id = slot.selection_wake.take().unwrap_or(wp.0);
+                    if slot.with(hwnd, |f| {
+                        if f.tab().is_some_and(|t| t.browser().id == browser_id) {
+                            f.selection_changes += 1;
+                            f.draw();
+                        }
+                    }).is_none() {
+                        slot.selection_deferred.set(Some(browser_id));
                     }
-                });
+                }
                 LRESULT(0)
             }
             MSG_COMMAND_MENU => {
@@ -2339,14 +2424,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 with(hwnd, |f| f.draw());
                 LRESULT(0)
             }
-            WM_TIMER if wp.0 == TIMER_SEARCH => {
-                with(hwnd, |f| {
-                    if f.search_timer {
-                        f.submit_search();
-                    }
-                });
-                LRESULT(0)
-            }
             search::MSG_RESULTS => {
                 if let Some(slot) = find(hwnd) && slot.with(hwnd, Frame::search_results).is_none() {
                     // A popup or COM call can dispatch this while the outer handler holds the
@@ -2365,6 +2442,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             breadcrumb::MSG_CHILDREN => {
                 if let Some(slot) = find(hwnd) && slot.with(hwnd, Frame::breadcrumb_results).is_none() {
                     slot.crumb_wake.set(true);
+                }
+                LRESULT(0)
+            }
+            icons::MSG_ICON => {
+                if let Some(slot) = find(hwnd) && slot.with(hwnd, Frame::icon_results).is_none() {
+                    slot.icon_wake.set(true);
                 }
                 LRESULT(0)
             }
@@ -2413,6 +2496,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     f.new_tabs.close();
                     f.operations.take();
                     f.search_worker.take();
+                    f.crumb_worker.take();
+                    f.icon_worker.take();
+                    f.addresses.shutdown();
+                    f.details.take();
+                    f.tip.take();
+                    f.clipboard_notice.take();
+                    f.sharing.take();
+                    f.icons.clear();
+                    f.icon_cache.clear();
                     f.tabs.clear();
                     f.reload_folder.lock().unwrap().take();
                     f.sw_cookie.take()

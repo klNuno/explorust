@@ -204,6 +204,15 @@ pub fn is_recycle_bin(folder: Option<&Pidl>) -> bool {
 
 /// The names of the selected files, a folder's empty. None past `most`.
 pub fn selected_names(view: &IShellView, most: usize) -> Option<Vec<String>> {
+    if let Ok(folder_view) = view.cast::<IFolderView2>() {
+        let count = unsafe { folder_view.ItemCount(SVGIO_SELECTION).unwrap_or(0) };
+        if count <= 0 {
+            return Some(Vec::new());
+        }
+        if count as usize > most {
+            return None;
+        }
+    }
     let Ok(items) = (unsafe { view.GetItemObject::<IShellItemArray>(SVGIO_SELECTION) }) else { return Some(Vec::new()) };
     unsafe {
         let count = items.GetCount().ok()?;
@@ -564,7 +573,6 @@ pub fn dark_children(root: HWND) {
 
 /// The icon of `item` as premultiplied BGRA at `px`.
 pub fn icon(item: &IShellItem, px: i32) -> Option<(u32, u32, Vec<u8>)> {
-    let img = shelldata::icons::icon_for_item(item, px)?;
-    Some((img.width, img.height, img.to_premultiplied_bgra()))
+    shelldata::icons::premultiplied_icon_for_item(item, px)
 }
 

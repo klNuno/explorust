@@ -227,14 +227,18 @@ fn nav_bar(c: &Canvas, v: &View) -> Vec<L::HitSpan> {
         let fill = if v.hover == Hit::Address { rgba(255, 255, 255, 0.0837) } else { CONTROL_FILL };
         c.round(rect(ax, L::BOX_TOP, ar - ax, L::BOX_H), L::BOX_RADIUS, fill);
         c.glyph(&c.sh.fonts.glyph16, '\u{E8B7}', L::ADDR_ICON_CX, L::NAV_CY, 16.0, TEXT);
-        let widths: Vec<f32> = v.crumbs.iter().map(|s| c.measure(f14, s)).collect();
+        let layouts: Vec<_> = v.crumbs.iter().map(|s| c.text_layout(f14, s, 1_000_000.0)).collect();
+        let widths: Vec<f32> = layouts.iter().map(|l| l.as_ref().map_or(0.0, |l| l.width())).collect();
         spans = L::breadcrumb_targets(&widths, ar);
         for &L::HitSpan { left, right, hit } in &spans {
             if let Some(f) = v.state(hit) {
                 c.round(rect(left, L::BOX_TOP + 3.0, right - left, L::BOX_H - 6.0), 4.0, f);
             }
             if let Hit::Crumb(i) = hit {
-                c.text(f14, v.crumbs[i], left + 6.0, right - 6.0, b, TEXT);
+                if let Some(layout) = &layouts[i] {
+                    layout.set_max_width((right - 6.0) - (left + 6.0));
+                    c.draw_layout(f14, layout, left + 6.0, b, TEXT);
+                }
             } else {
                 let glyph = if matches!(hit, Hit::CrumbAncestors(_)) { '\u{E76B}' } else { '\u{E76C}' };
                 c.glyph(&c.sh.fonts.glyph10, glyph, (left + right) * 0.5, L::NAV_CY, 10.0, TEXT);
@@ -267,7 +271,8 @@ fn editor(c: &Canvas, e: &LineEdit, x0: f32, x1: f32, baseline: f32, hint: &str,
     if s.is_empty() && !hint.is_empty() {
         c.text(f, hint, left, right, baseline, TEXT_DIM);
     }
-    let caret = c.caret_x(f, &s, e.caret_utf16());
+    let layout = c.text_layout(f, &s, 1_000_000.0);
+    let caret = layout.as_ref().map_or(0.0, |l| l.caret_x(e.caret_utf16()));
     let origin = left - scroll.unwrap_or_else(|| scroll_for_caret(caret, right - left));
     c.with_clip(rect(left, L::BOX_TOP, right - left, L::BOX_H), || {
         let selection = e.selection_utf16();
@@ -275,16 +280,18 @@ fn editor(c: &Canvas, e: &LineEdit, x0: f32, x1: f32, baseline: f32, hint: &str,
         // text in the text colour ([`render::style::roles::Roles::selection`]).
         let (fill, selected) = c.roles().selection(rgba_of(SELECTION), rgba_of(TEXT));
         let band = (!selection.is_empty()).then(|| {
-            let a = c.caret_x(f, &s, selection.start);
-            let b = c.caret_x(f, &s, selection.end);
+            let a = layout.as_ref().map_or(0.0, |l| l.caret_x(selection.start));
+            let b = layout.as_ref().map_or(0.0, |l| l.caret_x(selection.end));
             rect(origin + a.min(b), L::BOX_TOP + 7.0, (a - b).abs(), L::BOX_H - 14.0)
         });
         if let Some(band) = band {
             c.fill(band, Ink::Resolved(fill));
         }
-        c.text(f, &s, origin, origin + 1_000_000.0, baseline, TEXT);
-        if let Some(band) = band {
-            c.with_clip(band, || c.text(f, &s, origin, origin + 1_000_000.0, baseline, Ink::Resolved(selected)));
+        if let Some(layout) = &layout {
+            c.draw_layout(f, layout, origin, baseline, TEXT);
+            if let Some(band) = band {
+                c.with_clip(band, || c.draw_layout(f, layout, origin, baseline, Ink::Resolved(selected)));
+            }
         }
         if selection.is_empty() {
             c.fill(rect((origin + caret).round(), L::BOX_TOP + 8.0, 1.0, L::BOX_H - 16.0), TEXT);
@@ -309,10 +316,11 @@ pub fn address_hit(c: &Canvas, e: &LineEdit, width: f32, scroll: Option<f32>, x:
     let (left, right) = editor_bounds(L::ADDR_X, L::search_left(width) - 8.0, 0.0);
     let text = e.text();
     let font = &c.sh.fonts.ui14;
-    let scroll = scroll.unwrap_or_else(|| scroll_for_caret(c.caret_x(font, &text, e.caret_utf16()), right - left));
+    let layout = c.text_layout(font, &text, 1_000_000.0);
+    let scroll = scroll.unwrap_or_else(|| scroll_for_caret(layout.as_ref().map_or(0.0, |l| l.caret_x(e.caret_utf16())), right - left));
     let edge = x.clamp(left, right);
     let (scroll, keep_scrolling) = if drag && x != edge {
-        let last = scroll_for_caret(c.measure(font, &text), right - left);
+        let last = scroll_for_caret(layout.as_ref().map_or(0.0, |l| l.width()), right - left);
         let limit = if x < left { 0.0 } else { last };
         let step = (x - edge).abs().clamp(8.0, 48.0).copysign(x - edge);
         let next = (scroll + step).clamp(0.0, last);
@@ -320,7 +328,7 @@ pub fn address_hit(c: &Canvas, e: &LineEdit, width: f32, scroll: Option<f32>, x:
     } else {
         (scroll, false)
     };
-    (c.hit_text(font, &text, edge - left + scroll), scroll, keep_scrolling)
+    (layout.as_ref().map_or(0, |l| l.hit(edge - left + scroll)), scroll, keep_scrolling)
 }
 
 fn command_bar(c: &Canvas, v: &View) {

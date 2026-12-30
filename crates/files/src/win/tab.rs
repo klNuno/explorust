@@ -179,9 +179,7 @@ impl ICommDlgBrowser_Impl for Site_Impl {
 
     fn OnStateChange(&self, _: Ref<IShellView>, change: u32) -> Result<()> {
         if change == CDBOSC_SELCHANGE {
-            unsafe {
-                let _ = PostMessageW(Some(self.hwnd), MSG_SELECTION, WPARAM(self.id), LPARAM(0));
-            }
+            frame::selection_changed(self.hwnd, self.id);
         }
         Ok(())
     }
@@ -328,7 +326,6 @@ pub struct Tab {
     pub title: String,
     pub crumbs: Vec<(String, Pidl)>,
     pub item: Option<IShellItem>,
-    pub icon: Option<(u32, u32, Vec<u8>)>,
     pub path: Option<String>,
     pub query: String,
     pub generation: usize,
@@ -348,7 +345,6 @@ impl Tab {
             title: String::new(),
             crumbs: Vec::new(),
             item: None,
-            icon: None,
             path: None,
             query: String::new(),
             generation: 0,
@@ -423,8 +419,12 @@ impl Tab {
         self.invalidate_search(active);
     }
 
-    pub fn invalidate_search(&mut self, active: bool) {
+    pub fn bump_search_generation(&mut self) {
         self.generation = self.generation.wrapping_add(1);
+    }
+
+    pub fn invalidate_search(&mut self, active: bool) {
+        self.bump_search_generation();
         self.dismiss_results(active);
     }
 
@@ -590,14 +590,13 @@ impl Tab {
         }
     }
 
-    /// Records a completed navigation: history, title, breadcrumb and icon.
+    /// Records a completed navigation: history, title, and breadcrumb.
     pub fn navigated(&mut self, p: Pidl) {
         let item = p.item().ok();
         self.history.navigated(p);
         if let Some(item) = item {
             self.title = shell::name(&item, SIGDN_NORMALDISPLAY);
             self.crumbs = shell::crumbs(&item);
-            self.icon = shell::icon(&item, 16);
             self.path = shell::fs_path(&item);
             self.item = Some(item);
         }

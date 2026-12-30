@@ -29,7 +29,7 @@ pub struct Image {
 impl Image {
     pub fn to_rgba(&self) -> Vec<u8> {
         let mut out = self.bgra.clone();
-        for px in out.chunks_exact_mut(4) {
+        for px in out.as_chunks_mut::<4>().0 {
             px.swap(0, 2);
         }
         out
@@ -37,7 +37,7 @@ impl Image {
 
     pub fn to_premultiplied_bgra(&self) -> Vec<u8> {
         let mut out = self.bgra.clone();
-        for px in out.chunks_exact_mut(4) {
+        for px in out.as_chunks_mut::<4>().0 {
             let a = px[3] as u32;
             for c in &mut px[..3] {
                 *c = ((*c as u32 * a + 127) / 255) as u8;

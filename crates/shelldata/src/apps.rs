@@ -85,7 +85,7 @@ fn pinned_shortcuts() -> Vec<PathBuf> {
         .map(|it| it.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "lnk")).collect())
         .unwrap_or_default();
     let blob = taskband_blob();
-    files.sort_by_key(|p| {
+    files.sort_by_cached_key(|p| {
         let name: Vec<u16> = p.file_name().unwrap_or_default().to_string_lossy().encode_utf16().collect();
         find_utf16(&blob, &name).unwrap_or(usize::MAX)
     });
@@ -110,8 +110,16 @@ fn taskband_blob() -> Vec<u8> {
 
 /// Byte offset of a UTF-16LE string at any alignment.
 fn find_utf16(hay: &[u8], needle: &[u16]) -> Option<usize> {
-    let bytes: Vec<u8> = needle.iter().flat_map(|c| c.to_le_bytes()).collect();
-    hay.windows(bytes.len()).position(|w| w.eq_ignore_ascii_case(&bytes))
+    let byte_len = needle.len().checked_mul(2)?;
+    if byte_len == 0 {
+        return Some(0);
+    }
+    hay.windows(byte_len).position(|window| {
+        needle.iter().enumerate().all(|(i, &unit)| {
+            let [lo, hi] = unit.to_le_bytes();
+            window[i * 2].eq_ignore_ascii_case(&lo) && window[i * 2 + 1].eq_ignore_ascii_case(&hi)
+        })
+    })
 }
 
 fn shortcut_target(lnk: &Path) -> Option<PathBuf> {

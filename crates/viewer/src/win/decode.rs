@@ -143,8 +143,10 @@ fn transformed(f: &IWICImagingFactory, frame: &IWICBitmapFrameDecode, sw: u32, s
     }
 }
 
+type GifFrames = (u32, u32, Vec<(Image, u32)>);
+
 /// Composes GIF frames on the logical screen with their offsets and disposal.
-fn gif(f: &IWICImagingFactory, dec: &IWICBitmapDecoder, count: u32, w0: u32, h0: u32) -> Result<(u32, u32, Vec<(Image, u32)>)> {
+fn gif(f: &IWICImagingFactory, dec: &IWICBitmapDecoder, count: u32, w0: u32, h0: u32) -> Result<GifFrames> {
     unsafe {
         let (mut sw, mut sh) = (w0, h0);
         if let Ok(r) = dec.GetMetadataQueryReader() {

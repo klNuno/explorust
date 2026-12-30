@@ -8,7 +8,8 @@ use crate::win::tab::Browser;
 use fsindex::client;
 use fsindex::proto::Page;
 use std::io;
-use std::sync::{Arc, mpsc};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::Duration;
 use windows::Storage::Search::{FolderDepth, IndexerOption, QueryOptions};
 use windows::Storage::StorageFolder;
@@ -19,10 +20,12 @@ use windows::Win32::System::Search::{IQueryParser, IQueryParserManager, QueryPar
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 use windows_core::{HSTRING, PCWSTR, Result, RuntimeType, w};
-use windows_future::{AsyncStatus, IAsyncOperation};
+use windows_future::{AsyncOperationCompletedHandler, AsyncStatus, IAsyncOperation};
 
 pub const MSG_RESULTS: u32 = WM_APP + 0x129;
 const PAGE_SIZE: u32 = fsindex::proto::MAX_HITS as u32;
+/// Typing in an unindexed folder waits briefly before invoking Windows Search; indexed folders run immediately.
+const FALLBACK_DELAY: Duration = Duration::from_millis(125);
 
 pub struct Request {
     pub tab: usize,
@@ -30,6 +33,7 @@ pub struct Request {
     pub folder: Pidl,
     pub path: Option<String>,
     pub query: String,
+    pub immediate: bool,
 }
 
 pub enum Results {
@@ -56,6 +60,7 @@ impl Worker {
         let hwnd = hwnd.0 as isize;
         std::thread::Builder::new().name("files-search".into()).spawn(move || {
             let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok() };
+            let mut volume_cache: Option<(String, bool)> = None;
             while let Ok((ticket, job)) = pending.recv() {
                 let active = || ready.active(ticket);
                 if !active() {
@@ -65,9 +70,14 @@ impl Worker {
                     PostMessageW(Some(HWND(hwnd as _)), MSG_RESULTS, WPARAM(0), LPARAM(0)).is_ok()
                 });
                 let result = match &com {
-                    Ok(()) => query(&job, &active, |result| post(Ok(result)), |path, consume| {
-                        client::query_pages(&job.query, path, active, consume)
-                    }),
+                    Ok(()) => query(
+                        &job,
+                        &mut volume_cache,
+                        Some((&ready, ticket)),
+                        &active,
+                        |result| post(Ok(result)),
+                        |path, consume| client::query_pages(&job.query, path, active, consume),
+                    ),
                     Err(error) => Err(error.clone()),
                 };
                 if !active() {
@@ -105,6 +115,15 @@ impl Drop for Worker {
     }
 }
 
+fn indexed_volume_cached(cache: &mut Option<(String, bool)>, path: &str) -> bool {
+    if let Some((cached, ok)) = cache.as_ref() && cached.eq_ignore_ascii_case(path) {
+        return *ok;
+    }
+    let ok = indexed_volume(path);
+    *cache = Some((path.to_owned(), ok));
+    ok
+}
+
 fn indexed_volume(path: &str) -> bool {
     // The service lists fixed NTFS drive letters. UNC paths and folder-mounted volumes do not
     // necessarily appear under their letter on the wire.
@@ -132,11 +151,13 @@ fn indexed_volume(path: &str) -> bool {
 
 fn query(
     job: &Request,
+    volume_cache: &mut Option<(String, bool)>,
+    delivery: Option<(&Arc<Delivery<Response>>, u64)>,
     active: &impl Fn() -> bool,
     mut post: impl FnMut(Results) -> bool,
     query_pages: impl FnOnce(&str, &mut dyn FnMut(Page) -> bool) -> io::Result<bool>,
 ) -> Result<()> {
-    if let Some(path) = job.path.as_deref().filter(|path| indexed_volume(path)) {
+    if let Some(path) = job.path.as_deref().filter(|path| indexed_volume_cached(volume_cache, path)) {
         let mut first = true;
         let mut gaps = Vec::new();
         let status = query_pages(path, &mut |page| {
@@ -164,7 +185,7 @@ fn query(
         match status {
             Ok(true) => {
                 for gap in gaps {
-                    if let Err(error) = windows_items(&gap, &job.query, active, &mut post) && active() {
+                    if let Err(error) = windows_items(&gap, &job.query, delivery, active, &mut post) && active() {
                         crate::win::log::line(&format!("Windows Search in {gap:?} failed: {error}"));
                     }
                     if !active() {
@@ -179,6 +200,9 @@ fn query(
             _ => {},
         }
     }
+    if !job.immediate && let Some((delivery, ticket)) = delivery && !delivery.wait_active_for(ticket, FALLBACK_DELAY) {
+        return Ok(());
+    }
     if active() {
         post(Results::Windows(windows_folder(job)?));
     }
@@ -189,23 +213,68 @@ fn filename_query(query: &str) -> HSTRING {
     HSTRING::from(format!(r#"System.FileName:~="{}""#, query.replace('"', " ")))
 }
 
-fn wait<T: RuntimeType>(op: IAsyncOperation<T>, active: &impl Fn() -> bool) -> Result<T> {
-    while active() {
-        if op.Status()? != AsyncStatus::Started {
+fn wait<T: RuntimeType + 'static>(
+    op: IAsyncOperation<T>,
+    delivery: Option<(&Arc<Delivery<Response>>, u64)>,
+    active: &impl Fn() -> bool,
+) -> Result<T> {
+    if !active() {
+        let _ = op.Cancel();
+        return Err(E_ABORT.into());
+    }
+    if op.Status()? != AsyncStatus::Started {
+        return op.GetResults();
+    }
+    if let Some((delivery, ticket)) = delivery {
+        let done = Arc::new(AtomicBool::new(false));
+        let done_cb = Arc::clone(&done);
+        let notify = Arc::clone(delivery);
+        let handler = AsyncOperationCompletedHandler::new(move |_, _| {
+            done_cb.store(true, Ordering::Release);
+            notify.notify();
+            Ok(())
+        });
+        op.SetCompleted(&handler)?;
+        if delivery.wait_while_active(ticket, &done) {
             return op.GetResults();
         }
-        std::thread::sleep(Duration::from_millis(10));
+        let _ = op.Cancel();
+        return Err(E_ABORT.into());
     }
-    let _ = op.Cancel();
-    Err(E_ABORT.into())
+    let signal = Arc::new((Mutex::new(false), Condvar::new()));
+    let signal_cb = Arc::clone(&signal);
+    let handler = AsyncOperationCompletedHandler::new(move |_, _| {
+        let (done, changed) = &*signal_cb;
+        *done.lock().unwrap() = true;
+        changed.notify_all();
+        Ok(())
+    });
+    op.SetCompleted(&handler)?;
+    let (done, changed) = &*signal;
+    let mut finished = done.lock().unwrap();
+    while !*finished {
+        if !active() {
+            let _ = op.Cancel();
+            return Err(E_ABORT.into());
+        }
+        let (next, _) = changed.wait_timeout(finished, Duration::from_millis(25)).unwrap();
+        finished = next;
+    }
+    op.GetResults()
 }
 
 /// Merge Windows Search results for a filesystem subtree the index intentionally left out.
-fn windows_items(path: &str, query: &str, active: &impl Fn() -> bool, post: &mut impl FnMut(Results) -> bool) -> Result<()> {
+fn windows_items(
+    path: &str,
+    query: &str,
+    delivery: Option<(&Arc<Delivery<Response>>, u64)>,
+    active: &impl Fn() -> bool,
+    post: &mut impl FnMut(Results) -> bool,
+) -> Result<()> {
     if !active() {
         return Ok(());
     }
-    let folder = wait(StorageFolder::GetFolderFromPathAsync(&HSTRING::from(path))?, active)?;
+    let folder = wait(StorageFolder::GetFolderFromPathAsync(&HSTRING::from(path))?, delivery, active)?;
     let options = QueryOptions::new()?;
     options.SetFolderDepth(FolderDepth::Deep)?;
     options.SetIndexerOption(IndexerOption::UseIndexerWhenAvailable)?;
@@ -213,7 +282,7 @@ fn windows_items(path: &str, query: &str, active: &impl Fn() -> bool, post: &mut
     let query = folder.CreateItemQueryWithOptions(&options)?;
     let mut start = 0;
     while active() {
-        let page = wait(query.GetItemsAsync(start, PAGE_SIZE)?, active)?;
+        let page = wait(query.GetItemsAsync(start, PAGE_SIZE)?, delivery, active)?;
         let count = page.Size()?;
         let hits = (0..count).take_while(|_| active()).filter_map(|i| {
             let item = page.GetAt(i).ok()?;
@@ -254,12 +323,20 @@ pub fn present(browser: &Browser, results: Results) -> Result<()> {
     unsafe {
         match results {
             Results::Windows(pidl) => browser.browse_results(pidl),
-            Results::Indexed { hits, .. } => {
+            Results::Indexed { hits, first } => {
+                let mut created = false;
                 if browser.folder_view().is_none() {
                     browser.create_index_results()?;
+                    created = true;
                 }
-                let view = browser.folder_view().ok_or(E_FAIL)?;
-                let results: IResultsFolder = view.GetFolder()?;
+                let mut view = browser.folder_view().ok_or(E_FAIL)?;
+                let mut results: IResultsFolder = view.GetFolder()?;
+                // Reuse the results browser across keystrokes instead of rebuilding ExplorerBrowser.
+                if first && !created && results.RemoveAll().is_err() {
+                    browser.create_index_results()?;
+                    view = browser.folder_view().ok_or(E_FAIL)?;
+                    results = view.GetFolder()?;
+                }
                 for item in &hits {
                     let _ = results.AddIDList(item.as_ptr(), None);
                 }
@@ -303,9 +380,11 @@ mod tests {
             folder: Pidl::parse(path).unwrap(),
             path: Some(path.into()),
             query: "needle".into(),
+            immediate: true,
         };
         let mut responses = Vec::new();
-        query(&job, &|| true, |result| { responses.push(result); true }, |scope, consume| {
+        let mut volume_cache = None;
+        query(&job, &mut volume_cache, None, &|| true, |result| { responses.push(result); true }, |scope, consume| {
             assert_eq!(scope, path);
             let reply = fsindex::proto::Reply {
                 hits: vec![fsindex::proto::Hit {
@@ -335,7 +414,7 @@ mod tests {
 
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         let mut found = Vec::new();
-        windows_items(gap.to_str().unwrap(), "needle", &|| std::time::Instant::now() < deadline, &mut |result| {
+        windows_items(gap.to_str().unwrap(), "needle", None, &|| std::time::Instant::now() < deadline, &mut |result| {
             let Results::Indexed { hits, first: false } = result else { panic!("expected an indexed continuation") };
             found.extend(hits.iter().map(Pidl::display));
             true

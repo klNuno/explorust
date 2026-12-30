@@ -19,6 +19,7 @@ impl Frame {
             }
             self.details = Some(Pane::new(&self.canvas, self.detail_rect(), self.scale())?);
         }
+        self.details_for = None;
         if let Some(tab) = self.tab() {
             tab.set_rect(self.view_rect());
         }

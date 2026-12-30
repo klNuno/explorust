@@ -66,17 +66,18 @@ pub fn set_view(v: &IFolderView2, index: usize) -> windows_core::Result<()> {
 
 /// Selects the items `wanted` keeps, told whether each was selected.
 pub fn select(v: &IFolderView2, wanted: impl Fn(bool) -> bool) -> windows_core::Result<()> {
-    // All and none do not depend on what each item was.
-    let same = wanted(true) == wanted(false);
+    // All and none do not depend on what each item was; -1 applies to every item in one call.
+    if wanted(true) == wanted(false) {
+        let flags = if wanted(false) { SVSI_SELECT } else { SVSI_DESELECT }.0 as u32;
+        return unsafe { v.SelectItem(-1, flags) };
+    }
     // SAFETY: calls on a live view; the ID list it hands out is freed after its use.
     unsafe {
         for i in 0..v.ItemCount(SVGIO_ALLVIEW)? {
-            let on = same && wanted(false) || !same && {
-                let item = v.Item(i)?;
-                let state = v.GetSelectionState(item);
-                CoTaskMemFree(Some(item as _));
-                wanted(state.is_ok_and(|state| state & SVSI_SELECT.0 as u32 != 0))
-            };
+            let item = v.Item(i)?;
+            let state = v.GetSelectionState(item);
+            CoTaskMemFree(Some(item as _));
+            let on = wanted(state.is_ok_and(|state| state & SVSI_SELECT.0 as u32 != 0));
             v.SelectItem(i, if on { SVSI_SELECT } else { SVSI_DESELECT }.0 as u32)?;
         }
     }

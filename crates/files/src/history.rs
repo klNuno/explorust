@@ -54,6 +54,14 @@ impl<T: Clone + PartialEq> History<T> {
         !self.forward.is_empty()
     }
 
+    /// Resets history when reusing a prewarmed tab for a different initial folder.
+    pub fn clear(&mut self) {
+        self.back.clear();
+        self.current = None;
+        self.forward.clear();
+        self.pending = None;
+    }
+
     /// The place a back (or forward) move goes to; the move is applied when `navigated` sees it.
     pub fn begin(&mut self, m: Move) -> Option<T> {
         self.begin_at(m, 0)
@@ -181,5 +189,21 @@ mod tests {
         h.navigated(1);
         assert!(!h.can_back());
         assert!(h.begin(Move::Forward).is_none());
+    }
+
+    #[test]
+    fn clear_drops_history_and_pending_moves() {
+        let mut h = History::new();
+        h.navigated(1);
+        h.navigated(2);
+        assert_eq!(h.begin(Move::Back), Some(1));
+        h.clear();
+        assert_eq!(h.current(), None);
+        assert!(!h.can_back());
+        assert!(!h.can_forward());
+        h.navigated(3);
+        assert_eq!(h.current(), Some(&3));
+        assert!(!h.can_back());
+        assert!(!h.can_forward());
     }
 }
