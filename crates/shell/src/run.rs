@@ -92,6 +92,7 @@ impl OwnHost {
                 let code = uwp_host::run_shell_host(registered_tx, ready_tx);
                 log::line(&format!("uwp host ended: {code:?}"));
                 let _ = done_tx.send(());
+                events::wake_main();
             })
             .map_err(|e| format!("uwp host thread: {e}"))?;
         Ok(Self { registered, ready, done })
@@ -142,25 +143,29 @@ fn shell(args: &Args) -> i32 {
         return OTHER_SHELL;
     }
     components::log_panics();
-    let made = events::Owned::create(events::QUIT_EVENT).and_then(|q| Ok((q, events::Owned::create(events::RELOAD_EVENT)?)));
-    let (quit, reload) = match made {
+    let made = events::Owned::create(events::QUIT_EVENT).and_then(|q| {
+        Ok((q, events::Owned::create(events::RELOAD_EVENT)?, events::Owned::create_auto()?))
+    });
+    let (quit, reload, wake) = match made {
         Ok(q) => q,
         Err(e) => {
             log::line(&e);
             return HOST_FAILED;
         }
     };
+    let _wake_guard = events::MainWakeGuard::register(&wake);
     if components::parts_off().iter().any(|line| line == "render-stats") {
         render::Device::trace(log::line);
     }
     render::Device::on_device_lost(|error| {
         log::line(&format!("graphics device lost: {error}"));
         GRAPHICS_LOST.store(true, Ordering::Release);
+        events::wake_main();
     });
     let postponed = events::Owned::create(&launch_timing::reload_postponed_event(std::process::id()))
         .inspect_err(|error| log::line(&format!("reload postponed event: {error}")))
         .ok();
-    let exits = ExitRequests { quit, reload, postponed };
+    let exits = ExitRequests { quit, reload, wake, postponed };
     let _reload_capability = events::Owned::create(&launch_timing::reload_preserves_files_event(std::process::id()))
         .inspect_err(|error| log::line(&format!("reload capability: {error}")))
         .ok();
@@ -186,7 +191,7 @@ fn shell(args: &Args) -> i32 {
         log::line(&format!("process DPI: {e}"));
         return HOST_FAILED;
     }
-    app_list::spawn();
+    let app_list_init = app_list::start();
     let own = match (!args.app_runtime).then(OwnHost::spawn).transpose() {
         Ok(own) => own,
         Err(e) => {
@@ -194,14 +199,15 @@ fn shell(args: &Args) -> i32 {
             return HOST_FAILED;
         }
     };
+    // Dark menus and shell views for every part (uxtheme's app mode is process-wide).
+    files::dark_mode_for_process();
+    minimized::hide();
     if let Some(own) = &own
         && let Err(code) = exits.wait_reply(&own.registered, launch_timing::REGISTRATION, HOST_FAILED, "shell window registration")
     {
         return code;
     }
-    // Dark menus and shell views for every part (uxtheme's app mode is process-wide).
-    files::dark_mode_for_process();
-    minimized::hide();
+    app_list_init.wait();
     components::spawn_parts(false);
     actions::spawn();
     keyhost::start();
@@ -223,6 +229,7 @@ fn shell(args: &Args) -> i32 {
     if let Some(phases) = &phases {
         signal(&phases.native, "native ready");
     }
+    components::spawn_deferred();
     let mut startup = SessionStartup::default();
     if args.guard.is_some() && !negotiated {
         // Earlier guards either leave startup to the shell or launch a single unobserved runner.
@@ -316,8 +323,9 @@ fn shell(args: &Args) -> i32 {
             .inspect_err(|error| log::line(&format!("{label}: {error}")))
             .ok()
     });
+    compact_heaps();
     loop {
-        if let Some(code) = exits.requested(250) {
+        if let Some(code) = exits.requested(0) {
             return code;
         }
         match &mut apps {
@@ -329,6 +337,7 @@ fn shell(args: &Args) -> i32 {
                         if let Err(code) = start_immersive_parts(&exits) {
                             return code;
                         }
+                        compact_heaps();
                     }
                     Ok(uwp_host::HostStatus::Failed { error, .. }) => {
                         log::line(&format!("uwp host failed: {error}"));
@@ -340,11 +349,36 @@ fn shell(args: &Args) -> i32 {
                     log::line("uwp host thread ended: stopping");
                     return exits.replace_host();
                 }
+                let wait_ms = if *waiting {
+                    1000
+                } else {
+                    windows::Win32::System::Threading::INFINITE
+                };
+                exits.wait_any(None, wait_ms);
             }
             Apps::Windows(runtime) => {
                 if let Some(code) = runtime.exited() {
                     problem::report(format!("Windows' {WINDOWS_HOST} ended, code {code:#x}"));
+                    continue;
                 }
+                exits.wait_any(Some(runtime.process_handle()), windows::Win32::System::Threading::INFINITE);
+            }
+        }
+    }
+}
+
+/// Releases temporary graphics staging buffers and compacts process heaps once startup peaks end.
+fn compact_heaps() {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::Memory::{GetProcessHeaps, HEAP_FLAGS, HeapCompact};
+    render::Device::trim_shared();
+    // SAFETY: GetProcessHeaps queries live heap handles in this process; HeapCompact is safe on each.
+    unsafe {
+        let mut heaps = [HANDLE::default(); 64];
+        let count = GetProcessHeaps(&mut heaps) as usize;
+        for &heap in &heaps[..count.min(heaps.len())] {
+            if !heap.is_invalid() {
+                let _ = HeapCompact(heap, HEAP_FLAGS(0));
             }
         }
     }
@@ -421,10 +455,21 @@ fn signal(event: &events::Owned, phase: &str) -> bool {
 struct ExitRequests {
     quit: events::Owned,
     reload: events::Owned,
+    wake: events::Owned,
     postponed: Option<events::Owned>,
 }
 
 impl ExitRequests {
+    fn wait_any(&self, extra: Option<windows::Win32::Foundation::HANDLE>, timeout_ms: u32) {
+        if let Some(extra) = extra {
+            let handles = [self.quit.handle(), self.reload.handle(), self.wake.handle(), extra];
+            let _ = events::wait_any(&handles, timeout_ms);
+        } else {
+            let handles = [self.quit.handle(), self.reload.handle(), self.wake.handle()];
+            let _ = events::wait_any(&handles, timeout_ms);
+        }
+    }
+
     fn wait_parts(&self, immersive: bool) -> Result<(), i32> {
         let started = Instant::now();
         let parts = components::enabled(immersive);
@@ -441,7 +486,7 @@ impl ExitRequests {
                 problem::report(format!("the {} part did not answer within {} s", missing.join(", "), launch_timing::PARTS.as_secs()));
                 return Err(self.requested(0).unwrap_or_else(|| shutdown(PROBLEM)));
             }
-            std::thread::sleep(Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(15));
         }
     }
 
