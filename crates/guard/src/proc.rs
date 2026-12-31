@@ -6,6 +6,7 @@
 use std::path::Path;
 use crate::log;
 use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, ERROR_ELEVATION_REQUIRED, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows::Win32::Globalization::{CP_OEMCP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS, MultiByteToWideChar};
 use windows::Win32::System::Threading::{
     CREATE_UNICODE_ENVIRONMENT, CreateEventW, CreateProcessW, EVENT_MODIFY_STATE, GetExitCodeProcess, GetProcessId,
     INFINITE,
@@ -233,11 +234,11 @@ pub fn run_bounded(cmd: &mut std::process::Command, limit: std::time::Duration) 
     let reader = |pipe: Option<Box<dyn Read + Send>>| {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let mut text = String::new();
+            let mut bytes = Vec::new();
             if let Some(mut p) = pipe {
-                let _ = p.read_to_string(&mut text);
+                let _ = p.read_to_end(&mut bytes);
             }
-            let _ = tx.send(text);
+            let _ = tx.send(console_text(bytes));
         });
         rx
     };
@@ -256,15 +257,51 @@ pub fn run_bounded(cmd: &mut std::process::Command, limit: std::time::Duration) 
         }
     };
     let rest = std::time::Duration::from_secs(5);
-    let out = out.recv_timeout(rest).unwrap_or_default();
-    let err = err.recv_timeout(rest).unwrap_or_default();
-    Ok((status.success(), out.trim().to_string(), err.trim().to_string()))
+    let out = out.recv_timeout(rest).unwrap_or_default().trim().to_string();
+    let mut err = err.recv_timeout(rest).unwrap_or_default().trim().to_string();
+    if !status.success() && out.is_empty() && err.is_empty() {
+        err = format!("no message, {status}");
+    }
+    Ok((status.success(), out, err))
+}
+
+/// Our own programs write UTF-8; Windows' own (sc.exe, PowerShell) write the console's code page,
+/// where an accent is not valid UTF-8.
+fn console_text(bytes: Vec<u8>) -> String {
+    String::from_utf8(bytes).unwrap_or_else(|error| {
+        let bytes = error.as_bytes();
+        // SAFETY: both calls read this slice; the second writes at most the length the first returned.
+        unsafe {
+            let mut wide = vec![0; MultiByteToWideChar(CP_OEMCP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0), bytes, None) as usize];
+            let n = MultiByteToWideChar(CP_OEMCP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0), bytes, Some(&mut wide));
+            String::from_utf16_lossy(&wide[..n as usize])
+        }
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::os::windows::process::CommandExt;
+
+    /// A French Windows answered "échec" in its own code page: the whole message was lost, and an
+    /// install that failed logged no reason.
+    #[test]
+    fn a_console_program_that_is_not_utf8_keeps_its_message() {
+        let file = std::env::temp_dir().join(format!("explorust-oem-{}.txt", std::process::id()));
+        std::fs::write(&file, b"\x82chec 1060").unwrap();
+        let mut cmd = std::process::Command::new("cmd.exe");
+        let run = run_bounded(cmd.args(["/d", "/c", "type"]).arg(&file), std::time::Duration::from_secs(30));
+        let _ = std::fs::remove_file(&file);
+        assert_eq!(run, Ok((true, "\u{e9}chec 1060".into(), String::new())));
+    }
+
+    #[test]
+    fn a_silent_failure_gives_its_code() {
+        let mut cmd = std::process::Command::new("cmd.exe");
+        let run = run_bounded(cmd.args(["/d", "/c", "exit 1060"]), std::time::Duration::from_secs(30));
+        assert_eq!(run, Ok((false, String::new(), "no message, exit code: 1060".into())));
+    }
 
     /// A live switch failed on this: Explorer was leaving on its own when its second was over, the
     /// end was refused, and the switch went back to Explorer.
