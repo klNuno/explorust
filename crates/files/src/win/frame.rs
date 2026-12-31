@@ -1053,6 +1053,8 @@ impl Frame {
             // Capture the active folder here, on its own STA. Reload needs no call into the
             // view or its namespace provider while the shell is shutting down.
             let folder = t.path.clone().or_else(|| t.history.current().map(Pidl::display)).filter(|s| !s.is_empty());
+            // Results are not the folder.
+            super::listed::show_folder(self.hwnd, folder.as_deref().filter(|_| t.query.is_empty()));
             *self.reload_folder.lock().unwrap() = folder;
             let w = shelldata::wide(&format!("{} - File Explorer", t.title));
             unsafe {
@@ -2621,6 +2623,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 LRESULT(0)
             }
             WM_DESTROY => {
+                super::listed::show_folder(hwnd, None);
                 drops::revoke(hwnd);
                 let _ = shelldata::items::set_window_app_id(hwnd, None);
                 let _ = windows::Win32::System::DataExchange::RemoveClipboardFormatListener(hwnd);

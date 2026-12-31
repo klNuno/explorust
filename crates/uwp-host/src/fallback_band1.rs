@@ -15,6 +15,7 @@ const CREATE_WINDOW_IN_BAND_IAT: &str = "__imp_CreateWindowInBand";
 const CREATE_WINDOW_IN_BAND_DELAY_THUNK: &str = "__imp_load_CreateWindowInBand";
 const IMMERSIVE_BACKGROUND_BAND: u32 = 12;
 const DESKTOP_BAND: u32 = 1;
+const ERROR_ACCESS_DENIED: u32 = 5;
 const PAGE_READWRITE: u32 = 4;
 
 type CreateWindowInBand = unsafe extern "system" fn(
@@ -73,17 +74,26 @@ unsafe extern "system" fn redirect_create_window_in_band(
     let call = |band: u32| unsafe {
         original(ex_style, class, name, style, x, y, width, height, parent, menu, instance, parameter, band)
     };
+    // SAFETY: an old refusal must not pass for one of this call.
+    unsafe { SetLastError(0) };
     let hwnd = call(requested_band);
     if !hwnd.is_null() || requested_band <= DESKTOP_BAND {
         return hwnd;
     }
     // SAFETY: reads the error the failed call just set.
     let error = unsafe { GetLastError() };
+    // Any other failure may come from the window's own procedure, which must not run twice.
+    if error != ERROR_ACCESS_DENIED {
+        hlog!("phase=twinui-window band={band} ex_style={ex_style:#x} hwnd=null last_error={error}");
+        // SAFETY: hands the caller the error of its own call: logging may have changed it.
+        unsafe { SetLastError(error) };
+        return hwnd;
+    }
     let retry = call(DESKTOP_BAND);
     // SAFETY: the error of the retry, kept for the caller: logging may change it.
     let retry_error = unsafe { GetLastError() };
     hlog!(
-        "phase=twinui-window band={band} ex_style={ex_style:#x} at={x},{y} {width}x{height} last_error={error}, retry band={DESKTOP_BAND} hwnd={retry:?} last_error={retry_error}"
+        "phase=twinui-window band={band} ex_style={ex_style:#x} at={x},{y} {width}x{height} denied, retry band={DESKTOP_BAND} hwnd={retry:?} last_error={retry_error}"
     );
     // SAFETY: see above.
     unsafe { SetLastError(retry_error) };
