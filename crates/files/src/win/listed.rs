@@ -7,10 +7,12 @@ use super::shellwindows::{CLASS, location};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, S_OK};
-use windows::Win32::System::Com::{CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx};
+use windows::Win32::System::Com::{CLSCTX_ALL, CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx};
 use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
 use windows::Win32::System::Variant::VARIANT;
-use windows::Win32::UI::Shell::{IShellWindows, SHOpenFolderAndSelectItems, SWFO_INCLUDEPENDING, ShellWindows};
+use windows::Win32::UI::Shell::{
+    IShellWindows, IVirtualDesktopManager, SHOpenFolderAndSelectItems, SWFO_INCLUDEPENDING, ShellWindows, VirtualDesktopManager,
+};
 use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible, SW_RESTORE, SetForegroundWindow, ShowWindowAsync};
 use windows_core::{HRESULT, HSTRING, Interface};
 
@@ -76,12 +78,12 @@ impl Folder {
     }
 
     /// Brings the window that shows the folder in front, with the item selected. False when there
-    /// is none to wait for.
+    /// is none to wait for, or it is on another virtual desktop, where nobody would see it.
     pub fn bring_forward(&self) -> bool {
         let since = Instant::now();
         let window = loop {
             match self.find() {
-                Shown::Window(window) => break window,
+                Shown::Window(window) if on_this_desktop(window) => break window,
                 Shown::OnItsWay if since.elapsed() < ON_ITS_WAY => std::thread::sleep(STEP),
                 _ => return false,
             }
@@ -107,6 +109,15 @@ impl Folder {
         while matches!(self.find(), Shown::No) && since.elapsed() < ANNOUNCED {
             std::thread::sleep(STEP);
         }
+    }
+}
+
+fn on_this_desktop(window: HWND) -> bool {
+    // SAFETY: documented COM calls on a thread `Folder::new` initialized; the object is dropped here.
+    unsafe {
+        CoCreateInstance::<_, IVirtualDesktopManager>(&VirtualDesktopManager, None, CLSCTX_ALL)
+            .and_then(|desktops| desktops.IsWindowOnCurrentVirtualDesktop(window))
+            .map_or(true, |here| here.as_bool())
     }
 }
 
