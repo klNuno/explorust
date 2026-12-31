@@ -8,7 +8,7 @@ with the same files and the same key presses. Measure both again before you chan
 from pathlib import Path
 
 DOCS = Path(__file__).resolve().parent.parent / "docs"
-WIDTH, LEFT = 840, 262
+WIDTH, LEFT, PAD = 840, 280, 24
 FONT = "'Segoe UI Variable Text','Segoe UI',system-ui,-apple-system,'Helvetica Neue',sans-serif"
 
 # (what, detail, explorust ms, Explorer ms)
@@ -25,16 +25,20 @@ MEMORY = [
 ]
 
 THEMES = {
-    "light": dict(text="#1f2328", quiet="#59636e", rule="#d1d9e0", ours=["#0067c0", "#4a97d9", "#93c1e8"], theirs=["#7d8590", "#a1a8b0", "#c4c9ce"]),
-    "dark": dict(text="#f0f6fc", quiet="#9198a1", rule="#3d444d", ours=["#4cc2ff", "#3490c0", "#27658a"], theirs=["#8b949e", "#6a727b", "#4c535b"]),
+    "light": dict(card="#f6f8fa", text="#1f2328", quiet="#59636e", rule="#d1d9e0", ours=["#0067c0", "#4a97d9", "#93c1e8"], theirs=["#7d8590", "#a1a8b0", "#c4c9ce"]),
+    "dark": dict(card="#151b23", text="#f0f6fc", quiet="#9198a1", rule="#3d444d", ours=["#4cc2ff", "#3490c0", "#27658a"], theirs=["#8b949e", "#6a727b", "#4c535b"]),
 }
 
 
-def svg(height, title, body, style=""):
+def svg(c, height, title, body, style=""):
+    # The card has its own background: a reader on GitHub's dark theme and a light system gets the
+    # light chart on a dark page.
+    height += 2 * PAD
     return (
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{WIDTH}" height="{height}" viewBox="0 0 {WIDTH} {height}" '
         f'role="img" font-family="{FONT}"><title>{title}</title>'
-        f'<style>text{{font-size:15px}}.b{{font-size:17px;font-weight:600}}{style}</style>\n{body}\n</svg>\n'
+        f'<style>text{{font-size:15px}}.b{{font-size:17px;font-weight:600}}{style}</style>\n'
+        f'<rect width="{WIDTH}" height="{height}" rx="12" fill="{c["card"]}"/>\n<g transform="translate(0 {PAD})">\n{body}\n</g>\n</svg>\n'
     )
 
 
@@ -45,7 +49,7 @@ def text(x, y, content, fill, cls="", anchor="start"):
 
 
 def times(c):
-    per_ms, bar, row, top = 0.47, 17, 74, 8
+    per_ms, bar, row, top = 0.44, 17, 74, 0
     out = []
     bottom = top + row * len(TIMES) - 18
     out.append(f'<path d="M{LEFT} {bottom + 2}H{LEFT + 1100 * per_ms:g}" stroke="{c["rule"]}"/>')
@@ -55,8 +59,8 @@ def times(c):
         out.append(text(x, bottom + 28, f"{ms} ms" if ms else "0", c["quiet"], anchor="middle"))
     for i, (what, detail, ours, theirs) in enumerate(TIMES):
         y = top + 6 + i * row
-        out.append(text(0, y + 15, what, c["text"], "b"))
-        out.append(text(0, y + 36, detail, c["quiet"]))
+        out.append(text(PAD, y + 15, what, c["text"], "b"))
+        out.append(text(PAD, y + 36, detail, c["quiet"]))
         for j, (name, ms, color) in enumerate((("explorust", ours, c["ours"][0]), ("Explorer", theirs, c["theirs"][0]))):
             by, w = y + j * (bar + 4), ms * per_ms
             # Each bar fills in the time it stands for.
@@ -68,7 +72,7 @@ def times(c):
         f".g{{transform-origin:{LEFT}px 0;animation:g linear .4s both}}@keyframes g{{from{{transform:scaleX(0)}}}}"
         "@media(prefers-reduced-motion:reduce){.g{animation:none}}"
     )
-    return svg(bottom + 36, title, "\n".join(out), style)
+    return svg(c, bottom + 32, title, "\n".join(out), style)
 
 
 def memory(c):
@@ -77,8 +81,8 @@ def memory(c):
     for name, parts in MEMORY:
         shades = c["ours"] if name == "explorust" else c["theirs"]
         total = sum(mb for _, mb in parts)
-        out.append(text(0, y + 24, name, c["text"], "b"))
-        out.append(text(0, y + 45, f"{total} MB", c["quiet"]))
+        out.append(text(PAD, y + 14, name, c["text"], "b"))
+        out.append(text(PAD, y + 35, f"{total} MB", c["quiet"]))
         n = 0
         for (_, mb), shade in zip(parts, shades):
             d = "".join(f"M{LEFT + k // rows * pitch} {y + k % rows * pitch}h{side}v{side}h-{side}z" for k in range(n, n + mb))
@@ -91,7 +95,7 @@ def memory(c):
             x += 30 + round(7.6 * len(f"{part} {mb}"))
         y += 112
     title = "Memory in use, one square for one MB: " + "; ".join(f"{n} {sum(m for _, m in p)} MB" for n, p in MEMORY)
-    return svg(y - 20, title, "\n".join(out))
+    return svg(c, y - 26, title, "\n".join(out))
 
 
 for theme, colors in THEMES.items():
