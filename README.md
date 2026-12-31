@@ -4,7 +4,7 @@ The Windows 11 shell, rewritten in Rust. explorust replaces explorer.exe: taskba
 
 ![The desktop under explorust: taskbar, desktop icons and a File Explorer window beside Notepad and Calculator](docs/desktop.jpg)
 
-Experimental, for Windows 11 (tested on builds 26200 and 26300). [Download the installer](https://github.com/klNuno/explorust/releases/latest), 2.7 MB.
+Experimental, for Windows 11 (tested on builds 26200 and 26300). It also runs on 23H2, without quick settings and the notification center. [Download the installer](https://github.com/klNuno/explorust/releases/latest), 2.7 MB.
 
 ## Faster than Explorer
 
