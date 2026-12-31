@@ -5,7 +5,7 @@
   xmlns:uap10="http://schemas.microsoft.com/appx/manifest/uap/windows10/10"
   xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
   IgnorableNamespaces="uap uap3 uap10 rescap">
-  <Identity Name="explorust.shell" Publisher="CN=explorust local code signing" Version="1.0.0.0" ProcessorArchitecture="x64"/>
+  <Identity Name="explorust.shell" Publisher="CN=explorust local code signing" Version="1.0.0.1" ProcessorArchitecture="x64"/>
   <Properties>
     <DisplayName>explorust</DisplayName>
     <PublisherDisplayName>explorust</PublisherDisplayName>
@@ -20,6 +20,8 @@
   </Dependencies>
   <Capabilities>
     <rescap:Capability Name="runFullTrust"/>
+    <!-- Windows 11 23H2 refuses win32App without it (0x80080204); build 26300 does not. -->
+    <rescap:Capability Name="unvirtualizedResources"/>
     <uap3:Capability Name="userNotificationListener"/>
   </Capabilities>
   <Applications>

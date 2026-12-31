@@ -16,7 +16,9 @@ const NAME: &str = "explorust.shell";
 const LEGACY_NAME: &str = "explorust.notify";
 const LEGACY_FAMILY: &str = "explorust.notify_m23m5a37cevzy";
 const CONSENT: &str = r"HKCU:\Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\userNotificationListener";
-const VERSION: &str = env!("EXPLORUST_MSIX_VERSION");
+/// The oldest registration that still works. Raise it only when an installed package must be
+/// replaced: Windows refuses that while explorust runs (0x80073D02).
+const MINIMUM: &str = "1.0.0.0";
 
 /// PowerShell single-quoted literal.
 fn quote(s: &str) -> String {
@@ -62,7 +64,7 @@ fn version(text: &str) -> Option<[u16; 4]> {
 
 /// Check the current user's registration without starting PowerShell on the normal logon path.
 fn current_user_has_version() -> bool {
-    let expected = version(VERSION).expect("shell package identity version");
+    let expected = version(MINIMUM).expect("shell package identity version");
     let family = HSTRING::from(FAMILY);
     let (mut count, mut size) = (0, 0);
     // SAFETY: the first call obtains the required count and buffer size without writing any names.
@@ -106,7 +108,7 @@ fn register(dir: &Path, default_consent: &str, limit: Duration) -> Result<bool, 
     let legacy = quote(&format!(r"{CONSENT}\{LEGACY_FAMILY}"));
     let script = format!(
         "$ErrorActionPreference='Stop'; $newConsent={current}; \
-         $requiredVersion = [version]'{VERSION}'; \
+         $requiredVersion = [version]'{MINIMUM}'; \
          $previousChoice = Get-ItemPropertyValue $newConsent Value -ErrorAction SilentlyContinue; \
          $choice = $previousChoice; \
          if (-not $choice) {{ $choice = Get-ItemPropertyValue {legacy} Value -ErrorAction SilentlyContinue }}; \
@@ -178,4 +180,30 @@ pub fn remove() -> Result<(), String> {
     let current = remove_current();
     let legacy = remove_legacy();
     current.and(legacy)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SHELL: &str = include_str!("../../notify/package/ShellAppxManifest.xml");
+    const LEGACY: &str = include_str!("../../notify/package/AppxManifest.xml");
+
+    /// Windows 11 23H2 refused the package (0x80080204) and the install failed there; the newer
+    /// builds it was tested on let the missing capability pass.
+    #[test]
+    fn win32_applications_declare_the_capability_they_need() {
+        for manifest in [SHELL, LEGACY] {
+            assert!(manifest.contains(r#"uap10:RuntimeBehavior="win32App""#));
+            assert!(manifest.contains(r#"<rescap:Capability Name="unvirtualizedResources"/>"#));
+        }
+    }
+
+    /// Below the minimum, the package just registered would count as too old at every logon.
+    #[test]
+    fn the_shipped_package_meets_the_minimum() {
+        let identity = SHELL.split_once("<Identity ").unwrap().1;
+        let shipped = identity.split_once(" Version=\"").unwrap().1.split_once('"').unwrap().0;
+        assert!(version(shipped).unwrap() >= version(MINIMUM).unwrap());
+    }
 }
