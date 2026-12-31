@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="840" height="358" viewBox="0 0 840 358" role="img" font-family="'Segoe UI Variable Text','Segoe UI',system-ui,-apple-system,'Helvetica Neue',sans-serif"><title>Time to open, explorust and Explorer: open start 202 ms and 305 ms; search 21 ms and 226 ms; open a folder window 365 ms and 648 ms; the first one after sign-in 412 ms and 1058 ms</title><style>text{font-size:15px}.b{font-size:16px;font-weight:600}.g{transform-origin:280px 0;animation:g linear .4s both}@keyframes g{from{transform:scaleX(0)}}@media(prefers-reduced-motion:reduce){.g{animation:none}}</style>
+<rect width="840" height="358" rx="12" fill="#f6f8fa"/>
+<g transform="translate(0 24)">
+<path d="M280 280H764" stroke="#d1d9e0"/>
+<path d="M280 280v7" stroke="#59636e"/>
+<text x="280" y="306" fill="#59636e" text-anchor="middle">0</text>
+<path d="M390 280v7" stroke="#59636e"/>
+<text x="390" y="306" fill="#59636e" text-anchor="middle">250 ms</text>
+<path d="M500 280v7" stroke="#59636e"/>
+<text x="500" y="306" fill="#59636e" text-anchor="middle">500 ms</text>
+<path d="M610 280v7" stroke="#59636e"/>
+<text x="610" y="306" fill="#59636e" text-anchor="middle">750 ms</text>
+<path d="M720 280v7" stroke="#59636e"/>
+<text x="720" y="306" fill="#59636e" text-anchor="middle">1000 ms</text>
+<text x="24" y="21" fill="#1f2328" class="b">Open Start</text>
+<text x="24" y="42" fill="#59636e">from the Windows key</text>
+<path class="g" style="animation-duration:202ms" d="M280 6h85.88a3 3 0 0 1 3 3v11a3 3 0 0 1 -3 3h-85.88z" fill="#0067c0"/>
+<text x="376.88" y="20" fill="#1f2328">202 ms explorust</text>
+<path class="g" style="animation-duration:305ms" d="M280 27h131.2a3 3 0 0 1 3 3v11a3 3 0 0 1 -3 3h-131.2z" fill="#7d8590"/>
+<text x="422.2" y="41" fill="#59636e">305 ms Explorer</text>
+<text x="24" y="95" fill="#1f2328" class="b">Search</text>
+<text x="24" y="116" fill="#59636e">from the last letter typed</text>
+<path class="g" style="animation-duration:21ms" d="M280 80h6.24a3 3 0 0 1 3 3v11a3 3 0 0 1 -3 3h-6.24z" fill="#0067c0"/>
+<text x="297.24" y="94" fill="#1f2328">21 ms</text>
+<path class="g" style="animation-duration:226ms" d="M280 101h96.44a3 3 0 0 1 3 3v11a3 3 0 0 1 -3 3h-96.44z" fill="#7d8590"/>
+<text x="387.44" y="115" fill="#59636e">226 ms</text>
+<text x="24" y="169" fill="#1f2328" class="b">Open a folder window</text>
+<text x="24" y="190" fill="#59636e">from Win+E</text>
+<path class="g" style="animation-duration:365ms" d="M280 154h157.6a3 3 0 0 1 3 3v11a3 3 0 0 1 -3 3h-157.6z" fill="#0067c0"/>
+<text x="448.6" y="168" fill="#1f2328">365 ms</text>
+<path class="g" style="animation-duration:648ms" d="M280 175h282.12a3 3 0 0 1 3 3v11a3 3 0 0 1 -3 3h-282.12z" fill="#7d8590"/>
+<text x="573.12" y="189" fill="#59636e">648 ms</text>
+<text x="24" y="243" fill="#1f2328" class="b">The first one after sign-in</text>
+<text x="24" y="264" fill="#59636e">from Win+E</text>
+<path class="g" style="animation-duration:412ms" d="M280 228h178.28a3 3 0 0 1 3 3v11a3 3 0 0 1 -3 3h-178.28z" fill="#0067c0"/>
+<text x="469.28" y="242" fill="#1f2328">412 ms</text>
+<path class="g" style="animation-duration:1058ms" d="M280 249h462.52a3 3 0 0 1 3 3v11a3 3 0 0 1 -3 3h-462.52z" fill="#7d8590"/>
+<text x="753.52" y="263" fill="#59636e">1058 ms</text>
+</g>
+</svg>
