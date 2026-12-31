@@ -4,6 +4,7 @@
 use crate::layout::Rect;
 use windows::Win32::Foundation::{LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO};
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, MONITORINFOF_PRIMARY, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
     SM_YVIRTUALSCREEN,
@@ -14,6 +15,7 @@ pub struct Monitor {
     pub rect: Rect,
     pub work: Rect,
     pub primary: bool,
+    pub dpi: u32,
 }
 
 pub fn rect(r: &RECT) -> Rect {
@@ -32,6 +34,13 @@ pub fn virtual_screen() -> Rect {
     }
 }
 
+fn dpi(m: HMONITOR) -> u32 {
+    let (mut x, mut y) = (96, 96);
+    // SAFETY: both out values live across the call; they keep 96 when it fails.
+    let _ = unsafe { GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut x, &mut y) };
+    x.max(96)
+}
+
 unsafe extern "system" fn each(m: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> BOOL {
     // SAFETY: `data` is the `Vec<Monitor>` passed by `monitors` for the length of the call.
     let out = unsafe { &mut *(data.0 as *mut Vec<Monitor>) };
@@ -42,6 +51,7 @@ unsafe extern "system" fn each(m: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) 
             rect: rect(&mi.rcMonitor),
             work: rect(&mi.rcWork),
             primary: mi.dwFlags & MONITORINFOF_PRIMARY != 0,
+            dpi: dpi(m),
         });
     }
     BOOL(1)
