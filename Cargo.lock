@@ -110,7 +110,7 @@ checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
 
 [[package]]
 name = "bus"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "windows",
 ]
@@ -285,7 +285,7 @@ checksum = "f27ae1dd37df86211c42e150270f82743308803d90a6f6e6651cd730d5e1732f"
 
 [[package]]
 name = "desktop"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "bus",
  "keys",
@@ -297,7 +297,7 @@ dependencies = [
 
 [[package]]
 name = "devkeys"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "windows",
 ]
@@ -506,7 +506,7 @@ dependencies = [
 
 [[package]]
 name = "explorer-proto"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "render",
  "shelldata",
@@ -517,7 +517,7 @@ dependencies = [
 
 [[package]]
 name = "explorust-switch"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "guard",
  "windows",
@@ -546,14 +546,14 @@ checksum = "b97b65636e5b9ef369943878ac74335ba1c55c1cb6adbf1e2c293c624248d693"
 
 [[package]]
 name = "fetch"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "windows",
 ]
 
 [[package]]
 name = "files"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "bus",
  "fsindex",
@@ -629,7 +629,7 @@ checksum = "aa9a19cbb55df58761df49b23516a86d432839add4af60fc256da840f66ed35b"
 
 [[package]]
 name = "fsindex"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "bytemuck",
  "crc32fast",
@@ -772,7 +772,7 @@ dependencies = [
 
 [[package]]
 name = "guard"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "fetch",
  "logfile",
@@ -840,7 +840,7 @@ dependencies = [
 
 [[package]]
 name = "inject"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "logfile",
  "windows",
@@ -849,7 +849,7 @@ dependencies = [
 
 [[package]]
 name = "inject-dll"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "inject",
 ]
@@ -950,7 +950,7 @@ dependencies = [
 
 [[package]]
 name = "keys"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "bus",
  "logfile",
@@ -1044,7 +1044,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "logfile"
-version = "0.2.4"
+version = "0.2.5"
 
 [[package]]
 name = "lz4_flex"
@@ -1075,7 +1075,7 @@ dependencies = [
 
 [[package]]
 name = "menu"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "logfile",
  "render",
@@ -1152,7 +1152,7 @@ checksum = "2bf50223579dc7cdcfb3bfcacf7069ff68243f8c363f62ffa99cf000a6b9c451"
 
 [[package]]
 name = "notify"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "bus",
  "logfile",
@@ -1481,7 +1481,7 @@ dependencies = [
 
 [[package]]
 name = "panels"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "bus",
  "logfile",
@@ -1704,7 +1704,7 @@ dependencies = [
 
 [[package]]
 name = "render"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "serde_json",
  "windows",
@@ -1836,7 +1836,7 @@ dependencies = [
 
 [[package]]
 name = "settings"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "bus",
  "render",
@@ -1849,7 +1849,7 @@ dependencies = [
 
 [[package]]
 name = "setup"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "lzma-rust2",
  "windows",
@@ -1857,7 +1857,7 @@ dependencies = [
 
 [[package]]
 name = "shell"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "bus",
  "desktop",
@@ -1878,7 +1878,7 @@ dependencies = [
 
 [[package]]
 name = "shelldata"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "windows",
  "windows-core",
@@ -1954,7 +1954,7 @@ dependencies = [
 
 [[package]]
 name = "start"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "bus",
  "fsindex",
@@ -1974,7 +1974,7 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
 name = "switcher"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "bus",
  "logfile",
@@ -2010,7 +2010,7 @@ dependencies = [
 
 [[package]]
 name = "taskbar"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "bus",
  "logfile",
@@ -2025,7 +2025,7 @@ dependencies = [
 
 [[package]]
 name = "taskbar-egui"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "eframe",
  "raw-window-handle",
@@ -2036,7 +2036,7 @@ dependencies = [
 
 [[package]]
 name = "taskbar-proto"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "render",
  "shelldata",
@@ -2046,7 +2046,7 @@ dependencies = [
 
 [[package]]
 name = "taskman"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "logfile",
  "render",
@@ -2234,7 +2234,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "viewer"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "logfile",
  "render",
