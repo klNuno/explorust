@@ -24,6 +24,8 @@
   </Dependencies>
   <Capabilities>
     <rescap:Capability Name="runFullTrust"/>
+    <!-- Windows 11 23H2 refuses win32App without it (0x80080204); build 26300 does not. -->
+    <rescap:Capability Name="unvirtualizedResources"/>
     <uap3:Capability Name="userNotificationListener"/>
   </Capabilities>
   <Applications>

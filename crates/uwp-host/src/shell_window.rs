@@ -76,7 +76,11 @@ impl ShellWindowGuard {
         };
         // SAFETY: This process owns the valid top-level window; the null
         // second argument means it has no separate desktop list-view window.
-        let registered = unsafe { set_shell(window.0, std::ptr::null_mut()) } != 0;
+        let registered = unsafe { set_shell(window.0, std::ptr::null_mut()) } != 0
+            // explorust: Windows 11 23H2 refuses null (1400). The window itself, as SetShellWindow
+            // passes it, says the same.
+            // SAFETY: the same window of this process, twice.
+            || unsafe { set_shell(window.0, window.0) } != 0;
         if !registered {
             let error = unsafe { GetLastError() };
             hlog!(
