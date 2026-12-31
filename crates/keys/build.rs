@@ -6,5 +6,5 @@ mod msix_build;
 fn main() {
     println!("cargo:rerun-if-env-changed=EXPLORUST_UIACCESS");
     let ui_access = std::env::var("EXPLORUST_UIACCESS").as_deref() == Ok("1");
-    msix_build::resource("explorust-keys", "res/app.manifest", Some("keys"), ui_access);
+    msix_build::resource("explorust-keys", "explorust keys", "res/app.manifest", Some("keys"), ui_access);
 }

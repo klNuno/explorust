@@ -15,6 +15,7 @@ BEGIN
         BLOCK "040904B0"
         BEGIN
             VALUE "ProductName", "explorust"
+            VALUE "FileDescription", "explorust setup"
             VALUE "OriginalFilename", "explorust-setup.exe"
             VALUE "FileVersion", RELEASE
             VALUE "ProductVersion", RELEASE
