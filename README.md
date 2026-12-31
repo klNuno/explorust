@@ -1,24 +1,50 @@
 # explorust
 
-A Windows 11 shell written in Rust that replaces explorer.exe: taskbar, Start and search, Alt+Tab, desktop, File Explorer, context menus, notification cards, an image viewer and a task manager. It aims to look and behave like Windows 11, open everything instantly and stay light, while keeping Windows one step away.
+The Windows 11 shell, rewritten in Rust. explorust replaces explorer.exe: taskbar, Start and search, desktop, File Explorer, context menus, Alt+Tab, notifications, an image viewer and a task manager. It looks and works like Windows 11, opens faster, takes half the memory, and gives you Windows back with one shortcut.
 
-![explorust's desktop and File Explorer under Smooth's bar](docs/with-smooth.jpg)
+![The desktop under explorust: taskbar, desktop icons and a File Explorer window beside Notepad and Calculator](docs/desktop.jpg)
 
-Status: experimental. Tested on Windows 11 builds 26200 and 26300.
+Experimental, for Windows 11 (tested on builds 26200 and 26300). [Download the installer](https://github.com/klNuno/explorust/releases/latest), 2.7 MB.
+
+## Faster than Explorer
+
+From the key press to a finished window:
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/speed-dark.svg">
+  <img src="docs/speed-light.svg" width="840" alt="Opening Start takes 202 ms with explorust and 305 ms with Explorer. Search answers 21 ms after the last letter, Explorer 226 ms. A folder window takes 365 ms and 648 ms, the first one after sign-in 412 ms and 1058 ms.">
+</picture>
+
+Memory in use after that, one square for each MB:
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/memory-dark.svg">
+  <img src="docs/memory-light.svg" width="840" alt="explorust uses 110 MB in all. Explorer uses 219 MB: 112 for explorer.exe, 66 for Start and 41 for search.">
+</picture>
+
+Both ran in the same virtual machine with the same files. Start and the folder window were opened eight times each and six words were searched: the bars are medians. Memory is what each program keeps for itself.
+
+## What you get
+
+| | |
+| --- | --- |
+| ![Start open on its pinned apps](docs/start.jpg)<br>Start, with search across apps, settings and the files of your drives | ![Search results for a folder, a few letters in](docs/search.jpg)<br>Results change with each letter |
+| ![The context menu of a picture, with its compress submenu open](docs/context-menu.jpg)<br>Context menus with your apps' own entries | ![Alt+Tab over three windows](docs/alt-tab.jpg)<br>Alt+Tab with live previews |
+| ![The image viewer on a landscape](docs/viewer.jpg)<br>An image viewer and a task manager of its own | ![The settings window: a live preview over its options](docs/settings.jpg)<br>Glass, Mica, transparent or black, for each part |
+
+Your apps, tray icons, pins and shortcuts stay where they are. explorust also works with [Smooth](https://github.com/fursonek/smooth).
 
 ## Install
 
-Download `explorust-setup.exe` from the [latest release](https://github.com/klNuno/explorust/releases/latest) and run it: explorust takes over at once, without signing out. The installer adds the project's own certificate to the trusted roots of the PC, which `explorust-keys.exe` needs to run. Updates come from the settings window: it shows what is out, installs it and brings explorust back. Nothing is downloaded before you ask.
+Run `explorust-setup.exe` from the [latest release](https://github.com/klNuno/explorust/releases/latest). explorust takes over at once, without signing out. The installer adds the project's own certificate to the trusted roots of the PC, which `explorust-keys.exe` needs to run.
 
-![The settings window: a live preview of the taskbar over its options](docs/settings.jpg)
+Updates come from the settings window: it shows what is out and installs it when you ask.
 
-## Rollback first
+## Going back to Windows
 
-Winlogon starts `explorust-guard.exe`, never explorust itself. The guard brings explorer.exe back when explorust crashes twice, does not get ready in time, hangs, or fails its self-test after a Windows update. At any time:
+Press Ctrl+Alt+Shift+F12 at any time and Explorer is back for the session. The tray icon also has "Return to Windows Explorer" and "Uninstall".
 
-- Ctrl+Alt+Shift+F12 switches to explorer for the session (the welcome lets you rehearse it once);
-- the explorust tray icon offers "Back to Windows" and "Uninstall";
-- `explorust-guard --restore` removes the shell setting, so the next logon is plain Windows.
+It also comes back by itself. Windows starts `explorust-guard.exe`, never explorust itself, and the guard brings Explorer back when explorust crashes twice, hangs, is not ready in time, or fails its self-test after a Windows update. `explorust-guard --restore` removes the shell setting by hand, and the next sign-in is plain Windows.
 
 ## Parts
 
@@ -36,10 +62,6 @@ Winlogon starts `explorust-guard.exe`, never explorust itself. The guard brings 
 | `settings` | Appearance per surface (Windows, Acrylic, Transparent, Mica, OLED black), updates and the welcome |
 | `viewer`, `taskman` | Default image viewer and task manager |
 | `setup` | One-file installer; the notices of the libraries it ships land beside the programs in `THIRD-PARTY-LICENSES.txt` |
-
-## With Smooth
-
-While [Smooth](https://github.com/fursonek/smooth) runs, explorust gives it the taskbar's place and the keys it answers, and keeps the desktop, File Explorer, context menus and notifications. Quit Smooth and explorust's own bar comes back.
 
 ## Build
 
