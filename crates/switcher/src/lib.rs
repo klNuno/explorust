@@ -43,6 +43,12 @@ mod window;
 #[cfg(target_os = "windows")]
 mod windows_list;
 
+/// The English or the French text, in the language explorust speaks now.
+#[cfg(windows)]
+fn tr(en: &'static str, fr: &'static str) -> &'static str {
+    if render::lang::french() { fr } else { en }
+}
+
 /// Runs the switcher until shutdown.
 pub fn run() {
     #[cfg(target_os = "windows")]

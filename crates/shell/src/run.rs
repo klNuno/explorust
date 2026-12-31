@@ -4,7 +4,7 @@
 use crate::startup_retry::SessionStartup;
 use crate::app_host::{WINDOWS_HOST, WINDOWS_HOST_FLAG};
 use crate::app_runtime::Runtime;
-use crate::{actions, app_list, components, events, guardwatch, keyhost, launch_timing, log, minimized, problem, reopen, selftest, wallpaper};
+use crate::{actions, app_list, components, events, guardwatch, keyhost, launch_timing, log, minimized, problem, reopen, selftest, startup, wallpaper, welcome_screen};
 use std::sync::mpsc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -209,6 +209,10 @@ fn shell(args: &Args) -> i32 {
         return code;
     }
     app_list_init.wait();
+    let awaited = startup::awaited();
+    if awaited.smooth {
+        taskbar::smooth_starts_with_session();
+    }
     components::spawn_parts(false);
     actions::spawn();
     keyhost::start();
@@ -230,6 +234,7 @@ fn shell(args: &Args) -> i32 {
     if let Some(phases) = &phases {
         signal(&phases.native, "native ready");
     }
+    welcome_screen::end_when_drawn(awaited);
     components::spawn_deferred();
     let mut startup = SessionStartup::default();
     if args.guard.is_some() && !negotiated {

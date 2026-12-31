@@ -9,6 +9,8 @@ mod hotkey;
 pub mod install;
 pub mod launch_timing;
 pub mod log;
+#[path = "../../lang.rs"]
+mod lang;
 mod manage;
 mod notice;
 mod package;

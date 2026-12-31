@@ -1,4 +1,4 @@
-//! While Smooth runs in the bar's place: the bar goes out of sight as with auto-hide and stays
+//! While Smooth runs in the bar's place, or is about to at sign-in: the bar goes out of sight as with auto-hide and stays
 //! there, under the other windows, and keeps answering apps. It reserves the strip Smooth's bar
 //! needs on each monitor, which nobody does without explorer.
 
@@ -9,7 +9,7 @@ use crate::win::{own_icon, presence::monitors, workarea};
 /// Windows' settings for the bar, set aside while Smooth has its place.
 pub(super) fn settings(smooth: &Smooth) -> Settings {
     let s = settings::read();
-    if smooth.in_place() { s.set_aside() } else { s }
+    if smooth.has_place() { s.set_aside() } else { s }
 }
 
 /// The strip kept off the work area of `monitor`: the bar's own, or the one Smooth's bar needs.
@@ -24,9 +24,20 @@ impl Bar {
     /// Smooth started, stopped or changed its settings: gives it the place, or takes it back.
     pub(super) fn smooth_changed(&mut self) {
         let hwnd = self.views[0].hwnd;
-        if !self.smooth.refresh(hwnd, WM_APP_SMOOTH) {
-            return;
+        if self.smooth.refresh(hwnd, WM_APP_SMOOTH) {
+            self.place_changed();
         }
+    }
+
+    /// A Smooth that starts with the session had its time to come.
+    pub(super) fn smooth_late(&mut self) {
+        if self.smooth.give_up() {
+            log::line("smooth: did not come, the bar takes its place back");
+            self.place_changed();
+        }
+    }
+
+    fn place_changed(&mut self) {
         let was = self.settings.aside;
         // SAFETY: a plain query.
         self.publish_keys(unsafe { GetForegroundWindow() });

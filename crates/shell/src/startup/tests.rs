@@ -64,25 +64,13 @@ fn session_runner_survives_its_launcher() {
         Ok("run") => {
             let fixture = Fixture::new(std::env::var(FIXTURE).unwrap().parse().unwrap());
             let mut batch = Batch::default();
-            launch_registry(
-                &mut batch,
-                HKEY_CURRENT_USER,
-                &fixture.key("RunOnce"),
-                registry::NATIVE,
-                true,
-                false,
-                None,
-            );
+            for entry in entries(HKEY_CURRENT_USER, &fixture.key("RunOnce"), registry::NATIVE, true, false) {
+                entry.launch(&mut batch, None);
+            }
             fixture.wait_for("continue");
-            launch_registry(
-                &mut batch,
-                HKEY_CURRENT_USER,
-                &fixture.key("Run"),
-                registry::NATIVE,
-                false,
-                false,
-                None,
-            );
+            for entry in entries(HKEY_CURRENT_USER, &fixture.key("Run"), registry::NATIVE, false, false) {
+                entry.launch(&mut batch, None);
+            }
             batch.finish();
             std::fs::write(fixture.dir.join("finished"), "runner finished").unwrap();
         }

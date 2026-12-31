@@ -804,7 +804,17 @@ unsafe extern "system" fn menu_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
         WM_DPICHANGED | WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
             if msg == WM_SETTINGCHANGE {
                 let animate = render::kit::animations();
-                with(|s| s.animate = animate);
+                let changed = render::lang::is_change(lp);
+                with(|s| {
+                    s.animate = animate;
+                    if changed {
+                        s.s = strings::for_langid(render::lang::ui_language());
+                        s.dirty = true;
+                        if s.shown {
+                            let _ = s.draw();
+                        }
+                    }
+                });
             }
             if with(|s| s.shown) == Some(true) {
                 position::queue_rescale(h);

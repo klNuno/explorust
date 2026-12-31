@@ -40,6 +40,12 @@ mod wallpaper;
 #[cfg(target_os = "windows")]
 mod workerw;
 
+/// A live wallpaper of another program is on the desktop.
+#[cfg(target_os = "windows")]
+pub fn wallpaper_app_shown() -> bool {
+    progman::wallpaper_app_shown()
+}
+
 /// Runs the desktop until shutdown.
 pub fn run() {
     #[cfg(target_os = "windows")]

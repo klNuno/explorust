@@ -18,6 +18,7 @@ mod input;
 mod log;
 mod menus;
 mod move_progress;
+mod opening;
 mod operations;
 mod place;
 mod search;
@@ -39,7 +40,6 @@ use std::sync::{Arc, Mutex, Weak};
 use views::{Destination, Open, Windows};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::*;
-use windows::Win32::Globalization::GetUserDefaultUILanguage;
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetTickCount;
@@ -47,7 +47,11 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_core::HSTRING;
 
 const TIMER_SPARE: usize = 1;
+/// The next spare is prepared once the window that took the last one has its content and its
+/// opening animation behind it, or this long after the request when it never says so.
 const SPARE_DELAY_MS: u32 = 800;
+const SPARE_AFTER_CONTENT_MS: u32 = 150;
+/// The spare is taken (wParam 0), or a window that was opened has its content (1).
 pub(super) const MSG_REARM_SPARE: u32 = WM_APP + 0x135;
 
 thread_local! {
@@ -85,13 +89,9 @@ pub fn dark_mode_for_process() {
     shell::dark_process();
 }
 
-/// The user's UI language tag, such as `fr-FR`.
+/// The tag of the language to draw in ([`render::lang`]).
 pub fn ui_language() -> String {
-    let id = unsafe { GetUserDefaultUILanguage() };
-    match id & 0x3ff {
-        0x0c => "fr-FR".into(),
-        _ => "en-US".into(),
-    }
+    if render::lang::french() { "fr-FR".into() } else { "en-US".into() }
 }
 
 fn request_open(destination: Destination, requested: Instant, queued_ms: u32) {
@@ -145,7 +145,8 @@ unsafe extern "system" fn cmd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             }
             MSG_REARM_SPARE => {
                 if PREWARM_ENABLED.with(Cell::get) {
-                    let _ = SetTimer(Some(hwnd), TIMER_SPARE, SPARE_DELAY_MS, None);
+                    let delay = if wp.0 == 0 { SPARE_DELAY_MS } else { SPARE_AFTER_CONTENT_MS };
+                    let _ = SetTimer(Some(hwnd), TIMER_SPARE, delay, None);
                 }
                 LRESULT(0)
             }

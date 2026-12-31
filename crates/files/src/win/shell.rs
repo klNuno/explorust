@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use crate::panes::Right;
 use crate::start_folder::StartFolder;
 use windows::Win32::Foundation::{E_ABORT, E_INVALIDARG, HANDLE, HWND, LPARAM, POINTL};
-use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
+use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, GetLogicalDrives};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree, IDataObject};
 use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
@@ -193,6 +193,19 @@ pub fn home() -> Option<Pidl> {
 /// This PC (`::{20D04FE0-3AEA-1069-A2D8-08002B30309D}`).
 pub fn this_pc() -> Option<Pidl> {
     Pidl::parse("shell:MyComputerFolder")
+}
+
+/// Tells the views of This PC to read the free space of the drives again: one prepared ahead shows
+/// what it was then. Windows' own notice, which no view waits for.
+pub fn free_space_changed() {
+    // SAFETY: a plain query, then one notice per drive whose root is copied before it returns.
+    unsafe {
+        let drives = GetLogicalDrives();
+        for drive in (0..26u8).filter(|drive| drives & (1 << drive) != 0) {
+            let root = [u16::from(b'A' + drive), u16::from(b':'), u16::from(b'\\'), 0];
+            SHChangeNotify(SHCNE_FREESPACE, SHCNF_PATHW, Some(root.as_ptr().cast()), None);
+        }
+    }
 }
 
 pub fn is_recycle_bin(folder: Option<&Pidl>) -> bool {

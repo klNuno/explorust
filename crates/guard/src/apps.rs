@@ -1,8 +1,8 @@
-//! How a user who never opens a terminal finds the way back: an entry in Settings > Apps
+//! How a user who never opens a terminal finds the way back.
 //! The Apps entry and Start shortcuts for Settings, uninstall and session fallback.
 //! These machine-wide registrations are written elevated by `--install`.
 
-use crate::{log, reg, ui::tr};
+use crate::{install::GUARD_EXE, log, reg, switch_events::SWITCH_EXE, ui::tr};
 use std::path::{Path, PathBuf};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, IPersistFile};
 use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
@@ -52,6 +52,19 @@ fn shortcuts() -> [(&'static str, &'static str, &'static str); 5] {
     ]
 }
 
+/// The program a shortcut starts. Never one that stays running: Task Manager gives a program the
+/// name of the first shortcut that starts it, and all of explorust was listed as "Check for
+/// explorust updates". The switch hands these commands to the guard and ends; without it
+/// (`has_switch`) the ways back still start the guard.
+fn program(args: &str, has_switch: bool) -> Option<&'static str> {
+    match args {
+        "" => Some(SETTINGS_EXE),
+        _ if has_switch => Some(SWITCH_EXE),
+        "--switch" => None,
+        _ => Some(GUARD_EXE),
+    }
+}
+
 fn make_link(path: &Path, target: &Path, args: &str, description: &str, icon: &Path) -> Result<(), String> {
     // SAFETY: COM on this thread for the shell link object, released when it drops.
     unsafe {
@@ -81,7 +94,7 @@ pub fn register(guard: &Path) -> Result<String, String> {
     let quiet = format!("\"{g}\" --uninstall --quiet");
     let location = dir.display().to_string();
     let settings = dir.join(SETTINGS_EXE);
-    let switch = dir.join(crate::switch_events::SWITCH_EXE);
+    let has_switch = dir.join(SWITCH_EXE).is_file();
     let icon = format!("\"{}\",0", settings.display());
     let entry = reg::set_uninstall_entry(
         &[
@@ -111,13 +124,8 @@ pub fn register(guard: &Path) -> Result<String, String> {
         }
     }
     for (name, args, desc) in shortcuts() {
-        let target = match args {
-            "" => &settings,
-            "--switch" if switch.is_file() => &switch,
-            "--switch" => continue,
-            _ => guard,
-        };
-        match make_link(&folder.join(format!("{name}.lnk")), target, args, desc, &settings) {
+        let Some(program) = program(args, has_switch) else { continue };
+        match make_link(&folder.join(format!("{name}.lnk")), &dir.join(program), args, desc, &settings) {
             Ok(()) => made += 1,
             Err(e) => errors.push(e),
         }
@@ -137,8 +145,11 @@ pub fn register(guard: &Path) -> Result<String, String> {
 
 /// Removes the Apps entry and the Start menu folder; Err when the entry stays.
 pub fn unregister() -> Result<String, String> {
-    if let Err(e) = reg::delete_app_list_host() {
-        log::line(&format!("uninstall: {e}"));
+    let shell = crate::manage::shell_value(&crate::install::dir().join(crate::install::GUARD_EXE));
+    for removed in [reg::delete_app_list_host(), reg::delete_ends_welcome(&shell)] {
+        if let Err(e) = removed {
+            log::line(&format!("uninstall: {e}"));
+        }
     }
     let entry = match reg::delete_uninstall_entry() {
         Ok(true) => "removed".to_string(),
@@ -152,4 +163,23 @@ pub fn unregister() -> Result<String, String> {
         Err(e) => format!("{e}"),
     };
     Ok(format!("apps entry {entry}, Start menu shortcuts {links}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_shortcut_starts_a_program_that_stays_running() {
+        for (name, args, _) in shortcuts() {
+            assert!(matches!(program(args, true), Some(SETTINGS_EXE | SWITCH_EXE)), "{name}");
+        }
+    }
+
+    #[test]
+    fn the_ways_back_work_without_the_switch() {
+        assert_eq!(program("--uninstall", false), Some(GUARD_EXE));
+        assert_eq!(program("--fallback", false), Some(GUARD_EXE));
+        assert_eq!(program("--switch", false), None);
+    }
 }

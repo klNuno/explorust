@@ -194,7 +194,7 @@ impl Painter {
             }
             let cy = n.y + n.h / 2.0;
             text::draw(&ctx, &self.text, &self.big_glyph, ADD_GLYPH, n.x, n.right(), cy + 2.0, &white, false);
-            text::draw(&ctx, &self.text, &self.center, "New desktop", n.x, n.right(), cy + 30.0, &white, false);
+            text::draw(&ctx, &self.text, &self.center, crate::tr("New desktop", "Nouveau bureau"), n.x, n.right(), cy + 30.0, &white, false);
             ctx.SetTransform(&Matrix3x2::identity());
         }
         self.surface.end()

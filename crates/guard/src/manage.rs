@@ -116,7 +116,13 @@ fn machine_install(from: &Path, packaged: bool) -> Result<PathBuf, String> {
         let added = packaged && package::add(&install::dir())?;
         let enable = || {
             apps::register(guard).map_err(|e| format!("Apps entry: {e}"))?;
-            set_shell(guard, true)
+            set_shell(guard, true)?;
+            // Last: the version that stays after a failed install may not take the Welcome screen
+            // away, and Windows would keep it half a minute at each sign-in.
+            if let Err(e) = reg::set_ends_welcome(&shell_value(guard)) {
+                say(&format!("install: Windows will end the Welcome screen before the desktop is drawn ({e})"));
+            }
+            Ok(())
         };
         if let Err(error) = enable() {
             if added && let Err(cleanup) = package::remove_current() {
@@ -132,6 +138,11 @@ fn machine_install(from: &Path, packaged: bool) -> Result<PathBuf, String> {
     })
 }
 
+/// The `Shell` value, to the character: Windows looks the shell up by it (`reg::set_ends_welcome`).
+pub fn shell_value(guard: &Path) -> String {
+    format!("\"{}\"", guard.display())
+}
+
 fn set_shell(guard: &Path, register_user: bool) -> Result<(), String> {
     let sid = if register_user {
         let sid = account::own_sid().ok_or("users list: this account's SID is unknown")?;
@@ -140,7 +151,7 @@ fn set_shell(guard: &Path, register_user: bool) -> Result<(), String> {
     } else {
         None
     };
-    let result = reg::set_shell(&format!("\"{}\"", guard.display())).map_err(|e| format!("Shell value: {e}"));
+    let result = reg::set_shell(&shell_value(guard)).map_err(|e| format!("Shell value: {e}"));
     if result.is_err() && let Some(sid) = sid && reg::shell().is_none() {
         let _ = reg::remove_machine_user(&sid);
     }

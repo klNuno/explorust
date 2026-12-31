@@ -14,6 +14,13 @@ impl StartFolder {
         }
     }
 
+    /// Whether the window prepared on this folder takes a request (`wanted`: a starting folder, or
+    /// none for a path). While it is still being prepared it only takes its own folder: it is
+    /// ahead of any window that would start now.
+    pub fn serves(self, prepared: bool, wanted: Option<Self>) -> bool {
+        prepared || wanted == Some(self)
+    }
+
     /// Resolving it can block: Downloads may be redirected to a slow or unreachable network
     /// share, so a live window resolves it off its own STA (Home and This PC are namespace roots).
     pub fn may_block(self) -> bool {
@@ -45,6 +52,16 @@ mod tests {
             assert_eq!(StartFolder::for_new_tab(value), StartFolder::from_launch_to(value), "LaunchTo {value:?}");
         }
         assert_eq!(StartFolder::for_new_tab(Some(1)), StartFolder::ThisPc);
+    }
+
+    #[test]
+    fn a_window_still_being_prepared_takes_its_own_folder_only() {
+        let spare = StartFolder::ThisPc;
+        assert!(spare.serves(false, Some(StartFolder::ThisPc)), "Win+E pressed early waits for the window on its way");
+        assert!(!spare.serves(false, Some(StartFolder::Home)));
+        assert!(!spare.serves(false, None), "a path cannot be told to a browser in its first navigation");
+        assert!(spare.serves(true, None));
+        assert!(spare.serves(true, Some(StartFolder::ThisPc)));
     }
 
     #[test]

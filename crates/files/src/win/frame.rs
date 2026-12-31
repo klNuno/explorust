@@ -40,8 +40,8 @@ use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::System::Com::IServiceProvider;
 use windows::Win32::UI::Shell::{
-    FOLDERVIEWMODE, FVM_AUTO, IInputObject, IShellView, SIGDN_DESKTOPABSOLUTEEDITING, SVGIO_SELECTION,
-    SVSI_DESELECTOTHERS, SVSI_ENSUREVISIBLE, SVSI_FOCUSED, SVSI_SELECT, SVUIA_ACTIVATE_FOCUS,
+    DefSubclassProc, FOLDERVIEWMODE, FVM_AUTO, IInputObject, IShellView, SIGDN_DESKTOPABSOLUTEEDITING, SVGIO_ALLVIEW, SVGIO_SELECTION,
+    SVSI_DESELECTOTHERS, SVSI_ENSUREVISIBLE, SVSI_FOCUSED, SVSI_SELECT, SVUIA_ACTIVATE_FOCUS, SetWindowSubclass,
 };
 use windows_core::Interface;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -168,7 +168,9 @@ pub struct Frame {
     /// When the window was asked for, until its view is ready (logged then).
     pub opened: Option<Instant>,
     /// Cookie of the window in the shell's window list.
-    sw_cookie: Option<i32>,
+    listing: Option<shellwindows::Listing>,
+    /// The first frame of the chrome sent to the composition since `show`.
+    presented: Option<Instant>,
     /// An item (absolute ID list) to select once its folder shows.
     select: Option<Pidl>,
     /// A tab dragged off the strip, torn into a new window on release.
@@ -232,6 +234,8 @@ thread_local! {
     static FRAMES: RefCell<Vec<(HWND, Rc<FrameSlot>)>> = const { RefCell::new(Vec::new()) };
     static SHARED: RefCell<Option<(Rc<Shared>, &'static Strings)>> = const { RefCell::new(None) };
     static NEW_WINDOW: Cell<Option<HWND>> = const { Cell::new(None) };
+    /// A frame that warms up, and the cloaked window around it.
+    static STAGE: Cell<Option<(HWND, HWND)>> = const { Cell::new(None) };
     static BROWSES: RefCell<Vec<(HWND, usize, Pidl)>> = const { RefCell::new(Vec::new()) };
     static NAVIGATION: RefCell<Vec<(HWND, usize, tab::Navigation)>> = const { RefCell::new(Vec::new()) };
 }
@@ -266,6 +270,13 @@ fn restyle(hwnd: HWND) {
     let Some(slot) = find(hwnd) else { return };
     let busy = slot.frame.try_borrow_mut().is_err();
     if !slot.restyle.request(busy) || slot.with(hwnd, |f| {
+        if let Some(s) = SHARED.with(|x| x.borrow().as_ref().map(|shared| shared.1)) && !std::ptr::eq(s, f.s) {
+            f.s = s;
+            f.extra_spans_width = None;
+            if let Some(details) = &mut f.details {
+                details.forget();
+            }
+        }
         f.extend_frame();
         f.draw();
     }).is_none() {
@@ -274,6 +285,17 @@ fn restyle(hwnd: HWND) {
     unsafe {
         let _ = RedrawWindow(Some(hwnd), None, None, RDW_ERASE | RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN);
     }
+}
+
+/// The language changed: the texts of this thread's frames are read again and drawn.
+fn speak(hwnd: HWND) {
+    let s = crate::text::for_language(&super::ui_language());
+    SHARED.with(|x| {
+        if let Some(shared) = x.borrow_mut().as_mut() {
+            shared.1 = s;
+        }
+    });
+    restyle(hwnd);
 }
 
 /// Runs `f` on the frame of `hwnd` unless it is already in use further up the stack.
@@ -452,7 +474,8 @@ pub fn create(place: &Pidl, x: i32, y: i32, reload_folder: Arc<Mutex<Option<Stri
             initial_navigation_failed: false,
             laid_out: (0, 0, 0),
             opened: None,
-            sw_cookie: None,
+            listing: None,
+            presented: None,
             select: None,
             tear: None,
             new_tabs: Arc::default(),
@@ -544,26 +567,119 @@ pub fn restore_panes(hwnd: HWND) {
     with(hwnd, Frame::restore_panes);
 }
 
-/// Paint native children once the HWND is visible to User32, then reveal the composed tree.
-/// False when Windows left it behind the window in front.
-pub fn show(hwnd: HWND, place: &Pidl) -> bool {
-    // ShellWindows registration can pump messages. Finish it before exposing the window, so
-    // a taskbar request posted as it appears reaches the Files message loop.
-    let cookie = shellwindows::register(hwnd, place);
-    let front = unsafe {
+/// Shows a prepared window to User32 only, inside a window that DWM keeps cloaked: Windows' items
+/// view lays out, fetches its icons and free space and paints for a visible window alone, and all
+/// of that would wait for the first opening. The outer one is a tool window that takes no
+/// activation, in no taskbar, no Alt+Tab and no focus order. DWM animates the first show of a
+/// top-level window alone, which is why the frame is a child until `rest`.
+pub fn warm(hwnd: HWND) {
+    // SAFETY: windows of this thread, and a style of our own window that is hidden while it changes.
+    let stage = unsafe {
+        let mut at = RECT::default();
+        let _ = GetWindowRect(hwnd, &mut at);
+        let Ok(stage) = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("Static"), None, WS_POPUP | WS_CLIPCHILDREN,
+            at.left, at.top, at.right - at.left, at.bottom - at.top, None, None, None, None,
+        ) else {
+            log::line("Files spare: no window to warm it in");
+            return;
+        };
+        cloak(stage, true);
+        let _ = SetWindowSubclass(stage, Some(pass_on), 0, hwnd.0 as usize);
+        let _ = ShowWindow(stage, SW_SHOWNA);
+        set_child(hwnd, true);
+        let _ = SetParent(hwnd, Some(stage));
+        let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        let _ = ShowWindow(hwnd, SW_SHOWNA);
+        stage
+    };
+    STAGE.set(Some((hwnd, stage)));
+    repaint(hwnd);
+}
+
+/// The stage hears what Windows and Settings tell every top-level window. The frame is none while it
+/// is a child, and would open in the last language or with the last folder options.
+unsafe extern "system" fn pass_on(stage: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _: usize, frame: usize) -> LRESULT {
+    // SAFETY: a message for both windows of this thread, its text alive until this returns.
+    unsafe {
+        if matches!(msg, WM_SETTINGCHANGE | WM_THEMECHANGED | WM_SYSCOLORCHANGE) {
+            SendMessageW(HWND(frame as _), msg, Some(wp), Some(lp));
+        }
+        DefSubclassProc(stage, msg, wp, lp)
+    }
+}
+
+/// Hides a window after `warm`, as it was. The view keeps its items, their icons and their places.
+pub fn rest(hwnd: HWND) {
+    let Some((_, stage)) = STAGE.take().filter(|&(warmed, _)| warmed == hwnd) else { return };
+    // SAFETY: windows of this thread; the outer one goes once the frame left it.
+    unsafe {
+        let mut at = RECT::default();
+        let _ = GetWindowRect(stage, &mut at);
+        let _ = ShowWindow(hwnd, SW_HIDE);
+        let _ = SetParent(hwnd, None);
+        set_child(hwnd, false);
+        let _ = SetWindowPos(hwnd, None, at.left, at.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        let _ = DestroyWindow(stage);
+    }
+    cloak(hwnd, true);
+}
+
+fn set_child(hwnd: HWND, on: bool) {
+    let child = WS_CHILD.0 as isize;
+    // SAFETY: a style of our own window, hidden while it changes.
+    unsafe {
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        SetWindowLongPtrW(hwnd, GWL_STYLE, if on { style | child } else { style & !child });
+    }
+}
+
+/// Whether the active tab's view has items yet.
+pub fn has_items(hwnd: HWND) -> bool {
+    with(hwnd, |f| f.tab().and_then(Tab::folder_view))
+        .flatten()
+        // SAFETY: a call to the view on its own thread, with the frame free again.
+        .is_some_and(|view| unsafe { view.ItemCount(SVGIO_ALLVIEW) }.is_ok_and(|count| count > 0))
+}
+
+/// When a window was on screen, and what it took.
+pub struct Shown {
+    pub shown: Instant,
+    /// The first frame of the chrome; none when nothing changed since the window was prepared.
+    pub presented: Option<Instant>,
+    /// The items and the panes, for the first time.
+    pub painted: Instant,
+    /// False when Windows left the window behind the one in front.
+    pub front: bool,
+    pub activated: Instant,
+}
+
+/// Puts a prepared window on screen. Nothing here may wait for another process: the key press is
+/// already behind.
+pub fn show(hwnd: HWND) -> Shown {
+    with(hwnd, |f| f.presented = None);
+    unsafe {
         // The focus rectangle waits for the keyboard, unless the keyboard opened the window.
         SendMessageW(hwnd, WM_CHANGEUISTATE, Some(WPARAM(UIS_INITIALIZE as usize)), Some(LPARAM(0)));
+        // A window prepared ahead is under those used since: its first frame would be too.
+        let _ = SetWindowPos(hwnd, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         // DWM animates a window that is shown, not one that is uncloaked.
         cloak(hwnd, false);
         let _ = ShowWindow(hwnd, SW_SHOWNA);
+        let shown = Instant::now();
         repaint(hwnd);
+        let painted = Instant::now();
+        let front = SetForegroundWindow(hwnd).as_bool();
+        let activated = Instant::now();
         let _ = windows::Win32::System::DataExchange::AddClipboardFormatListener(hwnd);
-        SetForegroundWindow(hwnd).as_bool()
-    };
-    if with(hwnd, |f| f.sw_cookie = cookie).is_none() && let Some(cookie) = cookie {
-        shellwindows::revoke(cookie);
+        Shown { shown, presented: with(hwnd, |f| f.presented).flatten(), painted, front, activated }
     }
-    front
+}
+
+/// Puts a window on screen in the shell's window list.
+pub fn list(hwnd: HWND, place: &Pidl) {
+    let listing = shellwindows::register(hwnd, place);
+    with(hwnd, |f| f.listing = listing);
 }
 
 /// Lays the window out, and paints it when it comes back from minimized. False when its frame is
@@ -694,7 +810,6 @@ pub fn clear_thread() {
         }
     }
     SHARED.with(|shared| shared.borrow_mut().take());
-    shellwindows::clear_thread();
 }
 
 /// Intercept queued input before native browser children consume it. Sent app commands can also
@@ -871,14 +986,14 @@ impl Frame {
     /// The window list follows the active tab.
     fn tell_list(&self) {
         // Results are not the folder: a program that opens it gets a window that shows it.
-        if let Some(c) = self.sw_cookie && self.tab().is_some_and(|t| !t.query.is_empty()) {
+        if let Some(listing) = &self.listing && self.tab().is_some_and(|t| !t.query.is_empty()) {
             if let Some(results) = Pidl::parse("search-ms:") {
-                shellwindows::navigate(c, &results);
+                listing.navigate(&results);
             }
             return;
         }
-        if let (Some(c), Some(p)) = (self.sw_cookie, self.tab().and_then(|t| t.history.current())) {
-            shellwindows::navigate(c, p);
+        if let (Some(listing), Some(p)) = (&self.listing, self.tab().and_then(|t| t.history.current())) {
+            listing.navigate(p);
         }
     }
 
@@ -1003,8 +1118,11 @@ impl Frame {
         self.canvas.begin();
         // The canvas lies over the items: in full screen it stays, transparent.
         let mut spans = if full_screen { Vec::new() } else { chrome::draw(&self.canvas, &view) };
-        if let Err(e) = self.canvas.end() {
-            log::line(&format!("draw failed: {e}"));
+        match self.canvas.end() {
+            Ok(()) => {
+                self.presented.get_or_insert_with(Instant::now);
+            }
+            Err(e) => log::line(&format!("draw failed: {e}")),
         }
         let stops = if full_screen { Vec::new() } else { view.stops() };
         spans.extend_from_slice(&self.extra_spans);
@@ -2307,18 +2425,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     return DefWindowProcW(hwnd, msg, wp, lp);
                 }
                 let active = (wp.0 & 0xffff) != 0;
-                let cookie = with(hwnd, |f| {
+                with(hwnd, |f| {
                     let changed = f.window_active != active;
                     f.window_active = active;
                     f.hide_tip();
                     if changed {
                         f.draw();
                     }
-                    f.sw_cookie
+                    if let Some(listing) = &f.listing {
+                        listing.activated(active);
+                    }
                 });
-                if let Some(Some(c)) = cookie {
-                    shellwindows::activated(c, active);
-                }
                 DefWindowProcW(hwnd, msg, wp, lp)
             }
             // A minimized window has no client area: panes laid out in it come back white until they
@@ -2435,6 +2552,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 DefWindowProcW(hwnd, msg, wp, lp)
             }
+            WM_SETTINGCHANGE if render::lang::is_change(lp) => {
+                speak(hwnd);
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
             WM_CLIPBOARDUPDATE => {
                 with(hwnd, |f| f.draw());
                 LRESULT(0)
@@ -2495,9 +2616,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 if msg == WM_CLOSE || wp.0 & 0xfff0 == SC_CLOSE as usize => {
                 let _ = ShowWindow(hwnd, SW_HIDE);
                 // No program finds the window while it closes.
-                if let Some(Some(cookie)) = with(hwnd, |f| f.sw_cookie.take()) {
-                    shellwindows::revoke(cookie);
-                }
+                with(hwnd, |f| f.listing.take());
                 PostQuitMessage(0);
                 LRESULT(0)
             }
@@ -2507,7 +2626,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let _ = windows::Win32::System::DataExchange::RemoveClipboardFormatListener(hwnd);
                 BROWSES.with(|pending| pending.borrow_mut().retain(|(window, _, _)| *window != hwnd));
                 NAVIGATION.with(|pending| pending.borrow_mut().retain(|(window, _, _)| *window != hwnd));
-                if let Some(Some(c)) = with(hwnd, |f| {
+                with(hwnd, |f| {
                     f.new_tabs.close();
                     f.operations.take();
                     f.search_worker.take();
@@ -2522,10 +2641,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     f.icon_cache.clear();
                     f.tabs.clear();
                     f.reload_folder.lock().unwrap().take();
-                    f.sw_cookie.take()
-                }) {
-                    shellwindows::revoke(c);
-                }
+                    f.listing.take();
+                });
                 FRAMES.with(|f| f.borrow_mut().retain(|(h, _)| *h != hwnd));
                 PostQuitMessage(0);
                 LRESULT(0)

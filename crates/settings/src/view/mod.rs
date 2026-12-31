@@ -2,6 +2,7 @@
 //! own wallpaper ([`stage`]), the pane with the page's settings ([`pane`]), and the welcome.
 
 use crate::canvas::{Canvas, Font, Image, Wall};
+use crate::cover;
 use crate::glass::{self, Under as Below, white};
 use crate::layout::{self, Rect};
 use crate::motion::{Key, Motion};
@@ -80,7 +81,7 @@ pub enum Action {
     /// Gives every surface the look of this one.
     Everywhere(Part),
     Reset(Part),
-    /// The switch of a row of [`crate::options::TASKBAR`].
+    /// The switch of a row of [`crate::options`].
     Switch(u8),
     /// One choice of a row.
     Pick(u8, u8),
@@ -156,8 +157,10 @@ pub struct Model {
     /// The keyboard moved last: the focused control shows its ring.
     pub keyboard: bool,
     pub scroll: f32,
-    /// Windows' stored values, one per row of the Taskbar page (None: Windows' default applies).
+    /// The stored values, one per row of [`crate::options`] (None: its default applies).
     pub values: Vec<Option<u32>>,
+    /// What the taskbar leaves to Smooth while it runs ([`bus::yielded`]).
+    pub yielded: u32,
     pub fr: bool,
     /// The last change could not be stored.
     pub error: bool,
@@ -177,6 +180,11 @@ pub struct Model {
 }
 
 impl Model {
+    /// 1 when Smooth has the place of `page`, else 0.
+    fn cover(&self, page: Page) -> f32 {
+        f32::from(cover::covered(page, self.yielded))
+    }
+
     /// What the button of `action` does now, and its text.
     fn button(&self, action: Action, text: &'static str) -> (Action, &'static str) {
         match &self.undo {
@@ -289,6 +297,7 @@ impl Scene {
             let mut motion = self.motion.borrow_mut();
             motion.set(Key::Surface, 0.0);
             motion.set(Key::Scroll, 0.0);
+            motion.set(Key::Cover, m.cover(m.page));
         }
         let mut hits = Vec::new();
         let scroll = self.pen(canvas, m, g).window(&mut hits);
@@ -327,6 +336,14 @@ impl Pen<'_> {
     /// How lit `action` is: at once under the pointer or a finger, fading after.
     fn lit(&self, action: Action) -> f32 {
         self.motion.borrow_mut().lit(Key::Lit(action), self.m.hovered == Some(action))
+    }
+
+    /// The ink of `item`, whose place is taken as far as `cover`: all of it as long as the pointer
+    /// or the keyboard is on one of its actions, fading after.
+    fn ink(&self, item: Action, least: f32, cover: f32, holds: impl Fn(Action) -> bool) -> f32 {
+        let m = self.m;
+        let on = m.hovered.is_some_and(&holds) || m.keyboard && m.focused.is_some_and(&holds);
+        cover::ink(least, cover, self.motion.borrow_mut().lit(Key::Ink(item), on))
     }
 
     /// Windows draws no material: the miniature shows none either.
@@ -457,7 +474,9 @@ impl Pen<'_> {
             if !selected {
                 self.fill(r, glass::ROW_RADIUS, white(0.06 * lit));
             }
-            let color = if selected { kit::TEXT } else { white(0.72 + 0.28 * lit) };
+            let cover = self.go(Key::Covered(i as u8), self.m.cover(page));
+            let ink = self.ink(action, cover::IN_LIST, cover, |a| a == action);
+            let color = faded(if selected { kit::TEXT } else { white(0.72 + 0.28 * lit) }, ink);
             let icon = Rect::new(r.x + 12.0, r.y + 10.0, 20.0, 20.0);
             match page {
                 Page::Surface(part) => self.label(part_glyph(part), Font::Glyph, icon, color),
