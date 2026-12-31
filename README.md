@@ -10,17 +10,21 @@ Experimental, for Windows 11 (tested on builds 26200 and 26300). [Download the i
 
 From the key press to a finished window:
 
+<p>
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/speed-dark.svg">
   <img src="docs/speed-light.svg" width="840" alt="Opening Start takes 202 ms with explorust and 305 ms with Explorer. Search answers 21 ms after the last letter, Explorer 226 ms. A folder window takes 365 ms and 648 ms, the first one after sign-in 412 ms and 1058 ms.">
 </picture>
+</p>
 
 Memory in use after that, one square for each MB:
 
+<p>
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/memory-dark.svg">
   <img src="docs/memory-light.svg" width="840" alt="explorust uses 110 MB in all. Explorer uses 219 MB: 112 for explorer.exe, 66 for Start and 41 for search.">
 </picture>
+</p>
 
 Both ran in the same virtual machine with the same files. Start and the folder window were opened eight times each and six words were searched: the bars are medians. Memory is what each program keeps for itself.
 

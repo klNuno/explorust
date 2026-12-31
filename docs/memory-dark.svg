@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="840" height="246" viewBox="0 0 840 246" role="img" font-family="'Segoe UI Variable Text','Segoe UI',system-ui,-apple-system,'Helvetica Neue',sans-serif"><title>Memory in use, one square for one MB: explorust 110 MB; Explorer 219 MB</title><style>text{font-size:15px}.b{font-size:17px;font-weight:600}</style>
+<svg xmlns="http://www.w3.org/2000/svg" width="840" height="246" viewBox="0 0 840 246" role="img" font-family="'Segoe UI Variable Text','Segoe UI',system-ui,-apple-system,'Helvetica Neue',sans-serif"><title>Memory in use, one square for one MB: explorust 110 MB; Explorer 219 MB</title><style>text{font-size:15px}.b{font-size:16px;font-weight:600}</style>
 <rect width="840" height="246" rx="12" fill="#151b23"/>
 <g transform="translate(0 24)">
 <text x="24" y="14" fill="#f0f6fc" class="b">explorust</text>

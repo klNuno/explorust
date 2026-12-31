@@ -37,7 +37,7 @@ def svg(c, height, title, body, style=""):
     return (
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{WIDTH}" height="{height}" viewBox="0 0 {WIDTH} {height}" '
         f'role="img" font-family="{FONT}"><title>{title}</title>'
-        f'<style>text{{font-size:15px}}.b{{font-size:17px;font-weight:600}}{style}</style>\n'
+        f'<style>text{{font-size:15px}}.b{{font-size:16px;font-weight:600}}{style}</style>\n'
         f'<rect width="{WIDTH}" height="{height}" rx="12" fill="{c["card"]}"/>\n<g transform="translate(0 {PAD})">\n{body}\n</g>\n</svg>\n'
     )
 
