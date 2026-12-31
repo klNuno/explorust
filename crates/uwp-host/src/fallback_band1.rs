@@ -1,4 +1,7 @@
-//! Build-specific redirection of the immersive fallback window's desktop band.
+//! Build-specific redirection of the bands twinui.pcshell.dll creates its windows in: the immersive
+//! fallback window goes to the desktop band, and so does any window user32 refuses in its own. Such
+//! a refusal ends the process: the name shown on a virtual desktop switch (band 18, twinui
+//! 10.0.26100.10248) fails fast in `XamlExplorerHostWindow` when its window is null.
 
 use std::{
     ffi::c_void,
@@ -32,6 +35,8 @@ type CreateWindowInBand = unsafe extern "system" fn(
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
+    fn GetLastError() -> u32;
+    fn SetLastError(code: u32);
     fn VirtualProtect(address: *mut c_void, size: usize, protection: u32, old: *mut u32) -> i32;
 }
 
@@ -63,25 +68,26 @@ unsafe extern "system" fn redirect_create_window_in_band(
     } else {
         band
     };
-    // SAFETY: The signature matches user32!CreateWindowInBand. Only the
-    // fallback's requested band changes; all other arguments pass through.
-    unsafe {
-        original(
-            ex_style,
-            class,
-            name,
-            style,
-            x,
-            y,
-            width,
-            height,
-            parent,
-            menu,
-            instance,
-            parameter,
-            requested_band,
-        )
+    // SAFETY: The signature matches user32!CreateWindowInBand. Only the band changes; all other
+    // arguments pass through.
+    let call = |band: u32| unsafe {
+        original(ex_style, class, name, style, x, y, width, height, parent, menu, instance, parameter, band)
+    };
+    let hwnd = call(requested_band);
+    if !hwnd.is_null() || requested_band <= DESKTOP_BAND {
+        return hwnd;
     }
+    // SAFETY: reads the error the failed call just set.
+    let error = unsafe { GetLastError() };
+    let retry = call(DESKTOP_BAND);
+    // SAFETY: the error of the retry, kept for the caller: logging may change it.
+    let retry_error = unsafe { GetLastError() };
+    hlog!(
+        "phase=twinui-window band={band} ex_style={ex_style:#x} at={x},{y} {width}x{height} last_error={error}, retry band={DESKTOP_BAND} hwnd={retry:?} last_error={retry_error}"
+    );
+    // SAFETY: see above.
+    unsafe { SetLastError(retry_error) };
+    retry
 }
 
 pub struct FallbackBandRedirect {
