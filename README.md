@@ -28,7 +28,7 @@ Both ran in the same virtual machine with the same files. Start and the folder w
 
 | | |
 | --- | --- |
-| ![Start open on its pinned apps](docs/start.jpg)<br>Start, with search across apps, settings and the files of your drives | ![Search results for a folder, a few letters in](docs/search.jpg)<br>Results change with each letter |
+| ![Start open on its pinned apps](docs/start.jpg)<br>Start, with search across apps, settings and the files of your drives | ![Search results for the letters "not", Notepad first](docs/search.jpg)<br>Results change with each letter |
 | ![The context menu of a picture, with its compress submenu open](docs/context-menu.jpg)<br>Context menus with your apps' own entries | ![Alt+Tab over three windows](docs/alt-tab.jpg)<br>Alt+Tab with live previews |
 | ![The image viewer on a landscape](docs/viewer.jpg)<br>An image viewer and a task manager of its own | ![The settings window: a live preview over its options](docs/settings.jpg)<br>Glass, Mica, transparent or black, for each part |
 
