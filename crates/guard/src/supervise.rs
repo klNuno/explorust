@@ -8,12 +8,13 @@ use crate::app_host::{self, AppHost, Stage};
 use crate::notice::{self, Notice};
 use crate::launch_timing::{self, HostOutcome, Settle};
 use crate::policy::{AtLogon, MAX_STREAK, PROBE, Watchdog, at_logon};
-use crate::proc::{Child, Event, wait_any};
+use crate::proc::{Child, Event, QUIT_EVENT, wait_any};
 use crate::startup_retry::SessionStartup;
 use crate::taskbar::{self, Start};
 use crate::{folders, hotkey, log, reg, wallpaper};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SHUTTINGDOWN};
 
 pub use launch_timing::FALLBACK_EVENT;
 use crate::switch_events::{CANCEL_FOR_RESTORE, EXITING_EXPLORER, RELEASE_EXPLORER, WATCHES_EXPLORER_HANDOFF};
@@ -32,6 +33,8 @@ enum End {
     Reload,
     /// All render targets in this process need a fresh graphics device.
     GraphicsLost,
+    /// The user ended a running explorust from Windows' "not responding" box.
+    EndedByUser,
 }
 
 /// The exit code of `explorust --reload`.
@@ -39,6 +42,9 @@ const RELOAD: u32 = 5;
 /// explorust's exit code when it found a problem itself (a part that crashed twice or hangs, the
 /// keyboard helper dying): its reason is in `problem.txt`.
 const PROBLEM: u32 = 6;
+/// What the "not responding" box ends a program with: 0 when its button does it, this one when
+/// Windows Error Reporting does.
+const HUNG: u32 = 0xCFFF_FFFF;
 
 /// `adopt`: the pid of a running explorust whose guard died; it is watched instead of starting one.
 pub fn run(adopt: Option<(u32, Option<String>)>, mut rollback: Option<Event>, explorer_ready: Option<&Event>) -> u32 {
@@ -66,7 +72,8 @@ pub fn run(adopt: Option<(u32, Option<String>)>, mut rollback: Option<Event>, ex
     let mut attempt = 0u32;
     let mut adopted = None;
     let mut startup = SessionStartup::default();
-    let mut graphics_restarted_at = None;
+    let mut graphics_restarted_at: Option<Instant> = None;
+    let mut ended_at: Option<Instant> = None;
     let mut host = AppHost::default();
     let mut host_problem = None;
     if let Some((pid, name)) = adopt {
@@ -129,15 +136,22 @@ pub fn run(adopt: Option<(u32, Option<String>)>, mut rollback: Option<Event>, ex
                 return explorer(None);
             }
             End::GraphicsLost => {
-                let now = Instant::now();
-                let recovery = launch_timing::NATIVE_BUDGET + launch_timing::IMMERSIVE_BUDGET;
-                if graphics_restarted_at.is_none_or(|then| now.duration_since(then) >= recovery) {
-                    graphics_restarted_at = Some(now);
+                if launch_timing::may_restart(graphics_restarted_at.map(|then| then.elapsed())) {
+                    graphics_restarted_at = Some(Instant::now());
                     host = app_host::after_restart(host, false);
                     log::line("graphics device lost: restarting explorust");
                     continue;
                 }
                 "graphics device lost again during shell recovery".into()
+            }
+            End::EndedByUser => {
+                if launch_timing::may_restart(ended_at.map(|then| then.elapsed())) {
+                    ended_at = Some(Instant::now());
+                    host = app_host::after_restart(host, false);
+                    log::line("explorust was ended from outside: starting it again");
+                    continue;
+                }
+                "explorust had to be ended again right after a restart".into()
             }
             End::Stopped { stage, code, why } if app_host::try_windows_host(host, stage, code) => {
                 log::line(&format!("{why}: starting explorust again with Windows' {}", app_host::WINDOWS_HOST));
@@ -434,12 +448,22 @@ fn ended(child: &Child, stage: Stage, starting: Option<&str>) -> End {
 }
 
 /// Watches a ready explorust until it ends, its taskbar stops answering, or the escape hatch.
-fn watch(child: &Child, fallback: &Event, mut taskbar: TaskbarWatch) -> End {
+fn watch(child: &Child, fallback: &Event, taskbar: TaskbarWatch) -> End {
+    // Held from here on: explorust's own handle goes with it, and the answer is read after its end.
+    let quit = Event::named(QUIT_EVENT).inspect_err(|e| log::line(&format!("guard: {e}"))).ok();
+    watch_until(child, fallback, quit.as_ref(), taskbar)
+}
+
+/// `quit`: set when explorust was asked to leave.
+fn watch_until(child: &Child, fallback: &Event, quit: Option<&Event>, mut taskbar: TaskbarWatch) -> End {
     loop {
         match wait_any(&[fallback.0, child.handle], Some(PROBE.as_millis() as u32)) {
             Some(0) => {
                 stop_shell(child);
                 return End::Fallback("hotkey or --fallback".into());
+            }
+            Some(_) if matches!(child.exit_code(), 0 | HUNG) && quit.is_some_and(|quit| !quit.signalled()) && !signing_out() => {
+                return End::EndedByUser;
             }
             Some(_) => return ended(child, Stage::Running, None),
             None => {
@@ -449,6 +473,12 @@ fn watch(child: &Child, fallback: &Event, mut taskbar: TaskbarWatch) -> End {
             }
         }
     }
+}
+
+/// Windows ends every program of the session: nothing to start again.
+fn signing_out() -> bool {
+    // SAFETY: a read-only metric of the session.
+    unsafe { GetSystemMetrics(SM_SHUTTINGDOWN) != 0 }
 }
 
 /// Ends explorust for another desktop to take over.
@@ -667,5 +697,27 @@ mod tests {
             Err(End::Fallback(_))
         ));
         assert!(child.ended());
+    }
+
+    /// Ended from the "not responding" box, explorust left the session to Explorer without a word.
+    #[test]
+    fn a_shell_ended_from_outside_starts_again_and_a_quit_does_not() {
+        let prefix = format!(r"Local\explorust-ended-test-{}", std::process::id());
+        let fallback = Event::named(&format!("{prefix}-fallback")).unwrap();
+        let quit = Event::named(&format!("{prefix}-quit")).unwrap();
+        let end_with = |code| {
+            let child = Child::spawn(
+                &std::env::current_exe().unwrap(),
+                "--exact supervise::tests::idle_shell --ignored",
+            ).unwrap();
+            assert_eq!(child.end(code), Ok(true));
+            watch_until(&child, &fallback, Some(&quit), TaskbarWatch { started: Instant::now(), dog: None })
+        };
+        assert!(matches!(end_with(0), End::EndedByUser));
+        assert!(matches!(end_with(HUNG), End::EndedByUser));
+        assert!(matches!(end_with(0xC000_0005), End::Stopped { code: Some(0xC000_0005), .. }));
+        assert!(matches!(end_with(RELOAD), End::Reload));
+        quit.signal().unwrap();
+        assert!(matches!(end_with(0), End::Fallback(_)));
     }
 }

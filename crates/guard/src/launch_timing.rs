@@ -46,6 +46,12 @@ pub const RUNTIME_BUDGET: Duration = Duration::from_secs(
     2 * RUNTIME_END.as_secs() + RUNTIME.as_secs() + PARTS.as_secs() + SELF_TEST.as_secs() + HANDOFF.as_secs(),
 );
 
+/// Whether explorust starts again in place after a lost graphics device or an end from outside:
+/// `since_last` is the time since the last such start, which must have had time to finish.
+pub fn may_restart(since_last: Option<Duration>) -> bool {
+    since_last.is_none_or(|since| since >= NATIVE_BUDGET + IMMERSIVE_BUDGET)
+}
+
 /// Pre-stage shell versions send a single readiness signal after the whole startup.
 pub fn legacy_budget(self_test: bool) -> Duration {
     Duration::from_secs(if self_test { 120 } else { 45 })
@@ -183,6 +189,14 @@ pub fn needs_staged_flag(mut image: impl Read) -> io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_second_end_right_after_a_restart_is_not_started_again() {
+        assert!(may_restart(None));
+        assert!(!may_restart(Some(Duration::from_secs(20))));
+        assert!(!may_restart(Some(NATIVE_BUDGET + IMMERSIVE_BUDGET - Duration::from_secs(1))));
+        assert!(may_restart(Some(NATIVE_BUDGET + IMMERSIVE_BUDGET)));
+    }
 
     #[test]
     fn only_pre_stage_guards_on_a_verified_build_get_the_native_ready_signal() {
