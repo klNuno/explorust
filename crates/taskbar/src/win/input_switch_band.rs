@@ -7,14 +7,18 @@
 //! names (a denied top-level window, then its child that must share the parent's band) is made
 //! again in the desktop band, logged each time.
 //!
+//! The same call is where a flyout's thread waits for the process's XAML application
+//! (`xaml_app::ensure`), and is refused its window without it: Win+Space never shows up as a message
+//! the control's loop retrieves, so nothing earlier tells that its popup is coming.
+//!
 //! The slot is found in the DLL's own import tables (`crate::pe_imports`), so no symbols are
 //! needed. The DLL is pinned, so the patched slot can never be unmapped under a caller.
 
-use super::log;
+use super::{log, xaml_app};
 use crate::band_retry::{self, DESKTOP_BAND};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use windows::Win32::Foundation::{GetLastError, HMODULE, SetLastError};
+use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, GetLastError, HMODULE, SetLastError};
 use windows::Win32::System::LibraryLoader::{
     GET_MODULE_HANDLE_EX_FLAG_PIN, GetModuleHandleExW, GetModuleHandleW, GetProcAddress,
 };
@@ -64,6 +68,12 @@ unsafe extern "system" fn create_window_in_band(
     let call = |band: u32| unsafe {
         original(ex_style, class, name, style, x, y, width, height, parent, menu, instance, parameter, band)
     };
+    if band_retry::opens_flyout(band, style) && !xaml_app::ensure() {
+        log::line("input switch: no flyout without XAML");
+        // SAFETY: the error explorust gets for a shell band, which the caller handles.
+        unsafe { SetLastError(ERROR_ACCESS_DENIED) };
+        return std::ptr::null_mut();
+    }
     let hwnd = call(band);
     if !hwnd.is_null() {
         return hwnd;

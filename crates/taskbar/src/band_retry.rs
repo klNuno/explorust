@@ -1,5 +1,6 @@
 //! When a window that Windows' input flyout asked for in a shell band is made again in the
-//! desktop band. Pure, so the rule is tested on any host; `win::input_switch_band` applies it.
+//! desktop band, and which of its windows opens a flyout. Pure, so the rules are tested on any
+//! host; `win::input_switch_band` applies them.
 
 /// `ZBID_DESKTOP`, the band every application window gets.
 pub const DESKTOP_BAND: u32 = 1;
@@ -19,9 +20,23 @@ pub fn retry(band: u32, style: u32, error: u32) -> bool {
     error == ACCESS_DENIED || (error == INVALID_PARAMETER && style & WS_CHILD != 0)
 }
 
+/// Whether this `CreateWindowInBand(band)` opens a flyout (the click's, or Win+Space's popup), on
+/// whose thread XAML is about to run: a top-level window in a shell band.
+pub fn opens_flyout(band: u32, style: u32) -> bool {
+    band > DESKTOP_BAND && style & WS_CHILD == 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_top_level_window_in_a_shell_band_opens_a_flyout() {
+        assert!(opens_flyout(3, 0x8000_0000));
+        assert!(!opens_flyout(3, 0x4200_0000));
+        assert!(!opens_flyout(DESKTOP_BAND, 0x8000_0000));
+        assert!(!opens_flyout(0, 0x8000_0000));
+    }
 
     #[test]
     fn a_refused_shell_band_moves_to_the_desktop_band() {
