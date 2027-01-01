@@ -5,8 +5,9 @@
 //! popup's windows need `input_switch_band`), and pushes each profile change: no polling, and no
 //! shell hook message (HSHELL_LANGUAGE never comes on Windows 11). The control also serves the
 //! shell view coordinator's input switcher view, so a click asks the coordinator for the flyout
-//! as explorer does (`shell_view`), with the process's XAML application kept alive on this thread
-//! (`xaml_app`); the control's own flyout is the fallback.
+//! as explorer does (`shell_view`); the control's own flyout is the fallback. Both it and the
+//! Win+Space popup need the process's XAML application started before them (`xaml_app`): a click
+//! asks for it here, the popup in `input_switch_band`.
 //! The control is undocumented; its vtables and the profile's layout were read from Microsoft's
 //! public symbols for InputSwitch.dll and checked live on Windows 11 26300.
 //!
@@ -345,13 +346,9 @@ fn host(shared: Arc<Shared>, tx: std::sync::mpsc::Sender<u32>) {
         if let Err(e) = &view {
             log::line(&format!("input switch: no shell view coordinator: {e}"));
         }
-        // Taken at the first click, held until the thread ends.
-        let mut xaml = None;
         while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             if msg.hwnd.is_invalid() && msg.message == SHOW {
-                if xaml.is_none() {
-                    xaml = xaml_app::keep().inspect_err(|e| log::line(&format!("input switch: no XAML: {e}"))).ok();
-                }
+                xaml_app::ensure();
                 let anchor = shared.state.lock().unwrap_or_else(|e| e.into_inner()).anchor;
                 toggle(view.as_ref().ok(), control, &shared, anchor);
                 continue;
@@ -359,13 +356,12 @@ fn host(shared: Arc<Shared>, tx: std::sync::mpsc::Sender<u32>) {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-        // Every COM and XAML object goes before the apartment: the view, the control, then XAML.
+        // Every COM object goes before the apartment.
         drop(view);
         if let Some(c) = control {
             let _ = (vtbl(c).set_callback)(c, std::ptr::null_mut());
             (vtbl(c).release)(c);
         }
-        drop(xaml);
         CoUninitialize();
     }
 }
