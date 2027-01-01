@@ -17,7 +17,7 @@ use windows::Win32::UI::Shell::{SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_
 use windows::core::{HSTRING, PCWSTR, PWSTR};
 
 /// Set by explorust's `--quit`: the clean way out when this guard may not terminate it.
-const QUIT_EVENT: &str = r"Local\explorust-quit";
+pub const QUIT_EVENT: &str = r"Local\explorust-quit";
 
 pub struct Child {
     pub handle: HANDLE,
