@@ -116,7 +116,7 @@ pub fn run(adopt: Option<(u32, Option<String>)>, mut rollback: Option<Event>, ex
                     End::Problem(e)
                 }
             },
-            Some((child, None)) => watch(&child, &fallback, TaskbarWatch::new()),
+            Some((child, None)) => watch(&child, &fallback, ShellWatch::new()),
             None => {
                 attempt += 1;
                 run_once(&exe, attempt, host, self_test, &build, &fallback, &mut startup, rollback.take())
@@ -292,8 +292,9 @@ fn run_once(exe: &Path, attempt: u32, host: AppHost, self_test: bool, build: &st
         Some(2) => supervise(&child, fallback, &phases, self_test, build, exe, startup),
         Some(_) => {
             log::line("explorust ready (legacy protocol)");
+            let shell = ShellWatch::new();
             record_ready(self_test, build);
-            watch(&child, fallback, TaskbarWatch::new())
+            watch(&child, fallback, shell)
         }
         None => {
             let _ = fallback.signal();
@@ -310,7 +311,7 @@ fn supervise(child: &Child, fallback: &Event, phases: &PhaseEvents, self_test: b
     }
     log::line("explorust native desktop ready");
     startup.desktop_ready(exe);
-    let mut taskbar = TaskbarWatch::new();
+    let mut taskbar = ShellWatch::new();
     // Pending goes first: a shell whose host came up late, adopted by a new guard, has both set
     // and still never sends a verdict.
     let host = "immersive host";
@@ -373,7 +374,7 @@ fn record_ready(record_good: bool, build: &str) {
 }
 
 /// `step`: where explorust is while it waits, and what for.
-fn wait_phase(child: &Child, fallback: &Event, phase: &Event, step: (Stage, &str), budget: Duration, taskbar: Option<&mut TaskbarWatch>) -> Result<(), End> {
+fn wait_phase(child: &Child, fallback: &Event, phase: &Event, step: (Stage, &str), budget: Duration, taskbar: Option<&mut ShellWatch>) -> Result<(), End> {
     match wait_first(child, fallback, &[phase], step, budget, taskbar)? {
         Some(_) => Ok(()),
         None => {
@@ -386,7 +387,7 @@ fn wait_phase(child: &Child, fallback: &Event, phase: &Event, step: (Stage, &str
 
 /// Waits for the first of `phases` (lowest index wins when several are set): `Ok(None)` when the
 /// budget runs out, the caller deciding what that means.
-fn wait_first(child: &Child, fallback: &Event, phases: &[&Event], (stage, label): (Stage, &str), budget: Duration, mut taskbar: Option<&mut TaskbarWatch>) -> Result<Option<usize>, End> {
+fn wait_first(child: &Child, fallback: &Event, phases: &[&Event], (stage, label): (Stage, &str), budget: Duration, mut taskbar: Option<&mut ShellWatch>) -> Result<Option<usize>, End> {
     let start = Instant::now();
     let mut handles = vec![fallback.0, child.handle];
     handles.extend(phases.iter().map(|phase| phase.0));
@@ -410,15 +411,23 @@ fn wait_first(child: &Child, fallback: &Event, phases: &[&Event], (stage, label)
     }
 }
 
-struct TaskbarWatch {
+struct ShellWatch {
     started: Instant,
     dog: Option<Watchdog>,
+    /// Set when explorust was asked to leave. Held while it runs: its own handle goes with it, and
+    /// the answer is read after its end.
+    quit: Option<Event>,
 }
 
-impl TaskbarWatch {
+impl ShellWatch {
     fn new() -> Self {
         let enabled = !parts_off().iter().any(|p| p == "taskbar");
-        Self { started: Instant::now(), dog: enabled.then(Watchdog::default) }
+        let quit = Event::named(QUIT_EVENT).inspect_err(|e| log::line(&format!("guard: {e}"))).ok();
+        Self { started: Instant::now(), dog: enabled.then(Watchdog::default), quit }
+    }
+
+    fn nobody_asked(&self) -> bool {
+        self.quit.as_ref().is_some_and(|quit| !quit.signalled())
     }
 
     fn probe(&mut self, child: &Child, fallback: &Event) -> Option<End> {
@@ -448,26 +457,19 @@ fn ended(child: &Child, stage: Stage, starting: Option<&str>) -> End {
 }
 
 /// Watches a ready explorust until it ends, its taskbar stops answering, or the escape hatch.
-fn watch(child: &Child, fallback: &Event, taskbar: TaskbarWatch) -> End {
-    // Held from here on: explorust's own handle goes with it, and the answer is read after its end.
-    let quit = Event::named(QUIT_EVENT).inspect_err(|e| log::line(&format!("guard: {e}"))).ok();
-    watch_until(child, fallback, quit.as_ref(), taskbar)
-}
-
-/// `quit`: set when explorust was asked to leave.
-fn watch_until(child: &Child, fallback: &Event, quit: Option<&Event>, mut taskbar: TaskbarWatch) -> End {
+fn watch(child: &Child, fallback: &Event, mut shell: ShellWatch) -> End {
     loop {
         match wait_any(&[fallback.0, child.handle], Some(PROBE.as_millis() as u32)) {
             Some(0) => {
                 stop_shell(child);
                 return End::Fallback("hotkey or --fallback".into());
             }
-            Some(_) if matches!(child.exit_code(), 0 | HUNG) && quit.is_some_and(|quit| !quit.signalled()) && !signing_out() => {
+            Some(_) if matches!(child.exit_code(), 0 | HUNG) && shell.nobody_asked() && !signing_out() => {
                 return End::EndedByUser;
             }
             Some(_) => return ended(child, Stage::Running, None),
             None => {
-                if let Some(end) = taskbar.probe(child, fallback) {
+                if let Some(end) = shell.probe(child, fallback) {
                     return end;
                 }
             }
@@ -704,20 +706,23 @@ mod tests {
     fn a_shell_ended_from_outside_starts_again_and_a_quit_does_not() {
         let prefix = format!(r"Local\explorust-ended-test-{}", std::process::id());
         let fallback = Event::named(&format!("{prefix}-fallback")).unwrap();
-        let quit = Event::named(&format!("{prefix}-quit")).unwrap();
-        let end_with = |code| {
+        let end_with = |code, asked: bool| {
             let child = Child::spawn(
                 &std::env::current_exe().unwrap(),
                 "--exact supervise::tests::idle_shell --ignored",
             ).unwrap();
+            let quit = Event::named(&format!("{prefix}-quit")).unwrap();
+            if asked {
+                quit.signal().unwrap();
+            }
             assert_eq!(child.end(code), Ok(true));
-            watch_until(&child, &fallback, Some(&quit), TaskbarWatch { started: Instant::now(), dog: None })
+            watch(&child, &fallback, ShellWatch { started: Instant::now(), dog: None, quit: Some(quit) })
         };
-        assert!(matches!(end_with(0), End::EndedByUser));
-        assert!(matches!(end_with(HUNG), End::EndedByUser));
-        assert!(matches!(end_with(0xC000_0005), End::Stopped { code: Some(0xC000_0005), .. }));
-        assert!(matches!(end_with(RELOAD), End::Reload));
-        quit.signal().unwrap();
-        assert!(matches!(end_with(0), End::Fallback(_)));
+        assert!(matches!(end_with(0, false), End::EndedByUser));
+        assert!(matches!(end_with(HUNG, false), End::EndedByUser));
+        assert!(matches!(end_with(0xC000_0005, false), End::Stopped { code: Some(0xC000_0005), .. }));
+        assert!(matches!(end_with(RELOAD, false), End::Reload));
+        assert!(matches!(end_with(0, true), End::Fallback(_)));
+        assert!(matches!(end_with(0, false), End::EndedByUser));
     }
 }
